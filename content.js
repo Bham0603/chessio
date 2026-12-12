@@ -1523,12 +1523,19 @@
       dock: 'top-right',
       position: { x: null, y: null },
       width: 336,
+      panelDensity: 'comfortable',
       minimized: false,
       visible: true,
       pinned: false,
       theme: 'smoked-obsidian',
+      accentColor: 'emerald',
       opacity: 0.86,
       blur: 20,
+      boardTheme: 'auto',
+      boardShowCoords: true,
+      showArrows: true,
+      arrowStyle: 'classic',
+      arrowOpacity: 0.94,
       elo: 3600,
       depth: 18,
       multiPV: 3,
@@ -1560,6 +1567,7 @@
       boardOrientation: 'auto',
       soundEnabled: false,
       soundVolume: 0.35,
+      soundScope: 'all',
       notificationsEnabled: true,
       shortcuts: {
         togglePanel: 'Ctrl+Shift+A',
@@ -1569,6 +1577,9 @@
         pinPanel: 'Alt+P',
         analyzeNow: 'Alt+A',
         stopAnalysis: 'Alt+S',
+        toggleSuggest: 'Alt+Q',
+        toggleThreats: 'Alt+T',
+        toggleAnalysis: 'Alt+G',
       },
     };
   }
@@ -1651,6 +1662,9 @@
     if (!shadowRoot || !container) return;
 
     container.dataset.theme = settings.theme || 'smoked-obsidian';
+    container.dataset.accent = settings.accentColor || 'emerald';
+    container.dataset.boardTheme = settings.boardTheme || 'auto';
+    container.dataset.density = settings.panelDensity || 'comfortable';
     container.style.setProperty('--ca-opacity', String(settings.opacity));
     container.style.setProperty('--ca-blur', `${settings.blur}px`);
     if (host) {
@@ -2261,8 +2275,9 @@
     const bApi = blindApi();
     const resolvedPlayer = detectPlayerColor();
     const isPeeking = blindPeekUntil > Date.now();
-    const hideCoords = !!(bApi && settings.blindMode && settings.blindHideCoords && !isPeeking);
-    boardEl.classList.toggle('ca-blind-hide-coords', hideCoords);
+    const hideBlindCoords = !!(bApi && settings.blindMode && settings.blindHideCoords && !isPeeking);
+    boardEl.classList.toggle('ca-blind-hide-coords', hideBlindCoords);
+    boardEl.classList.toggle('ca-board-hide-coords', settings.boardShowCoords === false);
 
     const interactive = !!(
       (settings.puzzleMode && puzzleSession && puzzleSession.status !== 'solved') ||
@@ -2389,6 +2404,26 @@
     }
   }
 
+  function getArrowPalette(settings) {
+    const accentHex = {
+      emerald: '#4ade80',
+      sky: '#38bdf8',
+      silver: '#e2e8f0',
+      amber: '#fbbf24',
+      violet: '#c084fc',
+      rose: '#fb7185',
+    };
+    const style = (settings && settings.arrowStyle) || 'classic';
+    if (style === 'monochrome') {
+      return ['#f8fafc', '#cbd5e1', '#94a3b8', '#64748b', '#475569'];
+    }
+    if (style === 'accent') {
+      const main = accentHex[(settings && settings.accentColor) || 'emerald'] || '#4ade80';
+      return [main, '#e2e8f0', '#94a3b8', '#64748b', '#475569'];
+    }
+    return ['#4ade80', '#eab308', '#fb923c', '#60a5fa', '#c084fc'];
+  }
+
   function updateArrows(shadowRoot, lines, playerColor) {
     const svg = shadowRoot.getElementById('ca-arrows');
     if (!svg) return;
@@ -2397,6 +2432,7 @@
     svg.replaceChildren();
 
     const settings = getSettings();
+    if (settings.showArrows === false) return;
     if (settings.blindMode && settings.blindHideArrows && !(blindPeekUntil > Date.now())) {
       return;
     }
@@ -2405,14 +2441,16 @@
 
     const squareSize = 280 / 8; // 35px per square
     const isFlipped  = playerColor === 'black';
+    const palette = getArrowPalette(settings);
+    const baseOp = typeof settings.arrowOpacity === 'number' ? settings.arrowOpacity : 0.94;
 
-    // Arrow visual styles for up to 5 MultiPV lines (smoked-glass palette)
+    // Arrow visual styles for up to 5 MultiPV lines
     const arrowStyles = [
-      { color: '#4ade80', shaft: 5.5, headSize: 13, opacity: 0.94 }, // #1 best
-      { color: '#eab308', shaft: 3.5, headSize: 10, opacity: 0.80 }, // #2
-      { color: '#fb923c', shaft: 2.5, headSize:  8, opacity: 0.65 }, // #3
-      { color: '#60a5fa', shaft: 2.2, headSize:  7, opacity: 0.55 }, // #4
-      { color: '#c084fc', shaft: 2.0, headSize: 6.5, opacity: 0.50 }, // #5
+      { color: palette[0], shaft: 5.5, headSize: 13, opacity: baseOp },
+      { color: palette[1], shaft: 3.5, headSize: 10, opacity: Number((baseOp * 0.85).toFixed(2)) },
+      { color: palette[2], shaft: 2.5, headSize:  8, opacity: Number((baseOp * 0.70).toFixed(2)) },
+      { color: palette[3], shaft: 2.2, headSize:  7, opacity: Number((baseOp * 0.58).toFixed(2)) },
+      { color: palette[4], shaft: 2.0, headSize: 6.5, opacity: Number((baseOp * 0.52).toFixed(2)) },
     ];
 
     /**
@@ -2584,9 +2622,9 @@
     const pvContainer = shadowRoot.getElementById('ca-pv-lines');
     if (!pvContainer) return;
 
-    const rankColors = ['#4ade80', '#eab308', '#fb923c', '#60a5fa', '#c084fc'];
-    const api = chessApi();
     const settings = getSettings();
+    const rankColors = getArrowPalette(settings);
+    const api = chessApi();
     const isSuggest = !!settings.suggestionMode && currentSuggestions && Array.isArray(currentSuggestions.candidates);
     const quizLocked = isSuggest && !!settings.suggestionQuizMode && !currentQuizState.revealed;
 
@@ -4327,17 +4365,17 @@
     enginePane.appendChild(humanSec);
     enginePane.appendChild(strengthNote);
 
-    // ── Pane 2: Panel Settings (Milestone 2) ──────────────────────────────
+    // ── Pane 2: Panel Settings & Personalization (Milestones 2 & 8) ─────────
     const panelPane = document.createElement('div');
     panelPane.className = 'ca-drawer-pane';
     panelPane.dataset.drawerPane = 'panel';
 
-    // 1. Layout & Docking
+    // 1. Layout, Dimensions & Docking
     const layoutSec = document.createElement('div');
     layoutSec.className = 'ca-setting-section';
     const layoutTitle = document.createElement('div');
     layoutTitle.className = 'ca-setting-title';
-    layoutTitle.textContent = 'Layout & Docking';
+    layoutTitle.textContent = 'Layout, Size & Docking';
     layoutSec.appendChild(layoutTitle);
 
     const layoutRow = document.createElement('div');
@@ -4349,6 +4387,7 @@
       { id: 'compact', label: 'Compact' },
     ]) {
       const p = document.createElement('button');
+      p.type = 'button';
       p.className = 'ca-pill';
       p.dataset.settingLayout = m.id;
       p.textContent = m.label;
@@ -4363,39 +4402,127 @@
       { id: 'bottom-right', label: '↘' },
     ]) {
       const p = document.createElement('button');
+      p.type = 'button';
       p.className = 'ca-pill';
       p.dataset.settingDock = d.id;
       p.title = `Dock ${d.id}`;
       p.textContent = d.label;
       dockPills.appendChild(p);
     }
+    const resetPosBtn = document.createElement('button');
+    resetPosBtn.type = 'button';
+    resetPosBtn.className = 'ca-pill';
+    resetPosBtn.id = 'ca-reset-pos';
+    resetPosBtn.title = 'Re-dock panel to top-right';
+    resetPosBtn.textContent = 'Center/Dock';
+    dockPills.appendChild(resetPosBtn);
     layoutRow.appendChild(modePills);
     layoutRow.appendChild(dockPills);
     layoutSec.appendChild(layoutRow);
 
-    // 2. Theme Presets
+    const densityRow = document.createElement('div');
+    densityRow.className = 'ca-setting-row';
+    const denLbl = document.createElement('span');
+    denLbl.textContent = 'Density';
+    const denPills = document.createElement('div');
+    denPills.className = 'ca-pill-group';
+    for (const dn of [
+      { id: 'comfortable', label: 'Comfortable' },
+      { id: 'compact', label: 'Tight' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.settingDensity = dn.id;
+      p.textContent = dn.label;
+      denPills.appendChild(p);
+    }
+    densityRow.appendChild(denLbl);
+    densityRow.appendChild(denPills);
+    layoutSec.appendChild(densityRow);
+
+    const widthRow = document.createElement('div');
+    widthRow.className = 'ca-setting-row';
+    const wLbl = document.createElement('span');
+    wLbl.textContent = 'Panel Width';
+    const wInput = document.createElement('input');
+    wInput.type = 'range';
+    wInput.min = '280';
+    wInput.max = '520';
+    wInput.step = '4';
+    wInput.id = 'ca-width-slider';
+    wInput.className = 'ca-slider';
+    const wVal = document.createElement('span');
+    wVal.id = 'ca-width-val';
+    wVal.className = 'ca-slider-val';
+    widthRow.appendChild(wLbl);
+    widthRow.appendChild(wInput);
+    widthRow.appendChild(wVal);
+    layoutSec.appendChild(widthRow);
+
+    // 2. Theme Presets & Accent Colors
     const themeSec = document.createElement('div');
     themeSec.className = 'ca-setting-section';
     const themeTitle = document.createElement('div');
     themeTitle.className = 'ca-setting-title';
-    themeTitle.textContent = 'Theme';
+    themeTitle.textContent = 'Theme & Accent Color';
     themeSec.appendChild(themeTitle);
 
     const themePills = document.createElement('div');
     themePills.className = 'ca-pill-group';
     for (const t of [
-      { id: 'smoked-obsidian', label: 'Obsidian' },
-      { id: 'midnight-slate', label: 'Slate' },
-      { id: 'carbon-emerald', label: 'Emerald' },
-      { id: 'frosted-light', label: 'Light' },
+      { id: 'smoked-obsidian', label: 'Obsidian', swatch: '#0e0f13' },
+      { id: 'midnight-slate', label: 'Slate', swatch: '#0f141e' },
+      { id: 'carbon-emerald', label: 'Carbon', swatch: '#0d1311' },
+      { id: 'graphite-silver', label: 'Graphite', swatch: '#202329' },
+      { id: 'royal-amethyst', label: 'Amethyst', swatch: '#181426' },
+      { id: 'frosted-light', label: 'Light', swatch: '#e2e8f0' },
     ]) {
       const p = document.createElement('button');
-      p.className = 'ca-pill';
+      p.type = 'button';
+      p.className = 'ca-pill ca-swatch-pill';
       p.dataset.settingTheme = t.id;
-      p.textContent = t.label;
+      const dot = document.createElement('span');
+      dot.className = 'ca-swatch-dot';
+      dot.style.background = t.swatch;
+      const txt = document.createElement('span');
+      txt.textContent = t.label;
+      p.appendChild(dot);
+      p.appendChild(txt);
       themePills.appendChild(p);
     }
     themeSec.appendChild(themePills);
+
+    const accentRow = document.createElement('div');
+    accentRow.className = 'ca-setting-col';
+    const accLbl = document.createElement('span');
+    accLbl.textContent = 'Accent Highlight';
+    const accentPills = document.createElement('div');
+    accentPills.className = 'ca-pill-group';
+    for (const a of [
+      { id: 'emerald', label: 'Emerald', swatch: '#4ade80' },
+      { id: 'sky', label: 'Sky', swatch: '#38bdf8' },
+      { id: 'silver', label: 'Silver', swatch: '#e2e8f0' },
+      { id: 'amber', label: 'Gold', swatch: '#fbbf24' },
+      { id: 'violet', label: 'Violet', swatch: '#c084fc' },
+      { id: 'rose', label: 'Rose', swatch: '#fb7185' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill ca-swatch-pill';
+      p.dataset.settingAccent = a.id;
+      const dot = document.createElement('span');
+      dot.className = 'ca-swatch-dot';
+      dot.style.background = a.swatch;
+      const txt = document.createElement('span');
+      txt.textContent = a.label;
+      p.appendChild(dot);
+      p.appendChild(txt);
+      accentPills.appendChild(p);
+    }
+    accentRow.appendChild(accLbl);
+    accentRow.appendChild(accentPills);
+    themeSec.appendChild(accentRow);
 
     // 3. Glass Opacity & Blur
     const glassSec = document.createElement('div');
@@ -4442,7 +4569,105 @@
     glassSec.appendChild(opacityRow);
     glassSec.appendChild(blurRow);
 
-    // 4. Sound & Notifications
+    // 4. Mini-Board & Arrow Customization
+    const boardSec = document.createElement('div');
+    boardSec.className = 'ca-setting-section';
+    const boardTitle = document.createElement('div');
+    boardTitle.className = 'ca-setting-title';
+    boardTitle.textContent = 'Board & Arrows';
+    boardSec.appendChild(boardTitle);
+
+    const boardThemePills = document.createElement('div');
+    boardThemePills.className = 'ca-pill-group';
+    for (const bt of [
+      { id: 'auto', label: 'Theme', light: '#d7dce3', dark: '#6b7d94' },
+      { id: 'classic-wood', label: 'Wood', light: '#e5d5bc', dark: '#9c7a59' },
+      { id: 'slate-blue', label: 'Slate', light: '#dee3e6', dark: '#73899e' },
+      { id: 'tournament-green', label: 'Green', light: '#eeeed2', dark: '#769656' },
+      { id: 'smoked-monochrome', label: 'Mono', light: '#cbd5e1', dark: '#475569' },
+      { id: 'midnight-walnut', label: 'Walnut', light: '#d8c8b4', dark: '#6e523d' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill ca-swatch-pill';
+      p.dataset.settingBoardTheme = bt.id;
+      const sw = document.createElement('span');
+      sw.className = 'ca-board-swatch';
+      const l = document.createElement('span'); l.style.background = bt.light;
+      const d = document.createElement('span'); d.style.background = bt.dark;
+      sw.appendChild(l);
+      sw.appendChild(d);
+      const txt = document.createElement('span');
+      txt.textContent = bt.label;
+      p.appendChild(sw);
+      p.appendChild(txt);
+      boardThemePills.appendChild(p);
+    }
+    boardSec.appendChild(boardThemePills);
+
+    const boardFlagsRow = document.createElement('div');
+    boardFlagsRow.className = 'ca-setting-row';
+    const boardFlagLbl = document.createElement('span');
+    boardFlagLbl.textContent = 'Overlays';
+    const boardFlagPills = document.createElement('div');
+    boardFlagPills.className = 'ca-pill-group';
+    const coordsToggleBtn = document.createElement('button');
+    coordsToggleBtn.type = 'button';
+    coordsToggleBtn.className = 'ca-pill';
+    coordsToggleBtn.id = 'ca-board-coords-toggle';
+    coordsToggleBtn.textContent = 'Coords';
+    const arrowsToggleBtn = document.createElement('button');
+    arrowsToggleBtn.type = 'button';
+    arrowsToggleBtn.className = 'ca-pill';
+    arrowsToggleBtn.id = 'ca-arrows-toggle';
+    arrowsToggleBtn.textContent = 'Arrows';
+    boardFlagPills.appendChild(coordsToggleBtn);
+    boardFlagPills.appendChild(arrowsToggleBtn);
+    boardFlagsRow.appendChild(boardFlagLbl);
+    boardFlagsRow.appendChild(boardFlagPills);
+    boardSec.appendChild(boardFlagsRow);
+
+    const arrowStyleRow = document.createElement('div');
+    arrowStyleRow.className = 'ca-setting-row';
+    const arrowStyleLbl = document.createElement('span');
+    arrowStyleLbl.textContent = 'Arrow Style';
+    const arrowStylePills = document.createElement('div');
+    arrowStylePills.className = 'ca-pill-group';
+    for (const as of [
+      { id: 'classic', label: 'Classic' },
+      { id: 'accent', label: 'Accent' },
+      { id: 'monochrome', label: 'Mono' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.settingArrowStyle = as.id;
+      p.textContent = as.label;
+      arrowStylePills.appendChild(p);
+    }
+    arrowStyleRow.appendChild(arrowStyleLbl);
+    arrowStyleRow.appendChild(arrowStylePills);
+    boardSec.appendChild(arrowStyleRow);
+
+    const arrowOpRow = document.createElement('div');
+    arrowOpRow.className = 'ca-setting-row';
+    const aopLbl = document.createElement('span');
+    aopLbl.textContent = 'Arrow Opacity';
+    const aopInput = document.createElement('input');
+    aopInput.type = 'range';
+    aopInput.min = '35';
+    aopInput.max = '100';
+    aopInput.id = 'ca-arrow-opacity-slider';
+    aopInput.className = 'ca-slider';
+    const aopVal = document.createElement('span');
+    aopVal.id = 'ca-arrow-opacity-val';
+    aopVal.className = 'ca-slider-val';
+    arrowOpRow.appendChild(aopLbl);
+    arrowOpRow.appendChild(aopInput);
+    arrowOpRow.appendChild(aopVal);
+    boardSec.appendChild(arrowOpRow);
+
+    // 5. Sound & Notifications
     const audioSec = document.createElement('div');
     audioSec.className = 'ca-setting-section';
     const audioTitle = document.createElement('div');
@@ -4455,15 +4680,24 @@
     const audioPills = document.createElement('div');
     audioPills.className = 'ca-pill-group';
     const soundBtn = document.createElement('button');
+    soundBtn.type = 'button';
     soundBtn.className = 'ca-pill';
     soundBtn.id = 'ca-sound-toggle';
     soundBtn.textContent = 'Sounds';
     const notifyBtn = document.createElement('button');
+    notifyBtn.type = 'button';
     notifyBtn.className = 'ca-pill';
     notifyBtn.id = 'ca-notify-toggle';
     notifyBtn.textContent = 'Toasts';
+    const testSoundBtn = document.createElement('button');
+    testSoundBtn.type = 'button';
+    testSoundBtn.className = 'ca-pill';
+    testSoundBtn.id = 'ca-sound-test';
+    testSoundBtn.title = 'Preview subtle Web Audio cue at current volume';
+    testSoundBtn.textContent = 'Test';
     audioPills.appendChild(soundBtn);
     audioPills.appendChild(notifyBtn);
+    audioPills.appendChild(testSoundBtn);
 
     const volInput = document.createElement('input');
     volInput.type = 'range';
@@ -4481,13 +4715,44 @@
     audioRow.appendChild(volVal);
     audioSec.appendChild(audioRow);
 
-    // 5. Keyboard Shortcuts
+    const scopeRow = document.createElement('div');
+    scopeRow.className = 'ca-setting-row';
+    const scopeLbl = document.createElement('span');
+    scopeLbl.textContent = 'Cue Events';
+    const scopePills = document.createElement('div');
+    scopePills.className = 'ca-pill-group';
+    for (const sc of [
+      { id: 'all', label: 'All' },
+      { id: 'results', label: 'Results' },
+      { id: 'actions', label: 'Actions' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.settingSoundScope = sc.id;
+      p.textContent = sc.label;
+      scopePills.appendChild(p);
+    }
+    scopeRow.appendChild(scopeLbl);
+    scopeRow.appendChild(scopePills);
+    audioSec.appendChild(scopeRow);
+
+    // 6. Keyboard Shortcuts
     const keySec = document.createElement('div');
     keySec.className = 'ca-setting-section';
+    const keyHeaderRow = document.createElement('div');
+    keyHeaderRow.className = 'ca-setting-row';
     const keyTitle = document.createElement('div');
     keyTitle.className = 'ca-setting-title';
     keyTitle.textContent = 'Shortcuts (click to rebind)';
-    keySec.appendChild(keyTitle);
+    const resetKeysBtn = document.createElement('button');
+    resetKeysBtn.type = 'button';
+    resetKeysBtn.className = 'ca-mini-action';
+    resetKeysBtn.id = 'ca-reset-shortcuts';
+    resetKeysBtn.textContent = 'Reset Keys';
+    keyHeaderRow.appendChild(keyTitle);
+    keyHeaderRow.appendChild(resetKeysBtn);
+    keySec.appendChild(keyHeaderRow);
 
     const shortcutDefs = [
       { key: 'togglePanel', label: 'Toggle Panel' },
@@ -4497,6 +4762,9 @@
       { key: 'pinPanel', label: 'Pin Panel' },
       { key: 'analyzeNow', label: 'Analyze Now' },
       { key: 'stopAnalysis', label: 'Stop Analysis' },
+      { key: 'toggleSuggest', label: 'Suggestion Mode' },
+      { key: 'toggleThreats', label: 'Threat Radar' },
+      { key: 'toggleAnalysis', label: 'Advanced Analysis' },
     ];
     for (const def of shortcutDefs) {
       const row = document.createElement('div');
@@ -4504,6 +4772,7 @@
       const lbl = document.createElement('span');
       lbl.textContent = def.label;
       const btn = document.createElement('button');
+      btn.type = 'button';
       btn.className = 'ca-shortcut-btn';
       btn.dataset.shortcutAction = def.key;
       row.appendChild(lbl);
@@ -4515,14 +4784,16 @@
     const resetRow = document.createElement('div');
     resetRow.className = 'ca-setting-row';
     const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
     resetBtn.className = 'ca-pill';
     resetBtn.id = 'ca-reset-settings';
-    resetBtn.textContent = 'Reset Defaults';
+    resetBtn.textContent = 'Reset All Defaults';
     resetRow.appendChild(resetBtn);
 
     panelPane.appendChild(layoutSec);
     panelPane.appendChild(themeSec);
     panelPane.appendChild(glassSec);
+    panelPane.appendChild(boardSec);
     panelPane.appendChild(audioSec);
     panelPane.appendChild(keySec);
     panelPane.appendChild(resetRow);
@@ -4875,6 +5146,36 @@
     shadowRoot.querySelectorAll('[data-setting-theme]').forEach((el) => {
       el.classList.toggle('ca-active', el.dataset.settingTheme === settings.theme);
     });
+    const curAccent = settings.accentColor || 'emerald';
+    shadowRoot.querySelectorAll('[data-setting-accent]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingAccent === curAccent);
+    });
+    const curDensity = settings.panelDensity || 'comfortable';
+    shadowRoot.querySelectorAll('[data-setting-density]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingDensity === curDensity);
+    });
+    const wSlider = shadowRoot.getElementById('ca-width-slider');
+    const wVal = shadowRoot.getElementById('ca-width-val');
+    if (wSlider) wSlider.value = String(settings.width || 336);
+    if (wVal) wVal.textContent = `${settings.width || 336}px`;
+
+    const curBoardTheme = settings.boardTheme || 'auto';
+    shadowRoot.querySelectorAll('[data-setting-board-theme]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingBoardTheme === curBoardTheme);
+    });
+    const coordsBtn = shadowRoot.getElementById('ca-board-coords-toggle');
+    if (coordsBtn) coordsBtn.classList.toggle('ca-active', settings.boardShowCoords !== false);
+    const arrowsBtn = shadowRoot.getElementById('ca-arrows-toggle');
+    if (arrowsBtn) arrowsBtn.classList.toggle('ca-active', settings.showArrows !== false);
+    const curArrowStyle = settings.arrowStyle || 'classic';
+    shadowRoot.querySelectorAll('[data-setting-arrow-style]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingArrowStyle === curArrowStyle);
+    });
+    const aopSlider = shadowRoot.getElementById('ca-arrow-opacity-slider');
+    const aopVal = shadowRoot.getElementById('ca-arrow-opacity-val');
+    const aopPct = Math.round((settings.arrowOpacity ?? 0.94) * 100);
+    if (aopSlider) aopSlider.value = String(aopPct);
+    if (aopVal) aopVal.textContent = `${aopPct}%`;
 
     const opSlider = shadowRoot.getElementById('ca-opacity-slider');
     const opVal = shadowRoot.getElementById('ca-opacity-val');
@@ -4895,6 +5196,10 @@
     const volPct = Math.round((settings.soundVolume ?? 0.35) * 100);
     if (volSlider) volSlider.value = String(volPct);
     if (volVal) volVal.textContent = `${volPct}%`;
+    const curScope = settings.soundScope || 'all';
+    shadowRoot.querySelectorAll('[data-setting-sound-scope]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingSoundScope === curScope);
+    });
 
     const activePlayerColor = settings.playerColor || 'auto';
     shadowRoot.querySelectorAll('[data-player-color]').forEach((el) => {
@@ -5927,6 +6232,80 @@
       });
     });
 
+    shadowRoot.querySelectorAll('[data-setting-accent]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        syncAndApply({ accentColor: btn.dataset.settingAccent }, `Accent: ${btn.textContent}`, true);
+        refreshBoardForCurrentContext(shadowRoot);
+      });
+    });
+
+    shadowRoot.querySelectorAll('[data-setting-density]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        syncAndApply({ panelDensity: btn.dataset.settingDensity }, `Density: ${btn.textContent}`, true);
+        clampHostToViewport(host, container);
+      });
+    });
+
+    const resetPosBtnEl = shadowRoot.getElementById('ca-reset-pos');
+    if (resetPosBtnEl) {
+      resetPosBtnEl.addEventListener('click', () => {
+        syncAndApply({ dock: 'top-right', position: { x: null, y: null } }, 'Docked top-right', true);
+      });
+    }
+
+    const wSlider = shadowRoot.getElementById('ca-width-slider');
+    if (wSlider) {
+      wSlider.addEventListener('input', (e) => {
+        syncAndApply({ width: parseInt(e.target.value, 10) });
+      });
+      wSlider.addEventListener('change', (e) => {
+        syncAndApply({ width: parseInt(e.target.value, 10) }, `Width: ${e.target.value}px`, true);
+      });
+    }
+
+    shadowRoot.querySelectorAll('[data-setting-board-theme]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        syncAndApply({ boardTheme: btn.dataset.settingBoardTheme }, `Board: ${btn.textContent}`, true);
+      });
+    });
+
+    const boardCoordsBtnEl = shadowRoot.getElementById('ca-board-coords-toggle');
+    if (boardCoordsBtnEl) {
+      boardCoordsBtnEl.addEventListener('click', () => {
+        const nextVal = !(getSettings().boardShowCoords !== false);
+        syncAndApply({ boardShowCoords: nextVal }, nextVal ? 'Coordinates shown' : 'Coordinates hidden', true);
+        refreshBoardForCurrentContext(shadowRoot);
+      });
+    }
+
+    const arrowsBtnEl = shadowRoot.getElementById('ca-arrows-toggle');
+    if (arrowsBtnEl) {
+      arrowsBtnEl.addEventListener('click', () => {
+        const nextVal = !(getSettings().showArrows !== false);
+        syncAndApply({ showArrows: nextVal }, nextVal ? 'Arrows shown' : 'Arrows hidden', true);
+        refreshBoardForCurrentContext(shadowRoot);
+      });
+    }
+
+    shadowRoot.querySelectorAll('[data-setting-arrow-style]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        syncAndApply({ arrowStyle: btn.dataset.settingArrowStyle }, `Arrows: ${btn.textContent}`, true);
+        refreshBoardForCurrentContext(shadowRoot);
+      });
+    });
+
+    const arrowOpSlider = shadowRoot.getElementById('ca-arrow-opacity-slider');
+    if (arrowOpSlider) {
+      arrowOpSlider.addEventListener('input', (e) => {
+        syncAndApply({ arrowOpacity: parseInt(e.target.value, 10) / 100 });
+        refreshBoardForCurrentContext(shadowRoot);
+      });
+      arrowOpSlider.addEventListener('change', (e) => {
+        syncAndApply({ arrowOpacity: parseInt(e.target.value, 10) / 100 }, null, true);
+        refreshBoardForCurrentContext(shadowRoot);
+      });
+    }
+
     const opSlider = shadowRoot.getElementById('ca-opacity-slider');
     if (opSlider) {
       opSlider.addEventListener('input', (e) => {
@@ -5956,6 +6335,22 @@
       });
     }
 
+    const soundTestBtn = shadowRoot.getElementById('ca-sound-test');
+    if (soundTestBtn) {
+      soundTestBtn.addEventListener('click', () => {
+        const cur = getSettings();
+        const previewVol = Math.max(0.1, cur.soundVolume || 0.35);
+        soundApi.playCue('ready', { ...cur, soundEnabled: true, soundVolume: previewVol }, true);
+        soundApi.showToast(shadowRoot, `Cue preview (${Math.round(previewVol * 100)}%)`, cur.notificationsEnabled);
+      });
+    }
+
+    shadowRoot.querySelectorAll('[data-setting-sound-scope]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        syncAndApply({ soundScope: btn.dataset.settingSoundScope }, `Cue scope: ${btn.textContent}`, true);
+      });
+    });
+
     const notifyToggle = shadowRoot.getElementById('ca-notify-toggle');
     if (notifyToggle) {
       notifyToggle.addEventListener('click', () => {
@@ -5980,6 +6375,16 @@
       });
     }
 
+    const resetShortcutsBtn = shadowRoot.getElementById('ca-reset-shortcuts');
+    if (resetShortcutsBtn && storageApi && typeof storageApi.resetShortcuts === 'function') {
+      resetShortcutsBtn.addEventListener('click', () => {
+        const next = storageApi.resetShortcuts();
+        applyVisualSettings(shadowRoot, host, container, next);
+        syncSettingsDrawerUI(shadowRoot, next);
+        soundApi.showToast(shadowRoot, 'Shortcuts reset to defaults', next.notificationsEnabled);
+      });
+    }
+
     const resetBtn = shadowRoot.getElementById('ca-reset-settings');
     if (resetBtn && storageApi) {
       resetBtn.addEventListener('click', () => {
@@ -5987,10 +6392,17 @@
         engineElo = def.elo;
         analysisDepth = def.depth;
         myMovesOnly = def.myMovesOnly;
-        eloSelect.value = String(engineElo);
-        eloSelect.classList.remove('ca-elo-limited');
-        depthSelect.value = String(analysisDepth);
-        myMovesBtn.classList.toggle('ca-toggle-on', myMovesOnly);
+        const eloSelEl = shadowRoot.getElementById('ca-elo-select');
+        const depthSelEl = shadowRoot.getElementById('ca-depth-select');
+        const myMovesEl = shadowRoot.getElementById('ca-mymoves-btn');
+        const bestDepthEl = shadowRoot.getElementById('ca-best-depth');
+        if (eloSelEl) {
+          eloSelEl.value = String(engineElo);
+          eloSelEl.classList.remove('ca-elo-limited');
+        }
+        if (depthSelEl) depthSelEl.value = String(analysisDepth);
+        if (myMovesEl) myMovesEl.classList.toggle('ca-toggle-on', myMovesOnly);
+        if (bestDepthEl) bestDepthEl.textContent = `D${analysisDepth}`;
         applyVisualSettings(shadowRoot, host, container, def);
         syncSettingsDrawerUI(shadowRoot, def);
         selectedSuggestionIdx = 0;
@@ -6002,16 +6414,22 @@
         puzzleSession = null;
         puzzleSelectedSq = null;
         puzzleCustomOpen = false;
+        gameScanActive = false;
+        gameScanQueue = [];
+        variationExplorer = null;
+        varSelectedSq = null;
         refreshBlindModeView(shadowRoot);
         startOrRefreshPuzzleMode(shadowRoot, false);
         refreshThreatDetection(shadowRoot, lastFEN);
         refreshSuggestionView(shadowRoot, lastFEN);
+        refreshAnalysisPanel(shadowRoot);
+        refreshBoardForCurrentContext(shadowRoot);
         soundApi.showToast(shadowRoot, 'Preferences reset', def.notificationsEnabled);
         analyzeCurrentPosition(false);
       });
     }
 
-    // Interactive shortcut rebinding
+    // Interactive shortcut rebinding with duplicate-conflict resolution
     shadowRoot.querySelectorAll('[data-shortcut-action]').forEach((btn) => {
       btn.addEventListener('click', () => {
         if (!shortcutsApi) return;
@@ -6031,8 +6449,16 @@
           const combo = shortcutsApi.eventToCombo(e);
           if (!combo) return;
           cleanup();
-          const cur = getSettings().shortcuts;
-          syncAndApply({ shortcuts: { ...cur, [action]: combo } }, `Shortcut: ${combo}`, true);
+          const cur = { ...getSettings().shortcuts };
+          const conflict = typeof shortcutsApi.findConflict === 'function'
+            ? shortcutsApi.findConflict(cur, action, combo)
+            : null;
+          if (conflict) {
+            cur[conflict] = cur[action] || '';
+          }
+          cur[action] = combo;
+          const toast = conflict ? `Swapped ${combo} (from ${conflict})` : `Shortcut: ${combo}`;
+          syncAndApply({ shortcuts: cur }, toast, true);
         };
 
         const cleanup = () => {
@@ -6058,8 +6484,36 @@
           pinPanel: togglePinState,
           analyzeNow: () => analyzeCurrentPosition(true),
           stopAnalysis: () => stopCurrentAnalysis(),
+          toggleSuggest: handleToggleSuggestionMode,
+          toggleThreats: handleToggleThreatDetection,
+          toggleAnalysis: handleToggleAdvancedAnalysis,
         }
       );
+    }
+
+    // Live cross-tab synchronization when preferences update in another Chrome tab
+    if (storageApi && typeof storageApi.subscribe === 'function') {
+      storageApi.subscribe((next, meta) => {
+        if (!meta || !meta.external) return;
+        engineElo = next.elo;
+        analysisDepth = next.depth;
+        myMovesOnly = next.myMovesOnly;
+        const eloSelEl = shadowRoot.getElementById('ca-elo-select');
+        const depthSelEl = shadowRoot.getElementById('ca-depth-select');
+        const myMovesEl = shadowRoot.getElementById('ca-mymoves-btn');
+        const bestDepthEl = shadowRoot.getElementById('ca-best-depth');
+        if (eloSelEl) {
+          eloSelEl.value = String(engineElo);
+          eloSelEl.classList.toggle('ca-elo-limited', engineElo < 3600);
+        }
+        if (depthSelEl) depthSelEl.value = String(analysisDepth);
+        if (myMovesEl) myMovesEl.classList.toggle('ca-toggle-on', myMovesOnly);
+        if (bestDepthEl) bestDepthEl.textContent = `D${analysisDepth}`;
+        applyVisualSettings(shadowRoot, host, container, next);
+        syncSettingsDrawerUI(shadowRoot, next);
+        refreshBoardForCurrentContext(shadowRoot);
+        refreshAnalysisPanel(shadowRoot);
+      });
     }
 
     // ── Make the panel draggable (with pin guard & viewport clamping) ──────
