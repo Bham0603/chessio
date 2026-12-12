@@ -1,61 +1,68 @@
 /* =============================================================================
- * styles.css — Chess Assistant Shadow DOM Styles
+ * styles.css — Chessio 2.0 Shadow DOM Design System
  * =============================================================================
- * All styles are encapsulated inside the Shadow DOM.
- * No class names or styles will leak to/from the host chess page.
- *
- * Design: Dark glassmorphism with vibrant accent colors.
+ * Encapsulated inside Shadow DOM so host-site styles cannot leak in or out.
+ * Aesthetic: Dark smoked glass, thin borders, soft shadows, restrained accents.
  * ============================================================================= */
 
-/* ── CSS Custom Properties (Design Tokens) ──────────────────────────────────── */
-
 :host {
-  --ca-bg-primary: rgba(15, 15, 30, 0.92);
-  --ca-bg-secondary: rgba(25, 25, 50, 0.85);
-  --ca-bg-hover: rgba(40, 40, 70, 0.9);
-  --ca-border: rgba(100, 100, 180, 0.2);
-  --ca-border-bright: rgba(130, 130, 220, 0.35);
+  --ca-bg-primary: rgba(14, 15, 18, 0.86);
+  --ca-bg-secondary: rgba(20, 22, 27, 0.78);
+  --ca-bg-elevated: rgba(255, 255, 255, 0.04);
+  --ca-bg-hover: rgba(255, 255, 255, 0.09);
 
-  --ca-text-primary: #e2e8f0;
-  --ca-text-secondary: #94a3b8;
-  --ca-text-muted: #64748b;
+  --ca-border: rgba(255, 255, 255, 0.09);
+  --ca-border-bright: rgba(255, 255, 255, 0.18);
 
-  --ca-accent-green: #22c55e;
-  --ca-accent-yellow: #eab308;
-  --ca-accent-orange: #f97316;
-  --ca-accent-blue: #3b82f6;
+  --ca-text-primary: #f1f5f9;
+  --ca-text-secondary: #9ca3af;
+  --ca-text-muted: #6b7280;
 
-  --ca-board-light: #f0d9b5;
-  --ca-board-dark: #b58863;
+  --ca-accent-green: #4ade80;
+  --ca-accent-green-bg: rgba(74, 222, 128, 0.14);
+  --ca-accent-green-border: rgba(74, 222, 128, 0.35);
+
+  --ca-accent-red: #f87171;
+  --ca-accent-red-bg: rgba(248, 113, 113, 0.14);
+  --ca-accent-red-border: rgba(248, 113, 113, 0.35);
+
+  --ca-accent-amber: #fbbf24;
+  --ca-accent-amber-border: rgba(251, 191, 36, 0.45);
+
+  --ca-board-light: #e5d5bc;
+  --ca-board-dark: #9e7b5a;
 
   --ca-radius: 12px;
   --ca-radius-sm: 6px;
-  --ca-shadow: 0 8px 32px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.3);
-  --ca-transition: 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+  --ca-shadow: 0 16px 40px rgba(0, 0, 0, 0.55), 0 1px 0 rgba(255, 255, 255, 0.06) inset;
+  --ca-transition: 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+
+  --ca-font-sans: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --ca-font-mono: 'JetBrains Mono', 'Fira Code', 'Consolas', monospace;
 }
 
 /* ── Main Container ─────────────────────────────────────────────────────────── */
 
 .chess-assistant {
-  width: 328px;
+  width: 332px;
   background: var(--ca-bg-primary);
-  backdrop-filter: blur(20px) saturate(180%);
-  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
   border: 1px solid var(--ca-border);
   border-radius: var(--ca-radius);
   box-shadow: var(--ca-shadow);
   overflow: hidden;
-  font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
-  font-size: 13px;
+  font-family: var(--ca-font-sans);
+  font-size: 12.5px;
   color: var(--ca-text-primary);
   user-select: none;
-  animation: ca-slide-in 0.4s cubic-bezier(0.16, 1, 0.3, 1);
+  animation: ca-slide-in 0.25s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 @keyframes ca-slide-in {
   from {
     opacity: 0;
-    transform: translateY(-16px) scale(0.96);
+    transform: translateY(-10px) scale(0.98);
   }
   to {
     opacity: 1;
@@ -69,10 +76,11 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 14px;
+  padding: 9px 12px;
   background: var(--ca-bg-secondary);
   border-bottom: 1px solid var(--ca-border);
   cursor: grab;
+  gap: 8px;
 }
 
 .ca-header:active {
@@ -82,46 +90,55 @@
 .ca-header-title {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
+  min-width: 0;
 }
 
 .ca-icon {
-  font-size: 20px;
+  font-size: 16px;
   line-height: 1;
-  filter: drop-shadow(0 0 6px rgba(59, 130, 246, 0.5));
+  color: var(--ca-text-primary);
+  opacity: 0.9;
 }
 
 .ca-title-text {
   font-weight: 600;
-  font-size: 14px;
+  font-size: 13px;
   letter-spacing: -0.01em;
-  background: linear-gradient(135deg, #e2e8f0, #94a3b8);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  background-clip: text;
+  color: var(--ca-text-primary);
+  white-space: nowrap;
+}
+
+.ca-version-badge {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--ca-text-muted);
+  letter-spacing: 0.02em;
 }
 
 .ca-header-controls {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 /* ── Buttons ────────────────────────────────────────────────────────────────── */
 
 .ca-btn {
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
   display: flex;
   align-items: center;
   justify-content: center;
   border: 1px solid var(--ca-border);
   border-radius: var(--ca-radius-sm);
-  background: transparent;
+  background: var(--ca-bg-elevated);
   color: var(--ca-text-secondary);
-  font-size: 12px;
+  font-size: 11.5px;
   cursor: pointer;
-  transition: all var(--ca-transition);
+  transition: background var(--ca-transition), border-color var(--ca-transition), color var(--ca-transition);
+  padding: 0;
 }
 
 .ca-btn:hover {
@@ -131,39 +148,39 @@
 }
 
 .ca-close-btn:hover {
-  background: rgba(239, 68, 68, 0.2);
-  border-color: rgba(239, 68, 68, 0.4);
-  color: #ef4444;
+  background: var(--ca-accent-red-bg);
+  border-color: var(--ca-accent-red-border);
+  color: var(--ca-accent-red);
 }
 
-/* "My moves only" toggle — highlighted (green) when active */
 .ca-toggle-on {
-  background: rgba(34, 197, 94, 0.18);
-  border-color: rgba(34, 197, 94, 0.45);
-  color: #22c55e;
+  background: var(--ca-accent-green-bg);
+  border-color: var(--ca-accent-green-border);
+  color: var(--ca-accent-green);
 }
 
 .ca-toggle-on:hover {
-  background: rgba(34, 197, 94, 0.28);
-  border-color: rgba(34, 197, 94, 0.6);
-  color: #22c55e;
+  background: rgba(74, 222, 128, 0.22);
+  border-color: rgba(74, 222, 128, 0.5);
+  color: var(--ca-accent-green);
 }
 
-/* ── Depth Selector ─────────────────────────────────────────────────────────── */
+/* ── Select Controls ────────────────────────────────────────────────────────── */
 
 .ca-depth-select,
 .ca-elo-select {
-  height: 26px;
+  height: 24px;
   padding: 0 6px;
   border: 1px solid var(--ca-border);
   border-radius: var(--ca-radius-sm);
-  background: transparent;
+  background: var(--ca-bg-elevated);
   color: var(--ca-text-secondary);
   font-size: 11px;
-  font-family: inherit;
+  font-family: var(--ca-font-sans);
+  font-weight: 500;
   cursor: pointer;
   outline: none;
-  transition: all var(--ca-transition);
+  transition: background var(--ca-transition), border-color var(--ca-transition), color var(--ca-transition);
   appearance: none;
   -webkit-appearance: none;
 }
@@ -179,33 +196,32 @@
 
 .ca-depth-select option,
 .ca-elo-select option {
-  background: #1a1a2e;
-  color: #e2e8f0;
+  background: #16181d;
+  color: var(--ca-text-primary);
 }
 
-/* Tint the strength selector when it is below full power, as a reminder that
-   the suggested moves are intentionally weakened to match a lower-rated level. */
 .ca-elo-select.ca-elo-limited {
-  border-color: rgba(234, 179, 8, 0.5);
-  color: #eab308;
+  border-color: var(--ca-accent-amber-border);
+  color: var(--ca-accent-amber);
 }
 
-/* ── Body (Board + Eval Bar) ────────────────────────────────────────────────── */
+/* ── Body (Eval Bar + Mini-Board) ───────────────────────────────────────────── */
 
 .ca-body {
   display: flex;
   padding: 12px;
   gap: 10px;
+  align-items: stretch;
 }
 
 /* ── Evaluation Bar ─────────────────────────────────────────────────────────── */
 
 .ca-eval-bar {
   position: relative;
-  width: 12px;
-  min-width: 12px;
+  width: 14px;
+  min-width: 14px;
   height: 280px;
-  background: linear-gradient(to bottom, #1a1a2e 0%, #1a1a2e 100%);
+  background: #1c1f26;
   border-radius: var(--ca-radius-sm);
   border: 1px solid var(--ca-border);
   overflow: hidden;
@@ -218,9 +234,9 @@
   left: 0;
   right: 0;
   height: 50%;
-  background: linear-gradient(to top, #f8f8f8, #e0e0e0);
+  background: linear-gradient(to top, #e5e7eb, #f8fafc);
   border-radius: 0 0 4px 4px;
-  transition: height 0.4s cubic-bezier(0.4, 0, 0.2, 1);
+  transition: height 0.35s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 .ca-eval-label {
@@ -230,13 +246,14 @@
   transform: translate(-50%, -50%);
   font-size: 9px;
   font-weight: 700;
-  font-family: 'JetBrains Mono', 'Fira Code', 'Consolas', monospace;
+  font-family: var(--ca-font-mono);
   color: var(--ca-text-secondary);
-  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
   z-index: 2;
   writing-mode: vertical-rl;
   text-orientation: mixed;
-  letter-spacing: 0.5px;
+  letter-spacing: 0.4px;
+  pointer-events: none;
 }
 
 /* ── Mini-Board ─────────────────────────────────────────────────────────────── */
@@ -246,6 +263,8 @@
   width: 280px;
   height: 280px;
   flex-shrink: 0;
+  border-radius: var(--ca-radius-sm);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
 }
 
 .ca-board {
@@ -263,15 +282,13 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 30px;
+  font-size: 29px;
   line-height: 1;
-  /* Symbol fonts with the cleanest chess glyphs, in order of preference. */
   font-family: "Segoe UI Symbol", "Noto Sans Symbols 2", "DejaVu Sans", sans-serif;
   font-weight: 400;
-  /* Crisper glyph edges */
   -webkit-font-smoothing: antialiased;
   text-rendering: geometricPrecision;
-  transition: background-color 0.2s ease;
+  transition: background-color 0.15s ease;
 }
 
 .ca-light {
@@ -282,26 +299,18 @@
   background-color: var(--ca-board-dark);
 }
 
-/* White pieces: bright fill with a clean dark outline so they read as proper
-   "white set" pieces (white body, dark border) on both light and dark squares. */
 .ca-white-piece {
   color: #fcfcfa;
-  -webkit-text-stroke: 1.2px #2a2118;
-  text-shadow:
-    0 1px 1px rgba(0, 0, 0, 0.35),
-    0 0 1px rgba(0, 0, 0, 0.5);
-  filter: drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.45));
+  -webkit-text-stroke: 1.15px #262018;
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.35);
+  filter: drop-shadow(0 1px 1.2px rgba(0, 0, 0, 0.4));
 }
 
-/* Black pieces: deep solid fill with a faint light rim for separation from
-   the dark squares. */
 .ca-black-piece {
-  color: #2a2a2a;
-  -webkit-text-stroke: 1px #050505;
-  text-shadow:
-    0 1px 1px rgba(0, 0, 0, 0.55),
-    0 0 1px rgba(255, 255, 255, 0.25);
-  filter: drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.5));
+  color: #232325;
+  -webkit-text-stroke: 0.9px #070708;
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.5);
+  filter: drop-shadow(0 1px 1.2px rgba(0, 0, 0, 0.45));
 }
 
 /* ── Arrow SVG Overlay ──────────────────────────────────────────────────────── */
@@ -319,12 +328,12 @@
 /* ── Footer ─────────────────────────────────────────────────────────────────── */
 
 .ca-footer {
-  padding: 10px 14px;
+  padding: 10px 12px;
   border-top: 1px solid var(--ca-border);
   background: var(--ca-bg-secondary);
 }
 
-/* ── PV Lines ───────────────────────────────────────────────────────────────── */
+/* ── Best Move & PV Lines ───────────────────────────────────────────────────── */
 
 .ca-pv-lines {
   display: flex;
@@ -337,15 +346,21 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 11px;
-  padding: 4px 6px;
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.03);
-  transition: background var(--ca-transition);
+  font-size: 11.5px;
+  padding: 5px 7px;
+  border-radius: var(--ca-radius-sm);
+  background: var(--ca-bg-elevated);
+  border: 1px solid transparent;
+  transition: background var(--ca-transition), border-color var(--ca-transition);
+}
+
+.ca-pv-line:first-child {
+  border-color: var(--ca-border);
+  background: rgba(255, 255, 255, 0.055);
 }
 
 .ca-pv-line:hover {
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--ca-bg-hover);
 }
 
 .ca-pv-loading {
@@ -353,28 +368,45 @@
   font-style: italic;
   justify-content: center;
   padding: 8px;
+  border-color: transparent !important;
 }
 
 .ca-pv-rank {
-  font-weight: 700;
-  font-size: 14px;
-  min-width: 18px;
-  text-align: center;
+  font-weight: 600;
+  font-size: 10px;
+  font-family: var(--ca-font-mono);
+  min-width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.06);
+  flex-shrink: 0;
 }
 
 .ca-pv-score {
-  font-family: 'JetBrains Mono', 'Fira Code', 'Consolas', monospace;
+  font-family: var(--ca-font-mono);
   font-weight: 600;
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--ca-text-primary);
   min-width: 44px;
   text-align: right;
+  flex-shrink: 0;
+}
+
+.ca-pv-score.ca-score-pos {
+  color: var(--ca-accent-green);
+}
+
+.ca-pv-score.ca-score-neg {
+  color: var(--ca-accent-red);
 }
 
 .ca-pv-moves {
-  color: var(--ca-text-muted);
-  font-family: 'JetBrains Mono', 'Fira Code', 'Consolas', monospace;
-  font-size: 10px;
+  color: var(--ca-text-secondary);
+  font-family: var(--ca-font-mono);
+  font-size: 10.5px;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -402,7 +434,6 @@
 
 .ca-status-dot.ca-active {
   background: var(--ca-accent-green);
-  box-shadow: 0 0 6px rgba(34, 197, 94, 0.5);
   animation: ca-pulse 2s infinite;
 }
 
@@ -411,7 +442,7 @@
     opacity: 1;
   }
   50% {
-    opacity: 0.5;
+    opacity: 0.45;
   }
 }
 
@@ -432,10 +463,10 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(100, 100, 180, 0.3);
+  background: rgba(255, 255, 255, 0.16);
   border-radius: 2px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(100, 100, 180, 0.5);
+  background: rgba(255, 255, 255, 0.28);
 }

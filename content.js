@@ -718,8 +718,7 @@
       ui.setStatus("Opponent's turn — waiting", false);
       const pvContainer = ui.shadowRoot.getElementById('ca-pv-lines');
       if (pvContainer) {
-        pvContainer.innerHTML =
-          '<div class="ca-pv-line ca-pv-loading">Opponent to move…</div>';
+        showPVMessage(ui.shadowRoot, 'Opponent to move…');
       }
       return;
     }
@@ -727,8 +726,7 @@
     ui.setStatus('Analyzing...', true);
     const pvContainer = ui.shadowRoot.getElementById('ca-pv-lines');
     if (pvContainer) {
-      pvContainer.innerHTML =
-        '<div class="ca-pv-line ca-pv-loading">Analyzing position...</div>';
+      showPVMessage(ui.shadowRoot, 'Analyzing position...');
     }
 
     // Send FEN to the background for Stockfish analysis
@@ -895,7 +893,8 @@
     header.innerHTML = `
       <div class="ca-header-title">
         <span class="ca-icon">♞</span>
-        <span class="ca-title-text">Chess Assistant</span>
+        <span class="ca-title-text">Chessio</span>
+        <span class="ca-version-badge">2.0</span>
       </div>
       <div class="ca-header-controls">
         <select class="ca-elo-select" id="ca-elo-select" title="Engine strength — match your opponent's Elo so the suggested moves look human, not 3600-perfect">
@@ -1246,40 +1245,64 @@
   }
 
   /**
+   * Show a single status/placeholder message inside #ca-pv-lines safely.
+   */
+  function showPVMessage(shadowRoot, text) {
+    const pvContainer = shadowRoot.getElementById('ca-pv-lines');
+    if (!pvContainer) return;
+    pvContainer.textContent = '';
+    const msgEl = document.createElement('div');
+    msgEl.className = 'ca-pv-line ca-pv-loading';
+    msgEl.textContent = text;
+    pvContainer.appendChild(msgEl);
+  }
+
+  /**
    * Update the PV lines display in the footer.
    */
   function updatePVLines(shadowRoot, lines) {
     const pvContainer = shadowRoot.getElementById('ca-pv-lines');
     if (!pvContainer) return;
 
-    const rankLabels = ['①', '②', '③'];
-    const rankColors = ['#22c55e', '#eab308', '#f97316'];
+    const rankColors = ['#4ade80', '#eab308', '#f97316'];
 
-    pvContainer.innerHTML = '';
+    pvContainer.textContent = '';
 
     for (let i = 0; i < Math.min(lines.length, 3); i++) {
       const line = lines[i];
       const pvEl = document.createElement('div');
       pvEl.className = 'ca-pv-line';
 
-      // Score display
       let scoreText;
+      let scoreClass = 'ca-pv-score';
       if (line.score.type === 'mate') {
         scoreText = `M${Math.abs(line.score.value)}`;
+        scoreClass += line.score.value > 0 ? ' ca-score-pos' : ' ca-score-neg';
       } else {
         const pawns = line.score.value / 100;
         scoreText = (pawns >= 0 ? '+' : '') + pawns.toFixed(1);
+        if (line.score.value > 30) scoreClass += ' ca-score-pos';
+        else if (line.score.value < -30) scoreClass += ' ca-score-neg';
       }
 
-      // Show first 5 moves of the PV
       const movesText = (line.pv || []).slice(0, 5).join(' ');
 
-      pvEl.innerHTML = `
-        <span class="ca-pv-rank" style="color: ${rankColors[i]}">${rankLabels[i]}</span>
-        <span class="ca-pv-score">${scoreText}</span>
-        <span class="ca-pv-moves">${movesText}</span>
-      `;
+      const rankSpan = document.createElement('span');
+      rankSpan.className = 'ca-pv-rank';
+      rankSpan.style.color = rankColors[i];
+      rankSpan.textContent = String(i + 1);
 
+      const scoreSpan = document.createElement('span');
+      scoreSpan.className = scoreClass;
+      scoreSpan.textContent = scoreText;
+
+      const movesSpan = document.createElement('span');
+      movesSpan.className = 'ca-pv-moves';
+      movesSpan.textContent = movesText;
+
+      pvEl.appendChild(rankSpan);
+      pvEl.appendChild(scoreSpan);
+      pvEl.appendChild(movesSpan);
       pvContainer.appendChild(pvEl);
     }
   }
@@ -1291,10 +1314,17 @@
     const statusEl = shadowRoot.getElementById('ca-status');
     if (!statusEl) return;
 
-    statusEl.innerHTML = `
-      <span class="ca-status-dot ${isActive ? 'ca-active' : ''}"></span>
-      <span class="ca-status-text">${text}</span>
-    `;
+    statusEl.textContent = '';
+
+    const dot = document.createElement('span');
+    dot.className = `ca-status-dot${isActive ? ' ca-active' : ''}`;
+
+    const textSpan = document.createElement('span');
+    textSpan.className = 'ca-status-text';
+    textSpan.textContent = text;
+
+    statusEl.appendChild(dot);
+    statusEl.appendChild(textSpan);
   }
 
   /**
@@ -1470,11 +1500,7 @@
         const statusText = isCheckmate ? 'Checkmate' : 'Game Over — No legal moves';
 
         ui.setStatus(statusText, false);
-        const pvContainer = ui.shadowRoot.getElementById('ca-pv-lines');
-        if (pvContainer) {
-          pvContainer.innerHTML =
-            `<div class="ca-pv-line ca-pv-loading">${statusText}</div>`;
-        }
+        showPVMessage(ui.shadowRoot, statusText);
         return;
       }
 
