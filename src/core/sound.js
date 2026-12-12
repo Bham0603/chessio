@@ -3,6 +3,7 @@
 // =============================================================================
 // Generates lightweight, dependency-free audio cues via Web Audio API and
 // renders restrained smoked-glass toast alerts inside the Shadow DOM.
+// Reads centralized settings from window.__chessio.storage as single source of truth.
 // =============================================================================
 
 (function (global) {
@@ -11,6 +12,13 @@
   const ns = (global.__chessio = global.__chessio || { modules: {} });
 
   let audioCtx = null;
+
+  function getSettings() {
+    if (ns.storage && typeof ns.storage.get === 'function') {
+      return ns.storage.get();
+    }
+    return { soundEnabled: false, soundVolume: 0.35, notificationsEnabled: true };
+  }
 
   function getContext() {
     if (audioCtx) return audioCtx;
@@ -24,21 +32,17 @@
     return audioCtx;
   }
 
-  function playTone(freq, durationMs, volume, type = 'sine', delaySec = 0) {
-    const ctx = getContext();
-    if (!ctx) return;
-
+  function scheduleTone(ctx, freq, durationMs, volume, type, delaySec) {
     try {
-      if (ctx.state === 'suspended') {
-        ctx.resume().catch(() => {});
-      }
       const now = ctx.currentTime + delaySec;
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = type;
       osc.frequency.setValueAtTime(freq, now);
 
-      const safeVol = Math.max(0.01, Math.min(0.5, volume * 0.3));
+      const safeVol = Math.min(0.45, Math.max(0, volume * 0.45));
+      if (safeVol <= 0) return;
+
       gain.gain.setValueAtTime(0.0001, now);
       gain.gain.exponentialRampToValueAtTime(safeVol, now + 0.012);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + durationMs / 1000);
@@ -48,38 +52,73 @@
       osc.start(now);
       osc.stop(now + durationMs / 1000 + 0.02);
     } catch (_) {
-      // Audio playback before user gesture or restricted context must fail silently
+      // Ignore AudioContext scheduling errors
     }
   }
 
-  function playCue(kind, settings) {
-    if (!settings || !settings.soundEnabled) return;
+  function playTone(freq, durationMs, volume, type = 'sine', delaySec = 0) {
+    if (typeof volume !== 'number' || volume <= 0) return;
+    const ctx = getContext();
+    if (!ctx) return;
+
+    try {
+      if (ctx.state === 'suspended') {
+        ctx.resume()
+          .then(() => scheduleTone(ctx, freq, durationMs, volume, type, delaySec))
+          .catch(() => {});
+      } else {
+        scheduleTone(ctx, freq, durationMs, volume, type, delaySec);
+      }
+    } catch (_) {
+      // Autoplay restriction before user gesture must fail silently
+    }
+  }
+
+  function playCue(kind, overrideSettings = null) {
+    const settings = overrideSettings || getSettings();
+    if (!settings || !settings.soundEnabled) return false;
     const vol = typeof settings.soundVolume === 'number' ? settings.soundVolume : 0.35;
-    if (vol <= 0) return;
+    if (vol <= 0) return false;
 
     switch (kind) {
       case 'ready':
         playTone(523.25, 90, vol, 'sine', 0);
         playTone(659.25, 110, vol, 'sine', 0.07);
-        break;
+        return true;
       case 'result':
         playTone(440, 70, vol * 0.85, 'triangle', 0);
-        break;
+        return true;
       case 'toggle':
-        playTone(587.33, 55, vol * 0.7, 'sine', 0);
-        break;
+        playTone(587.33, 60, vol * 0.8, 'sine', 0);
+        return true;
       case 'notify':
-        playTone(493.88, 70, vol * 0.65, 'sine', 0);
-        break;
+        playTone(493.88, 70, vol * 0.75, 'sine', 0);
+        return true;
+      default:
+        return false;
     }
   }
 
   let toastTimer = null;
 
-  function showToast(shadowRoot, message, enabled = true) {
-    if (!shadowRoot || !enabled) return;
+  function hideToast(shadowRoot) {
+    clearTimeout(toastTimer);
+    if (!shadowRoot) return;
     const toast = shadowRoot.getElementById('ca-toast');
-    if (!toast) return;
+    if (toast) {
+      toast.classList.remove('ca-toast-visible');
+    }
+  }
+
+  function showToast(shadowRoot, message, overrideEnabled = null) {
+    if (!shadowRoot) return false;
+    const enabled = overrideEnabled !== null ? !!overrideEnabled : !!getSettings().notificationsEnabled;
+    if (!enabled) {
+      hideToast(shadowRoot);
+      return false;
+    }
+    const toast = shadowRoot.getElementById('ca-toast');
+    if (!toast) return false;
 
     toast.textContent = message;
     toast.classList.add('ca-toast-visible');
@@ -88,10 +127,12 @@
     toastTimer = setTimeout(() => {
       toast.classList.remove('ca-toast-visible');
     }, 1800);
+    return true;
   }
 
   ns.sound = {
     playCue,
     showToast,
+    hideToast,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

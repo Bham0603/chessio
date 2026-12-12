@@ -957,6 +957,14 @@
     container.dataset.theme = settings.theme || 'smoked-obsidian';
     container.style.setProperty('--ca-opacity', String(settings.opacity));
     container.style.setProperty('--ca-blur', `${settings.blur}px`);
+    if (host) {
+      host.style.setProperty('--ca-opacity', String(settings.opacity));
+      host.style.setProperty('--ca-blur', `${settings.blur}px`);
+    }
+    container.classList.toggle('ca-no-blur', !settings.blur || settings.blur <= 0);
+    if (!settings.notificationsEnabled && soundApi.hideToast) {
+      soundApi.hideToast(shadowRoot);
+    }
 
     const maxW = Math.max(280, window.innerWidth - 16);
     const safeWidth = Math.min(settings.width || 336, maxW);
@@ -1939,9 +1947,13 @@
     volInput.id = 'ca-volume-slider';
     volInput.className = 'ca-slider';
     volInput.title = 'Sound volume';
+    const volVal = document.createElement('span');
+    volVal.id = 'ca-volume-val';
+    volVal.className = 'ca-slider-val';
 
     audioRow.appendChild(audioPills);
     audioRow.appendChild(volInput);
+    audioRow.appendChild(volVal);
     audioSec.appendChild(audioRow);
 
     // 5. Keyboard Shortcuts
@@ -2016,7 +2028,10 @@
     const notifyToggle = shadowRoot.getElementById('ca-notify-toggle');
     if (notifyToggle) notifyToggle.classList.toggle('ca-active', !!settings.notificationsEnabled);
     const volSlider = shadowRoot.getElementById('ca-volume-slider');
-    if (volSlider) volSlider.value = String(Math.round((settings.soundVolume ?? 0.35) * 100));
+    const volVal = shadowRoot.getElementById('ca-volume-val');
+    const volPct = Math.round((settings.soundVolume ?? 0.35) * 100);
+    if (volSlider) volSlider.value = String(volPct);
+    if (volVal) volVal.textContent = `${volPct}%`;
 
     shadowRoot.querySelectorAll('[data-shortcut-action]').forEach((btn) => {
       const action = btn.dataset.shortcutAction;
@@ -2180,12 +2195,18 @@
       opSlider.addEventListener('input', (e) => {
         syncAndApply({ opacity: parseInt(e.target.value, 10) / 100 });
       });
+      opSlider.addEventListener('change', (e) => {
+        syncAndApply({ opacity: parseInt(e.target.value, 10) / 100 }, null, true);
+      });
     }
 
     const blSlider = shadowRoot.getElementById('ca-blur-slider');
     if (blSlider) {
       blSlider.addEventListener('input', (e) => {
         syncAndApply({ blur: parseInt(e.target.value, 10) });
+      });
+      blSlider.addEventListener('change', (e) => {
+        syncAndApply({ blur: parseInt(e.target.value, 10) }, null, true);
       });
     }
 
@@ -2202,8 +2223,12 @@
     if (notifyToggle) {
       notifyToggle.addEventListener('click', () => {
         const nextVal = !getSettings().notificationsEnabled;
-        const next = syncAndApply({ notificationsEnabled: nextVal }, null, true);
-        if (nextVal) soundApi.showToast(shadowRoot, 'Notifications enabled', true);
+        syncAndApply({ notificationsEnabled: nextVal }, null, true);
+        if (nextVal) {
+          soundApi.showToast(shadowRoot, 'Notifications enabled', true);
+        } else if (soundApi.hideToast) {
+          soundApi.hideToast(shadowRoot);
+        }
       });
     }
 
@@ -2211,6 +2236,10 @@
     if (volSlider) {
       volSlider.addEventListener('input', (e) => {
         syncAndApply({ soundVolume: parseInt(e.target.value, 10) / 100 });
+      });
+      volSlider.addEventListener('change', (e) => {
+        const next = syncAndApply({ soundVolume: parseInt(e.target.value, 10) / 100 }, null, true);
+        soundApi.playCue('toggle', next);
       });
     }
 
@@ -2391,6 +2420,7 @@
     if (message.type === 'ENGINE_READY' && window.__chessAssistantUI) {
       // Engine has initialized — update status from "Initializing engine..."
       window.__chessAssistantUI.setStatus('Engine ready', true);
+      soundApi.playCue('ready');
     }
 
     if (message.type === 'ENGINE_RESULT' && window.__chessAssistantUI) {
@@ -2451,6 +2481,7 @@
       const depth = data.lines?.[0]?.depth;
       const depthStr = depth != null ? `Depth ${depth}` : 'Complete';
       ui.setStatus(`${depthStr} — ${data.bestMove}`, true);
+      soundApi.playCue('result');
     }
 
     if (message.type === 'ENGINE_PROGRESS' && window.__chessAssistantUI) {
