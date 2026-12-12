@@ -448,9 +448,32 @@
     };
   }
 
+  function resolveTerminalScore(fen) {
+    const chess = ns.chess;
+    if (!chess || !fen) return null;
+    const state = chess.parseFEN(fen);
+    if (!state) return null;
+    if (chess.isCheckmate(state)) {
+      return {
+        type: 'mate',
+        value: 0,
+        winner: state.turn === 'b' ? 'white' : 'black',
+      };
+    }
+    if (chess.isStalemate(state) || chess.isInsufficientMaterial(state)) {
+      return { type: 'cp', value: 0, draw: true };
+    }
+    return null;
+  }
+
   function scoreToWhiteCP(score) {
     if (!score || typeof score.value !== 'number') return 0;
     if (score.type === 'mate') {
+      if (score.value === 0) {
+        if (score.winner === 'white') return 10000;
+        if (score.winner === 'black') return -10000;
+        return Object.is(score.value, -0) ? -10000 : 0;
+      }
       if (score.value > 0) return 10000 - Math.min(99, score.value) * 20;
       if (score.value < 0) return -10000 - Math.max(-99, score.value) * 20;
       return 0;
@@ -459,16 +482,26 @@
   }
 
   function scoreToMoverCP(whiteScore, moverColor) {
+    const sign = moverColor === 'black' || moverColor === 'b' ? -1 : 1;
+    if (whiteScore && whiteScore.type === 'mate' && whiteScore.value === 0 && whiteScore.winner) {
+      return scoreToWhiteCP(whiteScore) * sign;
+    }
     if (ns.suggestions && typeof ns.suggestions.scoreToMoverCP === 'function') {
       return ns.suggestions.scoreToMoverCP(whiteScore, moverColor === 'black' || moverColor === 'b' ? 'b' : 'w');
     }
-    const sign = moverColor === 'black' || moverColor === 'b' ? -1 : 1;
     return scoreToWhiteCP(whiteScore) * sign;
   }
 
   function formatEvalText(score) {
     if (!score || typeof score.value !== 'number') return '—';
-    if (score.type === 'mate') return `${score.value >= 0 ? '+' : '-'}M${Math.abs(score.value)}`;
+    if (score.type === 'mate') {
+      if (score.value === 0) {
+        if (score.winner === 'white') return '+M0';
+        if (score.winner === 'black') return '-M0';
+        return '#';
+      }
+      return `${score.value >= 0 ? '+' : '-'}M${Math.abs(score.value)}`;
+    }
     const p = score.value / 100;
     return `${p >= 0 ? '+' : ''}${p.toFixed(1)}`;
   }
@@ -549,7 +582,11 @@
       const beforeRes = lookup(mv.fenBefore);
       const afterRes = lookup(mv.fenAfter);
       const beforeScore = beforeRes?.lines?.[0]?.score || null;
-      const afterScore = afterRes?.lines?.[0]?.score || null;
+      let afterScore = afterRes?.lines?.[0]?.score || null;
+      const terminalAfter = resolveTerminalScore(mv.fenAfter);
+      if (terminalAfter && (!afterScore || (afterScore.type === 'mate' && afterScore.value === 0 && !afterScore.winner))) {
+        afterScore = terminalAfter;
+      }
       const bestMoveBefore = beforeRes?.bestMove || beforeRes?.lines?.[0]?.pv?.[0] || null;
 
       let classification = null;
@@ -738,6 +775,7 @@
     identifyOpening,
     classifyGamePhase,
     analyzePositionalInsights,
+    resolveTerminalScore,
     scoreToWhiteCP,
     scoreToMoverCP,
     formatEvalText,

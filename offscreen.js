@@ -28,6 +28,7 @@ let workerFallbackTimer = null;
 let isSearching = false;
 let stopSentForCurrent = false;
 let activeSearch = null; // { fen, depth, elo, multiPV, hashMB, tabId, requestId }
+let terminalInfoScore = null;
 let searchQueue = [];    // FIFO across distinct tabs; newest request replaces older for same tabId
 
 // Cached UCI option state to avoid redundant setoption calls
@@ -111,6 +112,7 @@ function restartEngine(tabId = null) {
   isSearching = false;
   stopSentForCurrent = false;
   activeSearch = null;
+  terminalInfoScore = null;
   pvLines = {};
   pendingCommands = [];
   moduleCommandQueue = [];
@@ -246,6 +248,14 @@ function sendToEngine(command) {
 function normalizeScoreToWhite(score, fen) {
   if (!score || typeof score.value !== 'number') return score;
   const turn = fen && fen.trim().split(/\s+/)[1] === 'b' ? 'b' : 'w';
+  if (score.type === 'mate' && score.value === 0) {
+    // UCI `score mate 0` means the side to move has no legal escape (checkmated)
+    return {
+      type: 'mate',
+      value: 0,
+      winner: turn === 'b' ? 'white' : 'black',
+    };
+  }
   if (turn === 'b') {
     return { type: score.type, value: -score.value };
   }
@@ -294,6 +304,10 @@ function handleEngineOutput(line) {
   if (line.startsWith('info depth')) {
     if (!activeSearch || stopSentForCurrent) return;
     const parsed = parseInfoLine(line);
+    if (parsed && parsed.isTerminalInfo && parsed.score) {
+      terminalInfoScore = normalizeScoreToWhite(parsed.score, activeSearch.fen);
+      return;
+    }
     if (parsed && parsed.pv && parsed.pv.length) {
       const mpv = parsed.multipv || 1;
       pvLines[mpv] = parsed;
@@ -319,6 +333,8 @@ function handleEngineOutput(line) {
     const bestMove = line.split(' ')[1];
     isSearching = false;
     const wasAborted = stopSentForCurrent || !activeSearch;
+    const savedTerminal = terminalInfoScore;
+    terminalInfoScore = null;
     stopSentForCurrent = false;
 
     if (wasAborted) {
@@ -353,6 +369,15 @@ function handleEngineOutput(line) {
           depth: pvLines[i].depth,
         });
       }
+    }
+
+    if ((!bestMove || bestMove === '(none)') && result.lines.length === 0 && savedTerminal) {
+      result.lines.push({
+        rank: 1,
+        score: savedTerminal,
+        pv: [],
+        depth: 0,
+      });
     }
 
     if (bestMove && bestMove !== '(none)') {
@@ -457,6 +482,9 @@ function parseInfoLine(line) {
     }
     i++;
   }
+  if (result.depth === 0 && result.score && (!result.pv || result.pv.length === 0)) {
+    return { depth: 0, score: result.score, pv: [], isTerminalInfo: true };
+  }
   return (result.depth && result.pv && result.pv.length > 0) ? result : null;
 }
 
@@ -479,6 +507,7 @@ function startSearch(req) {
   activeSearch = req;
   isSearching = true;
   stopSentForCurrent = false;
+  terminalInfoScore = null;
   pvLines = {};
 
   const targetMPV = Math.max(1, Math.min(5, req.multiPV || 3));

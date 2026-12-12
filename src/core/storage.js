@@ -63,6 +63,7 @@
     dock: 'top-right',
     position: { x: null, y: null },
     width: 336,
+    height: null,
     panelDensity: 'comfortable',
     minimized: false,
     visible: true,
@@ -182,6 +183,9 @@
     }
 
     out.width = Math.round(clamp(migrated.width, 280, 520, DEFAULTS.width));
+    out.height = (typeof migrated.height === 'number' && Number.isFinite(migrated.height))
+      ? Math.round(clamp(migrated.height, 260, 860, 540))
+      : null;
     if (VALID_DENSITIES.includes(migrated.panelDensity)) {
       out.panelDensity = migrated.panelDensity;
     }
