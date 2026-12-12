@@ -438,47 +438,284 @@
   // FEN CONVERSION UTILITY
   // ===========================================================================
 
-  /**
-   * Detect whose turn it is from the page's move list.
-   *
-   * Plies are 1-indexed: ply 1 = White's first move, ply 2 = Black's reply, …
-   * After the highest completed ply P, the side to move is White when P is even
-   * and Black when P is odd. Using the MAX ply (rather than counting elements)
-   * is robust against duplicate/variation nodes that would corrupt a raw count.
-   *
-   * @returns {'w'|'b'} Active color
-   */
-  function detectActiveTurn() {
-    try {
-      // 1) Most reliable: explicit ply numbers (Chess.com + Lichess both expose
-      //    data-ply on move nodes). Take the largest one.
-      let maxPly = 0;
-      document.querySelectorAll('[data-ply]').forEach((el) => {
-        const ply = parseInt(el.getAttribute('data-ply'), 10);
-        if (!isNaN(ply) && ply > maxPly) maxPly = ply;
-      });
-      if (maxPly > 0) {
-        return maxPly % 2 === 0 ? 'w' : 'b';
-      }
+  // ===========================================================================
+  // CHESS RULES, DEEP DOM QUERY & TURN DETECTION HELPERS
+  // ===========================================================================
 
-      // 2) Fallback: count individual move nodes (one selector at a time so we
-      //    never double-count an element that matches several selectors).
-      const moveSelectors = [
-        '.main-line-ply',        // Chess.com
-        '.move-text-component',  // Chess.com (older)
-        'kwdb',                  // Lichess move SAN tags
-        'l4x move, .tview2 move',// Lichess move list
-      ];
-      for (const sel of moveSelectors) {
-        const count = document.querySelectorAll(sel).length;
-        if (count > 0) {
-          return count % 2 === 0 ? 'w' : 'b';
+  let prevBoardGrid = null;
+
+  function chessApi() {
+    return (window.__chessio && window.__chessio.chess) || null;
+  }
+
+  /**
+   * Query elements matching a CSS selector across light DOM and open Shadow DOMs.
+   */
+  function queryAllDeep(selector, root = document) {
+    const results = [];
+    const seen = new Set();
+
+    function walk(node) {
+      if (!node || !node.querySelectorAll) return;
+      try {
+        node.querySelectorAll(selector).forEach((el) => {
+          if (!seen.has(el)) {
+            seen.add(el);
+            results.push(el);
+          }
+        });
+        const all = node.querySelectorAll('*');
+        for (let i = 0; i < all.length; i++) {
+          if (all[i].shadowRoot) {
+            walk(all[i].shadowRoot);
+          }
+        }
+      } catch (_) { /* ignore invalid selector */ }
+    }
+
+    walk(root);
+    return results;
+  }
+
+  function isPieceColor(ch, color) {
+    if (!ch) return false;
+    return color === 'w' ? ch === ch.toUpperCase() : ch === ch.toLowerCase();
+  }
+
+  function cloneBoard(board) {
+    return board.map((r) => r.slice());
+  }
+
+  function boardPlacementString(board) {
+    const api = chessApi();
+    if (api) return api.boardToPlacement(board);
+    const ranks = [];
+    for (let row = 0; row < 8; row++) {
+      let rankStr = '';
+      let emptyCount = 0;
+      for (let col = 0; col < 8; col++) {
+        if (!board[row][col]) emptyCount++;
+        else {
+          if (emptyCount > 0) { rankStr += emptyCount; emptyCount = 0; }
+          rankStr += board[row][col];
         }
       }
+      if (emptyCount > 0) rankStr += emptyCount;
+      ranks.push(rankStr);
+    }
+    return ranks.join('/');
+  }
 
-      // 3) No moves played yet → White to move.
-    } catch (e) {
-      // If anything fails, default to white.
+  function isKingInCheck(board, kingColor) {
+    const api = chessApi();
+    return api ? api.isInCheck(board, kingColor) : false;
+  }
+
+  function isMoveLegalForFEN(fen, uciMove) {
+    const api = chessApi();
+    if (api) return api.isLegalMove(fen, uciMove);
+    return !!(fen && uciMove && uciMove !== '(none)' && uciMove.length >= 4);
+  }
+
+  const SAN_TOKEN_RE = /^(?:O-O(?:-O)?|0-0(?:-0)?|[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?[+#!?]*)$/;
+
+  /**
+   * Read the authoritative ply count from Chess.com / Lichess move lists,
+   * piercing open Shadow DOMs and respecting selected/active move navigation.
+   * Returns null if no move list nodes are found.
+   */
+  function detectPlyFromMoveHistory(site) {
+    // 1) Selected/active move node with explicit data-ply (position navigation)
+    const activePlyNodes = queryAllDeep('[data-ply].selected, [data-ply].active, [data-ply].a1t');
+    for (const el of activePlyNodes) {
+      const ply = parseInt(el.getAttribute('data-ply'), 10);
+      if (!isNaN(ply) && ply > 0) return ply;
+    }
+
+    // 2) Explicit [data-ply] across move list containers (prefer main-line move lists)
+    const listRoots = queryAllDeep(
+      'wc-simple-move-list, wc-move-list, .vertical-move-list, .move-list, l4x, .tview2'
+    );
+    const searchRoots = listRoots.length > 0 ? listRoots : [document];
+
+    let maxPly = 0;
+    for (const root of searchRoots) {
+      const plyEls = queryAllDeep('[data-ply]', root);
+      for (const el of plyEls) {
+        const ply = parseInt(el.getAttribute('data-ply'), 10);
+        if (!isNaN(ply) && ply > maxPly) maxPly = ply;
+      }
+    }
+    if (maxPly > 0) return maxPly;
+
+    // 3) Count individual SAN ply nodes inside Chess.com / Lichess move lists
+    //    (carefully avoiding move-pair row wrappers so incomplete pairs count as 1!)
+    if (site === 'chesscom') {
+      const plySelectors = [
+        '.main-line-ply',
+        '.move-text-component',
+        '[data-node] .node-highlight-content',
+        '.node[data-node]',
+        '.white-move, .black-move',
+      ];
+      for (const root of searchRoots) {
+        for (const sel of plySelectors) {
+          const nodes = queryAllDeep(sel, root);
+          if (nodes.length > 0) {
+            // If user navigated to a selected node, stop counting at selected index
+            const selIdx = nodes.findIndex((n) => n.classList.contains('selected') || n.closest?.('.selected'));
+            return selIdx >= 0 ? selIdx + 1 : nodes.length;
+          }
+        }
+
+        // Fallback: parse raw SAN tokens from move-list text (handles "1. e4 e5 2. Nf3")
+        const rawText = (root.shadowRoot ? root.shadowRoot.textContent : root.textContent) || '';
+        const tokens = rawText.trim().split(/\s+/).filter((t) => SAN_TOKEN_RE.test(t));
+        if (tokens.length > 0) return tokens.length;
+      }
+    }
+
+    if (site === 'lichess') {
+      const lichessMoves = queryAllDeep('l4x kwdb, .tview2 kwdb, l4x move, .tview2 move');
+      if (lichessMoves.length > 0) {
+        const activeIdx = lichessMoves.findIndex((el) => el.classList.contains('a1t') || el.classList.contains('active'));
+        return activeIdx >= 0 ? activeIdx + 1 : lichessMoves.length;
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Detect which side made the most recent move using the host board's
+   * last-move square highlights (Chess.com .highlight.square-XY / Lichess square.last-move).
+   * Returns 'w' (White to move next), 'b' (Black to move next), or null if ambiguous.
+   */
+  function detectTurnFromLastMoveHighlight(board, site) {
+    const highlightedCoords = [];
+
+    if (site === 'chesscom') {
+      const boardEl = document.querySelector(CHESSCOM_CONFIG.boardSelector);
+      if (boardEl) {
+        const highlights = queryAllDeep('.highlight', boardEl);
+        for (const el of highlights) {
+          const cls = typeof el.className === 'string' ? el.className : '';
+          const m = cls.match(CHESSCOM_CONFIG.squareClassPattern);
+          if (m) {
+            const file = parseInt(m[1], 10) - 1;
+            const rank = parseInt(m[2], 10) - 1;
+            if (file >= 0 && file <= 7 && rank >= 0 && rank <= 7) {
+              highlightedCoords.push([7 - rank, file]);
+            }
+          }
+        }
+      }
+    } else if (site === 'lichess') {
+      const boardEl = document.querySelector(LICHESS_CONFIG.boardSelector);
+      if (boardEl) {
+        const rect = boardEl.getBoundingClientRect();
+        const sw = rect.width / 8;
+        const sh = rect.height / 8;
+        const wrap = boardEl.closest('.cg-wrap');
+        const isFlipped = (wrap && wrap.classList.contains('orientation-black')) || LICHESS_CONFIG.isFlipped();
+        const squares = boardEl.querySelectorAll('square.last-move');
+        for (const sq of squares) {
+          const tx = sq.style.transform || '';
+          const m = tx.match(/translate(?:3d)?\(\s*(-?[\d.]+)(px|%)\s*,\s*(-?[\d.]+)(px|%)/);
+          if (!m) continue;
+          let col = m[2] === '%' ? Math.round(parseFloat(m[1]) / 12.5) : (sw > 0 ? Math.round(parseFloat(m[1]) / sw) : -1);
+          let row = m[4] === '%' ? Math.round(parseFloat(m[3]) / 12.5) : (sh > 0 ? Math.round(parseFloat(m[3]) / sh) : -1);
+          if (col < 0 || col > 7 || row < 0 || row > 7) continue;
+          if (isFlipped) {
+            col = 7 - col;
+            row = 7 - row;
+          }
+          highlightedCoords.push([row, col]);
+        }
+      }
+    }
+
+    if (highlightedCoords.length === 0) return null;
+
+    let sawWhite = false;
+    let sawBlack = false;
+    for (const [r, c] of highlightedCoords) {
+      const p = board[r][c];
+      if (!p) continue;
+      if (isPieceColor(p, 'w')) sawWhite = true;
+      else sawBlack = true;
+    }
+
+    // If a White piece sits on the last-move square (and no Black piece does),
+    // White moved last → Black ('b') is to move next.
+    if (sawWhite && !sawBlack) return 'b';
+    if (sawBlack && !sawWhite) return 'w';
+    return null;
+  }
+
+  /**
+   * Detect which side moved between prevBoardGrid and current board.
+   */
+  function detectTurnFromBoardDiff(prevBoard, currBoard) {
+    if (!prevBoard || !currBoard) return null;
+    let whiteChanged = 0;
+    let blackChanged = 0;
+    let diffCount = 0;
+
+    for (let r = 0; r < 8; r++) {
+      for (let c = 0; c < 8; c++) {
+        const before = prevBoard[r][c];
+        const after = currBoard[r][c];
+        if (before === after) continue;
+        diffCount++;
+        if (after && isPieceColor(after, 'w')) whiteChanged++;
+        if (after && isPieceColor(after, 'b')) blackChanged++;
+      }
+    }
+
+    if (diffCount === 0 || diffCount > 6) return null;
+    if (whiteChanged > 0 && blackChanged === 0) return 'b';
+    if (blackChanged > 0 && whiteChanged === 0) return 'w';
+    return null;
+  }
+
+  /**
+   * Authoritative side-to-move detection derived solely from actual chess
+   * position, check legality, host move history, last-move highlights, and
+   * board transition diff — never from playerColor or boardOrientation.
+   *
+   * @param {Array<Array<string|null>>} board
+   * @returns {'w'|'b'} Active color
+   */
+  function detectActiveTurn(board) {
+    try {
+      const site = detectSite();
+
+      // 1) Exact starting position is always White to move (handles resets & new games)
+      if (board && boardPlacementString(board) === 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR') {
+        prevBoardGrid = cloneBoard(board);
+        return 'w';
+      }
+
+      // 2) Check legality guard: a side whose king is NOT to move cannot be in check
+      if (board) {
+        const whiteInCheck = isKingInCheck(board, 'w');
+        const blackInCheck = isKingInCheck(board, 'b');
+        if (blackInCheck && !whiteInCheck) return 'b';
+        if (whiteInCheck && !blackInCheck) return 'w';
+      }
+
+      // 3) Cross-check move history ply vs last-move highlight & board diff
+      const ply = detectPlyFromMoveHistory(site);
+      const plyTurn = ply !== null ? (ply % 2 === 0 ? 'w' : 'b') : null;
+      const highlightTurn = board ? detectTurnFromLastMoveHighlight(board, site) : null;
+      const diffTurn = board ? detectTurnFromBoardDiff(prevBoardGrid, board) : null;
+
+      if (diffTurn) return diffTurn;
+      if (highlightTurn) return highlightTurn;
+      if (plyTurn) return plyTurn;
+    } catch (_) {
+      // Fall through to safe default
     }
     return 'w';
   }
@@ -490,34 +727,9 @@
    * @returns {string} Complete FEN string
    */
   function boardToFEN(board) {
-    const ranks = [];
-
-    for (let row = 0; row < 8; row++) {
-      let rankStr = '';
-      let emptyCount = 0;
-
-      for (let col = 0; col < 8; col++) {
-        if (board[row][col] === null) {
-          emptyCount++;
-        } else {
-          if (emptyCount > 0) {
-            rankStr += emptyCount;
-            emptyCount = 0;
-          }
-          rankStr += board[row][col];
-        }
-      }
-
-      if (emptyCount > 0) {
-        rankStr += emptyCount;
-      }
-
-      ranks.push(rankStr);
-    }
+    const position = boardPlacementString(board);
 
     // Determine castling rights based on current piece positions
-    // White: King on e1 (row 7, col 4), Rooks on h1 (7, 7) and a1 (7, 0)
-    // Black: King on e8 (row 0, col 4), Rooks on h8 (0, 7) and a8 (0, 0)
     let castling = '';
     if (board[7][4] === 'K') {
       if (board[7][7] === 'R') castling += 'K';
@@ -529,10 +741,8 @@
     }
     if (castling === '') castling = '-';
 
-    // Join ranks with '/' and append metadata
-    // Try to detect active color; default others to safe values
-    const position = ranks.join('/');
-    const activeColor = detectActiveTurn();
+    const activeColor = detectActiveTurn(board);
+    prevBoardGrid = cloneBoard(board);
     return `${position} ${activeColor} ${castling} - 0 1`;
   }
 
@@ -568,38 +778,83 @@
   }
 
   // ===========================================================================
-  // BOARD ORIENTATION DETECTION
+  // PLAYER COLOR & VISUAL BOARD ORIENTATION (Strictly Decoupled)
   // ===========================================================================
 
   /**
-   * Detect which color the user is playing (for flipping the mini-board).
+   * Detect the host website's visual board flip state ('white' = unflipped, 'black' = flipped).
    * @returns {"white"|"black"}
    */
-  function detectPlayerColor() {
-    // Manual flip button takes precedence over auto-detection.
-    if (playerColorOverride) return playerColorOverride;
-
+  function autoDetectBoardOrientation() {
     const site = detectSite();
 
     if (site === 'chesscom') {
       const boardEl = document.querySelector(CHESSCOM_CONFIG.boardSelector);
       if (boardEl) {
-        // Check the board element itself and its shadow root for the flipped class
         const searchRoot = boardEl.shadowRoot || boardEl;
-        if (CHESSCOM_CONFIG.isFlipped(boardEl) ||
-            (boardEl.shadowRoot && searchRoot.querySelector('.board.flipped'))) {
+        if (
+          CHESSCOM_CONFIG.isFlipped(boardEl) ||
+          !!boardEl.closest('.flipped') ||
+          (boardEl.shadowRoot && !!searchRoot.querySelector('.board.flipped'))
+        ) {
+          return 'black';
+        }
+        const coordText = searchRoot.querySelector('svg.coordinates text');
+        if (coordText && coordText.textContent && coordText.textContent.trim() === '1') {
           return 'black';
         }
       }
     }
 
     if (site === 'lichess') {
-      if (LICHESS_CONFIG.isFlipped()) {
+      const boardEl = document.querySelector(LICHESS_CONFIG.boardSelector);
+      const wrap = boardEl ? boardEl.closest('.cg-wrap') : null;
+      if ((wrap && wrap.classList.contains('orientation-black')) || LICHESS_CONFIG.isFlipped()) {
         return 'black';
       }
     }
 
     return 'white';
+  }
+
+  /**
+   * Automatically detect the player's assigned color ('white' | 'black') from host DOM.
+   * Separated from visual boardOrientation so manual flip never alters playerColor.
+   * @returns {"white"|"black"}
+   */
+  function autoDetectPlayerColor() {
+    const site = detectSite();
+    if (site === 'chesscom') {
+      // Check bottom player component color indicators if present on Chess.com
+      const bottomPlayer = document.querySelector(
+        '.board-layout-bottom .clock-component, .player-bottom .clock-component'
+      );
+      if (bottomPlayer) {
+        if (bottomPlayer.classList.contains('clock-black')) return 'black';
+        if (bottomPlayer.classList.contains('clock-white')) return 'white';
+      }
+    }
+    return autoDetectBoardOrientation();
+  }
+
+  /**
+   * Resolve user's assigned player color ('white' | 'black').
+   * Manual selection ('white' | 'black') overrides auto-detection.
+   */
+  function detectPlayerColor() {
+    const mode = getSettings().playerColor || 'auto';
+    if (mode === 'white' || mode === 'black') return mode;
+    return autoDetectPlayerColor();
+  }
+
+  /**
+   * Resolve visual mini-board & arrow orientation ('white' | 'black').
+   * Completely independent of playerColor.
+   */
+  function resolveBoardOrientation() {
+    const orient = getSettings().boardOrientation || 'auto';
+    if (orient === 'white' || orient === 'black') return orient;
+    return autoDetectBoardOrientation();
   }
 
   // ===========================================================================
@@ -648,97 +903,155 @@
       watchdogRetries++;
       if (ui) ui.setStatus('Engine slow — retrying…', true);
       console.warn(`[Chess Assistant] Engine silent — retry ${watchdogRetries}/${MAX_WATCHDOG_RETRIES}`);
-      chrome.runtime.sendMessage({ type: 'STOP_ENGINE' });
+      chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId });
       chrome.runtime.sendMessage({
-        type: 'ANALYZE_FEN', fen, depth: analysisDepth, elo: engineElo,
+        type: 'ANALYZE_FEN', fen, depth: analysisDepth, elo: engineElo, requestId: activeRequestId,
       });
       armWatchdog(fen, true); // keep watching, preserving the retry count
     }, getWatchdogTimeout());
   }
 
-  // ── User-facing orientation / move-filter state ─────────────────────────────
-  // playerColorOverride: null = auto-detect from the site; otherwise force
-  //   'white' | 'black'. Set by the manual flip button when auto-detection is
-  //   wrong (or the user just wants the other perspective).
-  let playerColorOverride = null;
-  // myMovesOnly: when true, only analyze and draw arrows while it is the user's
-  //   own turn. Stops the engine from suggesting the opponent's best moves.
   let myMovesOnly = true;
-  // Cache of the most recent engine PV lines so we can re-render arrows when the
-  // user flips the board without waiting for a fresh analysis.
   let lastLines = null;
+  let activeRequestId = 0;
+  let engineState = 'initializing';
+  let observedBoardEl = null;
+  let boardObserver = null;
+  let shadowBoardObserver = null;
 
-  /**
-   * Compare only the piece-placement portion of two FEN strings.
-   * This avoids false negatives from metadata differences (turn, castling, etc.)
-   */
-  function fenPositionPart(fen) {
-    return fen ? fen.split(' ')[0] : '';
+  function updateEngineCenterState(state, detail = null) {
+    engineState = state;
+    const ui = window.__chessAssistantUI;
+    if (!ui || !ui.shadowRoot) return;
+    const stateLabel = ui.shadowRoot.getElementById('ca-engine-state-label');
+    if (stateLabel) {
+      const names = {
+        initializing: 'Initializing…',
+        ready: 'Ready',
+        analyzing: 'Analyzing',
+        paused: 'Paused (Manual)',
+        stopped: 'Stopped',
+        error: 'Error',
+      };
+      stateLabel.textContent = detail ? `${names[state] || state} · ${detail}` : (names[state] || state);
+    }
   }
 
-  /**
-   * Process a newly detected position: update the UI and trigger engine analysis.
-   */
+  function fenPositionKey(fen) {
+    if (!fen) return '';
+    const parts = fen.trim().split(/\s+/);
+    return `${parts[0] || ''} ${parts[1] || 'w'}`;
+  }
+
+  let lastEffectiveColor = null;
+  let lastEffectiveOrientation = null;
+
   function processNewPosition(fen) {
-    // Only re-analyze if the piece placement actually changed
-    if (fenPositionPart(fen) === fenPositionPart(lastFEN)) return;
-    lastFEN = fen;
+    const curPlayerColor = detectPlayerColor();
+    const curOrientation = resolveBoardOrientation();
+    const posChanged = fenPositionKey(fen) !== fenPositionKey(lastFEN);
+    const colorChanged = curPlayerColor !== lastEffectiveColor;
+    const orientChanged = curOrientation !== lastEffectiveOrientation;
 
-    console.log('[Chess Assistant] New position detected:', fen);
-    analyzeCurrentPosition();
+    if (!posChanged && !colorChanged && !orientChanged) return;
+
+    lastFEN = fen;
+    lastEffectiveColor = curPlayerColor;
+    lastEffectiveOrientation = curOrientation;
+
+    if (posChanged) {
+      lastLines = null;
+      console.log('[Chessio] New position detected:', fen);
+      analyzeCurrentPosition(false);
+    } else if (colorChanged) {
+      console.log('[Chessio] Auto player color updated:', curPlayerColor);
+      analyzeCurrentPosition(false);
+    } else if (orientChanged && window.__chessAssistantUI) {
+      window.__chessAssistantUI.updateBoard(fen, curOrientation);
+      if (lastLines) {
+        window.__chessAssistantUI.updateArrows(lastLines, curOrientation);
+      }
+    }
   }
 
-  /**
-   * Render the current position (lastFEN) and either trigger analysis or, when
-   * "my moves only" is on and it is the opponent's turn, show a waiting state.
-   * Safe to call repeatedly (e.g. after the user flips the board or toggles the
-   * move filter) — it does not depend on the position having changed.
-   */
-  function analyzeCurrentPosition() {
+  function analyzeCurrentPosition(forceRun = false) {
     const fen = lastFEN;
     if (!fen || !window.__chessAssistantUI) return;
 
     const ui = window.__chessAssistantUI;
+    const settings = getSettings();
     const playerColor = detectPlayerColor();
+    const boardOrientation = resolveBoardOrientation();
+    const multiPV = settings.multiPV || 3;
+    const hashMB = settings.hashMB || 16;
+    const autoAnalysis = settings.autoAnalysis !== false;
+    const eloLabel = engineElo >= 3600 ? 'Max' : String(engineElo);
 
-    // Always reflect the live position on the mini-board.
-    ui.updateBoard(fen, playerColor);
+    lastEffectiveColor = playerColor;
+    lastEffectiveOrientation = boardOrientation;
 
-    // Whose move is it? The active-color field of the FEN we built.
-    const activeColor = fen.split(' ')[1] === 'b' ? 'black' : 'white';
-    const isMyTurn = activeColor === playerColor;
+    ui.updateBoard(fen, boardOrientation);
 
-    // When the filter is on and it's the opponent to move, don't analyze —
-    // suppress arrows/PV so we never surface the opponent's best move.
-    if (myMovesOnly && !isMyTurn) {
+    const sideToMove = fen.split(' ')[1] === 'b' ? 'black' : 'white';
+    const isMyTurn = sideToMove === playerColor;
+
+    activeRequestId++;
+
+    if (myMovesOnly && !isMyTurn && !forceRun) {
       clearTimeout(analysisWatchdog);
       lastLines = null;
-      ui.updateArrows([], playerColor);
-      ui.updatePVLines([]);
-      ui.setStatus("Opponent's turn — waiting", false);
-      const pvContainer = ui.shadowRoot.getElementById('ca-pv-lines');
-      if (pvContainer) {
-        pvContainer.innerHTML =
-          '<div class="ca-pv-line ca-pv-loading">Opponent to move…</div>';
-      }
+      chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
+      ui.updateArrows([], boardOrientation);
+      ui.updatePVLines([], fen);
+      ui.setStatus(`Waiting (opponent turn) · MPV ${multiPV}`, 'idle');
+      updateEngineCenterState('ready', 'Opponent turn');
+      showPVMessage(ui.shadowRoot, 'Opponent to move…');
+      setBestMoveSummary(ui.shadowRoot, { evalText: '—', moveText: 'Opponent turn', depthText: 'WAIT', tone: 'neutral' });
       return;
     }
 
-    ui.setStatus('Analyzing...', true);
-    const pvContainer = ui.shadowRoot.getElementById('ca-pv-lines');
-    if (pvContainer) {
-      pvContainer.innerHTML =
-        '<div class="ca-pv-line ca-pv-loading">Analyzing position...</div>';
+    if (!autoAnalysis && !forceRun) {
+      clearTimeout(analysisWatchdog);
+      lastLines = null;
+      chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
+      ui.updateArrows([], boardOrientation);
+      ui.updatePVLines([], fen);
+      ui.setStatus(`Paused (Manual) · MPV ${multiPV} · ${eloLabel}`, 'paused');
+      updateEngineCenterState('paused');
+      showPVMessage(ui.shadowRoot, 'Manual mode — click Analyze (▶)');
+      setBestMoveSummary(ui.shadowRoot, { evalText: '—', moveText: 'Paused', depthText: `D${analysisDepth}`, tone: 'neutral' });
+      return;
     }
 
-    // Send FEN to the background for Stockfish analysis
+    lastLines = null;
+    ui.updateArrows([], boardOrientation);
+    ui.setStatus(`Analyzing D${analysisDepth} · MPV ${multiPV} · ${eloLabel}`, 'active');
+    updateEngineCenterState('analyzing', `D${analysisDepth}`);
+    showPVMessage(ui.shadowRoot, 'Analyzing position...');
+    setBestMoveSummary(ui.shadowRoot, { evalText: '…', moveText: 'Calculating', depthText: `D${analysisDepth}`, tone: 'neutral' });
+
+    const reqId = activeRequestId;
     chrome.runtime.sendMessage({
       type: 'ANALYZE_FEN',
       fen: fen,
       depth: analysisDepth,
       elo: engineElo,
+      multiPV,
+      hashMB,
+      requestId: reqId,
     });
     armWatchdog(fen);
+  }
+
+  function stopCurrentAnalysis() {
+    clearTimeout(analysisWatchdog);
+    activeRequestId++;
+    chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
+    const ui = window.__chessAssistantUI;
+    if (ui) {
+      ui.setStatus('Stopped by user', 'idle');
+      updateEngineCenterState('stopped');
+    }
   }
 
   /**
@@ -765,17 +1078,27 @@
     if (pollingInterval) return;
 
     pollingInterval = setInterval(() => {
+      if (observedBoardEl && !observedBoardEl.isConnected) {
+        console.log('[Chessio] Board replaced in SPA navigation; re-attaching observer...');
+        if (boardObserver) { boardObserver.disconnect(); boardObserver = null; }
+        if (shadowBoardObserver) { shadowBoardObserver.disconnect(); shadowBoardObserver = null; }
+        observedBoardEl = null;
+        lastFEN = null;
+        prevBoardGrid = null;
+        lastLines = null;
+        activeRequestId++;
+        startObserver();
+        return;
+      }
+
       const fen = extractFEN();
       if (!fen) return;
       processNewPosition(fen);
-    }, 1500); // Check every 1.5 seconds
+    }, 1500);
 
-    console.log('[Chess Assistant] Polling fallback started (1.5s interval).');
+    console.log('[Chessio] Polling fallback started (1.5s interval).');
   }
 
-  /**
-   * Start observing the chess board DOM for changes.
-   */
   function startObserver() {
     const site = detectSite();
     if (!site) return;
@@ -785,50 +1108,43 @@
 
     const boardEl = document.querySelector(boardSelector);
     if (!boardEl) {
-      // Board not loaded yet — retry after a short delay
-      console.log('[Chess Assistant] Board not found, retrying in 2s...');
       setTimeout(startObserver, 2000);
       return;
     }
 
-    console.log(`[Chess Assistant] Board found on ${site}. Starting observer.`);
+    if (observedBoardEl === boardEl && boardObserver) return;
+    if (boardObserver) boardObserver.disconnect();
+    if (shadowBoardObserver) shadowBoardObserver.disconnect();
+    observedBoardEl = boardEl;
+
+    console.log(`[Chessio] Board found on ${site}. Starting observer.`);
 
     const observerCallback = (mutations) => {
-      // Filter for relevant changes (piece movements, additions, removals)
       const hasRelevantChange = mutations.some(
         (m) =>
           m.type === 'childList' ||
           (m.type === 'attributes' &&
-            (m.attributeName === 'class' || m.attributeName === 'style'))
+            (m.attributeName === 'class' || m.attributeName === 'style' || m.attributeName === 'transform'))
       );
-
-      if (hasRelevantChange) {
-        onBoardChange();
-      }
+      if (hasRelevantChange) onBoardChange();
     };
 
     const observerConfig = {
-      childList: true,      // Watch for pieces being added/removed
-      subtree: true,        // Watch nested elements too
-      attributes: true,     // Watch for class/style changes (piece movements)
+      childList: true,
+      subtree: true,
+      attributes: true,
       attributeFilter: ['class', 'style', 'transform'],
     };
 
-    // Observe the board element itself (light DOM children)
-    const observer = new MutationObserver(observerCallback);
-    observer.observe(boardEl, observerConfig);
+    boardObserver = new MutationObserver(observerCallback);
+    boardObserver.observe(boardEl, observerConfig);
 
-    // Also observe the shadow root if it exists (shadow DOM children)
     if (site === 'chesscom' && boardEl.shadowRoot) {
-      const shadowObserver = new MutationObserver(observerCallback);
-      shadowObserver.observe(boardEl.shadowRoot, observerConfig);
-      console.log('[Chess Assistant] Also observing shadow root.');
+      shadowBoardObserver = new MutationObserver(observerCallback);
+      shadowBoardObserver.observe(boardEl.shadowRoot, observerConfig);
     }
 
-    // Also do an initial extraction
     onBoardChange();
-
-    // Start polling as a safety net for missed mutations (e.g., opponent moves)
     startPolling();
   }
 
@@ -840,17 +1156,194 @@
    * Inject the Chess Assistant UI into the page using Shadow DOM.
    * Shadow DOM prevents the host page's CSS from breaking our layout.
    */
+  // ===========================================================================
+  // MILESTONE 2 HELPERS — Settings, Sound, Shortcuts, Viewport Clamping
+  // ===========================================================================
+
+  const ns = window.__chessio || {};
+  const storageApi = ns.storage || null;
+  const soundApi = ns.sound || { playCue: () => {}, showToast: () => {} };
+  const shortcutsApi = ns.shortcuts || null;
+
+  function getSettings() {
+    return storageApi ? storageApi.get() : {
+      layoutMode: 'full',
+      dock: 'top-right',
+      position: { x: null, y: null },
+      width: 336,
+      minimized: false,
+      visible: true,
+      pinned: false,
+      theme: 'smoked-obsidian',
+      opacity: 0.86,
+      blur: 20,
+      elo: 3600,
+      depth: 18,
+      multiPV: 3,
+      hashMB: 16,
+      autoAnalysis: true,
+      myMovesOnly: true,
+      playerColor: 'auto',
+      boardOrientation: 'auto',
+      soundEnabled: false,
+      soundVolume: 0.35,
+      notificationsEnabled: true,
+      shortcuts: {
+        togglePanel: 'Ctrl+Shift+A',
+        toggleCompact: 'Alt+C',
+        flipBoard: 'Alt+F',
+        minimizePanel: 'Alt+M',
+        pinPanel: 'Alt+P',
+        analyzeNow: 'Alt+A',
+        stopAnalysis: 'Alt+S',
+      },
+    };
+  }
+
+  function updateSettings(partial, immediate = false) {
+    if (storageApi) {
+      return storageApi.update(partial, immediate);
+    }
+    return getSettings();
+  }
+
+  function clampHostToViewport(host, container) {
+    if (!host) return;
+    const margin = 8;
+    const maxW = Math.max(280, window.innerWidth - margin * 2);
+    if (container) {
+      const currentW = parseInt(getComputedStyle(container).getPropertyValue('--ca-panel-width'), 10) || 336;
+      if (currentW > maxW) {
+        container.style.setProperty('--ca-panel-width', `${maxW}px`);
+      }
+    }
+
+    const rect = host.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+
+    const settings = getSettings();
+    if (settings.dock !== 'free') return;
+
+    let left = rect.left;
+    let top = rect.top;
+    const maxLeft = Math.max(margin, window.innerWidth - rect.width - margin);
+    const maxTop = Math.max(margin, window.innerHeight - rect.height - margin);
+    left = Math.min(maxLeft, Math.max(margin, left));
+    top = Math.min(maxTop, Math.max(margin, top));
+
+    host.style.left = `${Math.round(left)}px`;
+    host.style.top = `${Math.round(top)}px`;
+    host.style.right = 'auto';
+    host.style.bottom = 'auto';
+  }
+
+  function applyPanelPosition(host, container, settings) {
+    if (!host) return;
+    const pad = '16px';
+    host.style.left = 'auto';
+    host.style.right = 'auto';
+    host.style.top = 'auto';
+    host.style.bottom = 'auto';
+
+    switch (settings.dock) {
+      case 'top-left':
+        host.style.top = pad;
+        host.style.left = pad;
+        break;
+      case 'bottom-left':
+        host.style.bottom = pad;
+        host.style.left = pad;
+        break;
+      case 'bottom-right':
+        host.style.bottom = pad;
+        host.style.right = pad;
+        break;
+      case 'free':
+        if (settings.position && settings.position.x != null && settings.position.y != null) {
+          host.style.left = `${settings.position.x}px`;
+          host.style.top = `${settings.position.y}px`;
+          clampHostToViewport(host, container);
+          break;
+        }
+        // fall through to top-right if coordinates missing
+      case 'top-right':
+      default:
+        host.style.top = pad;
+        host.style.right = pad;
+        break;
+    }
+  }
+
+  function applyVisualSettings(shadowRoot, host, container, settings) {
+    if (!shadowRoot || !container) return;
+
+    container.dataset.theme = settings.theme || 'smoked-obsidian';
+    container.style.setProperty('--ca-opacity', String(settings.opacity));
+    container.style.setProperty('--ca-blur', `${settings.blur}px`);
+    if (host) {
+      host.style.setProperty('--ca-opacity', String(settings.opacity));
+      host.style.setProperty('--ca-blur', `${settings.blur}px`);
+    }
+    container.classList.toggle('ca-no-blur', !settings.blur || settings.blur <= 0);
+    if (!settings.notificationsEnabled && soundApi.hideToast) {
+      soundApi.hideToast(shadowRoot);
+    }
+
+    const maxW = Math.max(280, window.innerWidth - 16);
+    const safeWidth = Math.min(settings.width || 336, maxW);
+    container.style.setProperty('--ca-panel-width', `${safeWidth}px`);
+
+    container.classList.toggle('ca-compact', settings.layoutMode === 'compact');
+    container.classList.toggle('ca-pinned', !!settings.pinned);
+    container.classList.toggle('ca-minimized', !!settings.minimized);
+
+    const toolbar = shadowRoot.getElementById('ca-toolbar');
+    const body = shadowRoot.getElementById('ca-body');
+    const footer = shadowRoot.getElementById('ca-footer');
+    const drawer = shadowRoot.getElementById('ca-settings-drawer');
+    if (toolbar) toolbar.style.display = settings.minimized ? 'none' : '';
+    if (body) body.style.display = settings.minimized ? 'none' : '';
+    if (footer) footer.style.display = settings.minimized ? 'none' : '';
+    if (drawer && settings.minimized) drawer.classList.remove('ca-open');
+
+    const minBtn = shadowRoot.getElementById('ca-minimize-btn');
+    if (minBtn) {
+      minBtn.replaceChildren(createSvgIcon(settings.minimized ? ['M4 4h8v8H4z'] : ['M3.5 8h9']));
+      minBtn.title = settings.minimized ? 'Restore' : 'Minimize';
+    }
+
+    const modeBtn = shadowRoot.getElementById('ca-mode-btn');
+    if (modeBtn) {
+      modeBtn.classList.toggle('ca-btn-active', settings.layoutMode === 'compact');
+      modeBtn.title = settings.layoutMode === 'compact' ? 'Switch to Full Mode' : 'Switch to Compact Mode';
+    }
+
+    const pinBtn = shadowRoot.getElementById('ca-pin-btn');
+    if (pinBtn) {
+      pinBtn.classList.toggle('ca-btn-active', !!settings.pinned);
+      pinBtn.title = settings.pinned ? 'Unpin panel position' : 'Pin panel position';
+    }
+
+    if (host) {
+      host.style.display = settings.visible === false ? 'none' : '';
+      applyPanelPosition(host, container, settings);
+    }
+  }
+
   function injectUI() {
+    const initial = getSettings();
+
     // Create the host element
     const host = document.createElement('div');
     host.id = 'chess-assistant-host';
     host.style.cssText = `
       position: fixed;
-      top: 20px;
-      right: 20px;
+      top: 16px;
+      right: 16px;
       z-index: 2147483647;
       font-family: 'Inter', 'Segoe UI', system-ui, sans-serif;
     `;
+    if (initial.visible === false) host.style.display = 'none';
     document.body.appendChild(host);
 
     // Attach Shadow DOM
@@ -872,7 +1365,6 @@
 
     // Wait for styles to load, then initialize UI
     styleLink.onload = tryInitUI;
-    // Fallback: if onload never fires (cache, error, etc.), init after 500ms
     styleLink.onerror = () => {
       console.warn('[Chess Assistant] styles.css failed to load via shadow link, initializing anyway.');
       tryInitUI();
@@ -881,7 +1373,26 @@
   }
 
   /**
-   * Build the complete UI inside the Shadow DOM root.
+   * Create a crisp inline SVG icon inside Shadow DOM safely (no innerHTML).
+   */
+  function createSvgIcon(paths, viewBox = '0 0 16 16') {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', viewBox);
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.6');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    for (const d of paths) {
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      path.setAttribute('d', d);
+      svg.appendChild(path);
+    }
+    return svg;
+  }
+
+  /**
+   * Build the complete UI inside the Shadow DOM root using safe DOM APIs.
    */
   function initializeUI(shadowRoot) {
     // ── Main Container ────────────────────────────────────────────────────
@@ -889,69 +1400,217 @@
     container.className = 'chess-assistant';
     container.id = 'chess-assistant-container';
 
-    // ── Header / Title Bar ────────────────────────────────────────────────
+    // ── Header / Window Chrome ────────────────────────────────────────────
     const header = document.createElement('div');
     header.className = 'ca-header';
-    header.innerHTML = `
-      <div class="ca-header-title">
-        <span class="ca-icon">♞</span>
-        <span class="ca-title-text">Chess Assistant</span>
-      </div>
-      <div class="ca-header-controls">
-        <select class="ca-elo-select" id="ca-elo-select" title="Engine strength — match your opponent's Elo so the suggested moves look human, not 3600-perfect">
-          ${[
-            { v: 3600, label: 'Max' },
-            { v: 2800, label: '2800' },
-            { v: 2400, label: '2400' },
-            { v: 2000, label: '2000' },
-            { v: 1600, label: '1600' },
-            { v: 1320, label: '1320' },
-            { v: 1000, label: '~1000' },
-            { v: 800,  label: '~800' },
-            { v: 600,  label: '~600' },
-            { v: 400,  label: '~400' },
-            { v: 250,  label: '~250' },
-          ]
-            .map((o) => `<option value="${o.v}" ${o.v === 3600 ? 'selected' : ''}>♟ ${o.label}</option>`)
-            .join('')}
-        </select>
-        <select class="ca-depth-select" id="ca-depth-select" title="Analysis Depth">
-          ${[10, 12, 14, 16, 18, 20, 22, 24]
-            .map((d) => `<option value="${d}" ${d === 18 ? 'selected' : ''}>D${d}</option>`)
-            .join('')}
-        </select>
-        <button class="ca-btn ca-mymoves-btn ca-toggle-on" id="ca-mymoves-btn" title="Only show YOUR best moves (hide opponent's)">♟</button>
-        <button class="ca-btn ca-flip-btn" id="ca-flip-btn" title="Flip board / switch your side">⇅</button>
-        <button class="ca-btn ca-minimize-btn" id="ca-minimize-btn" title="Minimize">─</button>
-        <button class="ca-btn ca-close-btn" id="ca-close-btn" title="Hide (Ctrl+Shift+A)">✕</button>
-      </div>
-    `;
+
+    const headerTitle = document.createElement('div');
+    headerTitle.className = 'ca-header-title';
+
+    const brandMark = document.createElement('span');
+    brandMark.className = 'ca-brand-mark';
+    const knightSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    knightSvg.setAttribute('viewBox', '0 0 16 16');
+    knightSvg.setAttribute('fill', 'currentColor');
+    const knightPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    knightPath.setAttribute(
+      'd',
+      'M10.8 2.2c-.7-.5-1.7-.7-2.6-.4l-.9.3-.7-.7-.6 1.1C4.5 3.6 3.5 5.3 3.4 7.3l2.2.4c.2-.9.8-1.5 1.7-1.7-.2.9-.8 1.6-1.9 2.2-1.1.6-1.8 1.6-1.9 2.9H3v1.4h10v-1.4h-.6c-.2-1.9-.6-3.7-1.1-5.3.5-.7.7-1.6.4-2.5-.2-.5-.5-.9-.9-1.1ZM3 13.4V14.5h10v-1.1H3Z'
+    );
+    knightSvg.appendChild(knightPath);
+    brandMark.appendChild(knightSvg);
+
+    const titleText = document.createElement('span');
+    titleText.className = 'ca-title-text';
+    titleText.textContent = 'Chessio';
+
+    const versionBadge = document.createElement('span');
+    versionBadge.className = 'ca-version-badge';
+    versionBadge.textContent = '2.0';
+
+    headerTitle.appendChild(brandMark);
+    headerTitle.appendChild(titleText);
+    headerTitle.appendChild(versionBadge);
+
+    const headerControls = document.createElement('div');
+    headerControls.className = 'ca-header-controls';
+
+    const modeBtn = document.createElement('button');
+    modeBtn.className = 'ca-btn ca-mode-btn';
+    modeBtn.id = 'ca-mode-btn';
+    modeBtn.title = 'Switch to Compact Mode';
+    modeBtn.appendChild(createSvgIcon(['M2.5 3.5h11v9h-11z', 'M2.5 7h11']));
+
+    const pinBtn = document.createElement('button');
+    pinBtn.className = 'ca-btn ca-pin-btn';
+    pinBtn.id = 'ca-pin-btn';
+    pinBtn.title = 'Pin panel position';
+    pinBtn.appendChild(createSvgIcon(['M5.5 3h5l-1 4 2 2H4.5l2-2-1-4z', 'M8 9v4.5']));
+
+    const settingsBtn = document.createElement('button');
+    settingsBtn.className = 'ca-btn ca-settings-btn';
+    settingsBtn.id = 'ca-settings-btn';
+    settingsBtn.title = 'Appearance & Panel Settings';
+    settingsBtn.appendChild(createSvgIcon([
+      'M8 5.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z',
+      'M8 2v1.4M8 12.6V14M2 8h1.4M12.6 8H14M3.8 3.8l1 1M11.2 11.2l1 1M12.2 3.8l-1 1M4.8 11.2l-1 1',
+    ]));
+
+    const flipBtn = document.createElement('button');
+    flipBtn.className = 'ca-btn ca-flip-btn';
+    flipBtn.id = 'ca-flip-btn';
+    flipBtn.title = 'Flip board / switch your side';
+    flipBtn.appendChild(createSvgIcon(['M5 3v10M5 3L3 5M5 3l2 2M11 13V3M11 13l-2-2M11 13l2-2']));
+
+    const minimizeBtn = document.createElement('button');
+    minimizeBtn.className = 'ca-btn ca-minimize-btn';
+    minimizeBtn.id = 'ca-minimize-btn';
+    minimizeBtn.title = 'Minimize';
+    minimizeBtn.appendChild(createSvgIcon(['M3.5 8h9']));
+
+    const closeBtn = document.createElement('button');
+    closeBtn.className = 'ca-btn ca-close-btn';
+    closeBtn.id = 'ca-close-btn';
+    closeBtn.title = 'Hide panel';
+    closeBtn.appendChild(createSvgIcon(['M4 4l8 8M12 4l-8 8']));
+
+    headerControls.appendChild(modeBtn);
+    headerControls.appendChild(pinBtn);
+    headerControls.appendChild(settingsBtn);
+    headerControls.appendChild(flipBtn);
+    headerControls.appendChild(minimizeBtn);
+    headerControls.appendChild(closeBtn);
+
+    header.appendChild(headerTitle);
+    header.appendChild(headerControls);
+
+    // ── Secondary Analysis Control Strip ──────────────────────────────────
+    const toolbar = document.createElement('div');
+    toolbar.className = 'ca-toolbar';
+    toolbar.id = 'ca-toolbar';
+
+    const toolbarLeft = document.createElement('div');
+    toolbarLeft.className = 'ca-toolbar-group';
+
+    const eloWrap = document.createElement('label');
+    eloWrap.className = 'ca-select-wrap';
+    eloWrap.title = "Engine strength — match your opponent's Elo so suggested moves look human";
+    const eloLabel = document.createElement('span');
+    eloLabel.className = 'ca-select-label';
+    eloLabel.textContent = 'Elo';
+    const eloSelect = document.createElement('select');
+    eloSelect.className = 'ca-elo-select';
+    eloSelect.id = 'ca-elo-select';
+    const eloOptions = [
+      { v: 3600, label: 'Max' },
+      { v: 2800, label: '2800' },
+      { v: 2400, label: '2400' },
+      { v: 2000, label: '2000' },
+      { v: 1600, label: '1600' },
+      { v: 1320, label: '1320' },
+      { v: 1000, label: '~1000' },
+      { v: 800, label: '~800' },
+      { v: 600, label: '~600' },
+      { v: 400, label: '~400' },
+      { v: 250, label: '~250' },
+    ];
+    for (const o of eloOptions) {
+      const opt = document.createElement('option');
+      opt.value = String(o.v);
+      opt.textContent = o.label;
+      if (o.v === 3600) opt.selected = true;
+      eloSelect.appendChild(opt);
+    }
+    eloWrap.appendChild(eloLabel);
+    eloWrap.appendChild(eloSelect);
+
+    const depthWrap = document.createElement('label');
+    depthWrap.className = 'ca-select-wrap';
+    depthWrap.title = 'Analysis Depth';
+    const depthLabel = document.createElement('span');
+    depthLabel.className = 'ca-select-label';
+    depthLabel.textContent = 'Depth';
+    const depthSelect = document.createElement('select');
+    depthSelect.className = 'ca-depth-select';
+    depthSelect.id = 'ca-depth-select';
+    for (const d of [10, 12, 14, 16, 18, 20, 22, 24]) {
+      const opt = document.createElement('option');
+      opt.value = String(d);
+      opt.textContent = `D${d}`;
+      if (d === 18) opt.selected = true;
+      depthSelect.appendChild(opt);
+    }
+    depthWrap.appendChild(depthLabel);
+    depthWrap.appendChild(depthSelect);
+
+    toolbarLeft.appendChild(eloWrap);
+    toolbarLeft.appendChild(depthWrap);
+
+    const toolbarRight = document.createElement('div');
+    toolbarRight.className = 'ca-toolbar-group';
+
+    const colorSwitch = document.createElement('div');
+    colorSwitch.className = 'ca-color-switch';
+    colorSwitch.id = 'ca-color-switch';
+    colorSwitch.setAttribute('role', 'group');
+    colorSwitch.setAttribute('aria-label', 'Player color');
+    for (const opt of [
+      { id: 'auto', label: 'Auto', title: 'Auto-detect player color' },
+      { id: 'white', label: '♔', title: 'Force player color: White' },
+      { id: 'black', label: '♚', title: 'Force player color: Black' },
+    ]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ca-color-seg';
+      btn.dataset.playerColor = opt.id;
+      btn.textContent = opt.label;
+      btn.title = opt.title;
+      colorSwitch.appendChild(btn);
+    }
+
+    const myMovesBtn = document.createElement('button');
+    myMovesBtn.className = 'ca-btn ca-mymoves-btn ca-toggle-on';
+    myMovesBtn.id = 'ca-mymoves-btn';
+    myMovesBtn.title = "Only show YOUR best moves (hide opponent's)";
+    const myMovesDot = document.createElement('span');
+    myMovesDot.className = 'ca-mymoves-dot';
+    const myMovesText = document.createElement('span');
+    myMovesText.textContent = 'My Turn';
+    myMovesBtn.appendChild(myMovesDot);
+    myMovesBtn.appendChild(myMovesText);
+
+    toolbarRight.appendChild(colorSwitch);
+    toolbarRight.appendChild(myMovesBtn);
+
+    toolbar.appendChild(toolbarLeft);
+    toolbar.appendChild(toolbarRight);
 
     // ── Body (Mini-Board + Eval Bar) ──────────────────────────────────────
     const body = document.createElement('div');
     body.className = 'ca-body';
     body.id = 'ca-body';
 
-    // Evaluation Bar (left side)
     const evalBar = document.createElement('div');
     evalBar.className = 'ca-eval-bar';
     evalBar.id = 'ca-eval-bar';
-    evalBar.innerHTML = `
-      <div class="ca-eval-fill" id="ca-eval-fill"></div>
-      <div class="ca-eval-label" id="ca-eval-label">0.0</div>
-    `;
+    const evalFill = document.createElement('div');
+    evalFill.className = 'ca-eval-fill';
+    evalFill.id = 'ca-eval-fill';
+    const evalLabel = document.createElement('div');
+    evalLabel.className = 'ca-eval-label ca-eval-bottom';
+    evalLabel.id = 'ca-eval-label';
+    evalLabel.textContent = '0.0';
+    evalBar.appendChild(evalFill);
+    evalBar.appendChild(evalLabel);
 
-    // Mini-Board Container
     const boardContainer = document.createElement('div');
     boardContainer.className = 'ca-board-container';
     boardContainer.id = 'ca-board-container';
 
-    // The 8x8 board grid
     const boardGrid = document.createElement('div');
     boardGrid.className = 'ca-board';
     boardGrid.id = 'ca-board';
 
-    // Create 64 squares
     for (let row = 0; row < 8; row++) {
       for (let col = 0; col < 8; col++) {
         const square = document.createElement('div');
@@ -963,7 +1622,6 @@
       }
     }
 
-    // SVG overlay for arrows (defs are created fresh by updateArrows each call)
     const arrowSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     arrowSvg.setAttribute('class', 'ca-arrows');
     arrowSvg.setAttribute('id', 'ca-arrows');
@@ -973,29 +1631,125 @@
     boardContainer.appendChild(boardGrid);
     boardContainer.appendChild(arrowSvg);
 
-
     body.appendChild(evalBar);
     body.appendChild(boardContainer);
 
-    // ── Footer (PV lines info) ────────────────────────────────────────────
+    // ── Footer (Best Move + PV lines + Status) ────────────────────────────
     const footer = document.createElement('div');
     footer.className = 'ca-footer';
     footer.id = 'ca-footer';
-    footer.innerHTML = `
-      <div class="ca-pv-lines" id="ca-pv-lines">
-        <div class="ca-pv-line ca-pv-loading">Waiting for position...</div>
-      </div>
-      <div class="ca-status" id="ca-status">
-        <span class="ca-status-dot"></span>
-        <span class="ca-status-text">Initializing engine...</span>
-      </div>
-    `;
+
+    const bestCard = document.createElement('div');
+    bestCard.className = 'ca-best-move-card';
+    bestCard.id = 'ca-best-move-card';
+
+    const bestLeft = document.createElement('div');
+    bestLeft.className = 'ca-best-move-left';
+
+    const bestEval = document.createElement('span');
+    bestEval.className = 'ca-best-eval-badge';
+    bestEval.id = 'ca-best-eval';
+    bestEval.textContent = '0.0';
+
+    const bestInfo = document.createElement('div');
+    bestInfo.className = 'ca-best-move-info';
+    const bestLabel = document.createElement('span');
+    bestLabel.className = 'ca-best-label';
+    bestLabel.textContent = 'Best Move';
+    const bestValue = document.createElement('span');
+    bestValue.className = 'ca-best-move-value';
+    bestValue.id = 'ca-best-move-value';
+    bestValue.textContent = 'Waiting…';
+    bestInfo.appendChild(bestLabel);
+    bestInfo.appendChild(bestValue);
+
+    bestLeft.appendChild(bestEval);
+    bestLeft.appendChild(bestInfo);
+
+    const bestDepth = document.createElement('span');
+    bestDepth.className = 'ca-best-depth-pill';
+    bestDepth.id = 'ca-best-depth';
+    bestDepth.textContent = 'D18';
+
+    const analyzeBtn = document.createElement('button');
+    analyzeBtn.className = 'ca-btn';
+    analyzeBtn.id = 'ca-analyze-btn';
+    analyzeBtn.title = 'Analyze position (Alt+A)';
+    analyzeBtn.appendChild(createSvgIcon(['M5 3.5l8 4.5-8 4.5z']));
+
+    const stopBtn = document.createElement('button');
+    stopBtn.className = 'ca-btn';
+    stopBtn.id = 'ca-stop-btn';
+    stopBtn.title = 'Stop analysis (Alt+S)';
+    stopBtn.appendChild(createSvgIcon(['M4.5 4.5h7v7h-7z']));
+
+    const bestActions = document.createElement('div');
+    bestActions.className = 'ca-toolbar-group';
+    bestActions.appendChild(bestDepth);
+    bestActions.appendChild(analyzeBtn);
+    bestActions.appendChild(stopBtn);
+
+    bestCard.appendChild(bestLeft);
+    bestCard.appendChild(bestActions);
+
+    const pvLinesEl = document.createElement('div');
+    pvLinesEl.className = 'ca-pv-lines';
+    pvLinesEl.id = 'ca-pv-lines';
+    const pvInitMsg = document.createElement('div');
+    pvInitMsg.className = 'ca-pv-line ca-pv-loading';
+    pvInitMsg.textContent = 'Waiting for position...';
+    pvLinesEl.appendChild(pvInitMsg);
+
+    const statusBar = document.createElement('div');
+    statusBar.className = 'ca-status';
+    statusBar.id = 'ca-status';
+    const statusDot = document.createElement('span');
+    statusDot.className = 'ca-status-dot';
+    const statusText = document.createElement('span');
+    statusText.className = 'ca-status-text';
+    statusText.textContent = 'Initializing engine...';
+    statusBar.appendChild(statusDot);
+    statusBar.appendChild(statusText);
+
+    footer.appendChild(bestCard);
+    footer.appendChild(pvLinesEl);
+    footer.appendChild(statusBar);
+
+    const settingsDrawer = buildSettingsDrawer();
+
+    const toastEl = document.createElement('div');
+    toastEl.className = 'ca-toast';
+    toastEl.id = 'ca-toast';
+
+    const resizeHandle = document.createElement('div');
+    resizeHandle.className = 'ca-resize-handle';
+    resizeHandle.id = 'ca-resize-handle';
+    resizeHandle.title = 'Drag to resize panel';
 
     // ── Assemble ──────────────────────────────────────────────────────────
     container.appendChild(header);
+    container.appendChild(toolbar);
+    container.appendChild(settingsDrawer);
     container.appendChild(body);
     container.appendChild(footer);
+    container.appendChild(toastEl);
+    container.appendChild(resizeHandle);
     shadowRoot.appendChild(container);
+
+    // ── Apply persisted preferences immediately ───────────────────────────
+    const initialSettings = getSettings();
+    engineElo = initialSettings.elo;
+    analysisDepth = initialSettings.depth;
+    myMovesOnly = initialSettings.myMovesOnly;
+    eloSelect.value = String(engineElo);
+    eloSelect.classList.toggle('ca-elo-limited', engineElo < 3600);
+    depthSelect.value = String(analysisDepth);
+    myMovesBtn.classList.toggle('ca-toggle-on', myMovesOnly);
+    bestDepth.textContent = `D${analysisDepth}`;
+
+    const host = document.getElementById('chess-assistant-host');
+    applyVisualSettings(shadowRoot, host, container, initialSettings);
+    syncSettingsDrawerUI(shadowRoot, initialSettings);
 
     // ── Wire up event listeners ───────────────────────────────────────────
     setupUIEventListeners(shadowRoot, container);
@@ -1007,8 +1761,8 @@
       updateBoard: (fen, playerColor) => updateMiniBoard(shadowRoot, fen, playerColor),
       updateEval: (score) => updateEvalBar(shadowRoot, score),
       updateArrows: (lines, playerColor) => updateArrows(shadowRoot, lines, playerColor),
-      updatePVLines: (lines) => updatePVLines(shadowRoot, lines),
-      setStatus: (text, isActive) => setStatus(shadowRoot, text, isActive),
+      updatePVLines: (lines, fen = lastFEN) => updatePVLines(shadowRoot, lines, fen),
+      setStatus: (text, stateOrActive) => setStatus(shadowRoot, text, stateOrActive),
       toggle: () => toggleUI(container),
       setDepth: (d) => { analysisDepth = d; },
       setElo: (e) => { engineElo = e; },
@@ -1081,6 +1835,18 @@
         if (piece) {
           square.classList.add(piece === piece.toUpperCase() ? 'ca-white-piece' : 'ca-black-piece');
         }
+
+        // Edge coordinate labels (updated automatically when flipped)
+        if (displayCol === 0) {
+          square.dataset.rankLabel = String(8 - row);
+        } else {
+          delete square.dataset.rankLabel;
+        }
+        if (displayRow === 7) {
+          square.dataset.fileLabel = String.fromCharCode(97 + col);
+        } else {
+          delete square.dataset.fileLabel;
+        }
       }
     }
   }
@@ -1122,15 +1888,17 @@
     }
 
     fill.style.height = `${percentage}%`;
+    fill.style.setProperty('--ca-eval-pct', `${percentage}%`);
+    const evalBarEl = shadowRoot.getElementById('ca-eval-bar');
+    if (evalBarEl) evalBarEl.style.setProperty('--ca-eval-pct', `${percentage}%`);
     label.textContent = displayText;
 
-    // Color the label based on who's ahead
-    if (percentage > 55) {
-      label.style.color = '#ffffff';
-    } else if (percentage < 45) {
-      label.style.color = '#1a1a2e';
+    // Position the score label inside the dominant region for high legibility
+    label.classList.remove('ca-eval-top', 'ca-eval-bottom');
+    if (percentage >= 50) {
+      label.classList.add('ca-eval-bottom');
     } else {
-      label.style.color = '#94a3b8';
+      label.classList.add('ca-eval-top');
     }
   }
 
@@ -1139,18 +1907,20 @@
     if (!svg) return;
 
     // Clear all existing arrows
-    svg.innerHTML = '';
+    svg.replaceChildren();
 
     if (!lines || lines.length === 0) return;
 
     const squareSize = 280 / 8; // 35px per square
     const isFlipped  = playerColor === 'black';
 
-    // Arrow visual styles for top 3 lines
+    // Arrow visual styles for up to 5 MultiPV lines (smoked-glass palette)
     const arrowStyles = [
-      { color: '#22c55e', shaft: 5.5, headSize: 13, opacity: 0.95 }, // #1 best — green
-      { color: '#eab308', shaft: 3.5, headSize: 10, opacity: 0.80 }, // #2      — yellow
-      { color: '#f97316', shaft: 2.5, headSize:  8, opacity: 0.65 }, // #3      — orange
+      { color: '#4ade80', shaft: 5.5, headSize: 13, opacity: 0.94 }, // #1 best
+      { color: '#eab308', shaft: 3.5, headSize: 10, opacity: 0.80 }, // #2
+      { color: '#fb923c', shaft: 2.5, headSize:  8, opacity: 0.65 }, // #3
+      { color: '#60a5fa', shaft: 2.2, headSize:  7, opacity: 0.55 }, // #4
+      { color: '#c084fc', shaft: 2.0, headSize: 6.5, opacity: 0.50 }, // #5
     ];
 
     /**
@@ -1187,6 +1957,17 @@
       const shaftX2 = bx + ux * (hs * 0.3); // slight overlap for clean join
       const shaftY2 = by + uy * (hs * 0.3);
 
+      // Draw dark halo behind shaft + arrowhead for contrast on light/dark squares
+      const haloShaft = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+      haloShaft.setAttribute('x1', x1.toFixed(2));
+      haloShaft.setAttribute('y1', y1.toFixed(2));
+      haloShaft.setAttribute('x2', shaftX2.toFixed(2));
+      haloShaft.setAttribute('y2', shaftY2.toFixed(2));
+      haloShaft.setAttribute('stroke', 'rgba(14, 15, 19, 0.55)');
+      haloShaft.setAttribute('stroke-width', (style.shaft + 2).toFixed(1));
+      haloShaft.setAttribute('stroke-linecap', 'round');
+      svg.appendChild(haloShaft);
+
       // Draw shaft
       const shaft = document.createElementNS('http://www.w3.org/2000/svg', 'line');
       shaft.setAttribute('x1', x1.toFixed(2));
@@ -1210,11 +1991,13 @@
       head.setAttribute('points',        pts);
       head.setAttribute('fill',          style.color);
       head.setAttribute('fill-opacity',  style.opacity);
-      head.setAttribute('stroke',        'none');
+      head.setAttribute('stroke',        'rgba(14, 15, 19, 0.45)');
+      head.setAttribute('stroke-width',  '0.9');
+      head.setAttribute('stroke-linejoin', 'round');
       svg.appendChild(head);
     }
 
-    for (let i = 0; i < Math.min(lines.length, 3); i++) {
+    for (let i = 0; i < Math.min(lines.length, arrowStyles.length); i++) {
       const line = lines[i];
       if (!line.pv || line.pv.length === 0) continue;
 
@@ -1246,55 +2029,145 @@
   }
 
   /**
+   * Format a score object into display text and tone ('pos' | 'neg' | 'neutral').
+   */
+  function formatScoreMeta(score) {
+    if (!score) return { text: '0.0', tone: 'neutral' };
+    if (score.type === 'mate') {
+      return {
+        text: `M${Math.abs(score.value)}`,
+        tone: score.value > 0 ? 'pos' : 'neg',
+      };
+    }
+    const pawns = score.value / 100;
+    const text = (pawns >= 0 ? '+' : '') + pawns.toFixed(1);
+    let tone = 'neutral';
+    if (score.value > 30) tone = 'pos';
+    else if (score.value < -30) tone = 'neg';
+    return { text, tone };
+  }
+
+  /**
+   * Update the Best Move hero card in the footer.
+   */
+  function setBestMoveSummary(shadowRoot, { evalText, moveText, depthText, tone }) {
+    const evalEl = shadowRoot.getElementById('ca-best-eval');
+    const moveEl = shadowRoot.getElementById('ca-best-move-value');
+    const depthEl = shadowRoot.getElementById('ca-best-depth');
+    if (evalEl) {
+      evalEl.textContent = evalText;
+      evalEl.classList.remove('ca-score-pos', 'ca-score-neg');
+      if (tone === 'pos') evalEl.classList.add('ca-score-pos');
+      else if (tone === 'neg') evalEl.classList.add('ca-score-neg');
+    }
+    if (moveEl) moveEl.textContent = moveText;
+    if (depthEl && depthText !== undefined) depthEl.textContent = depthText;
+  }
+
+  /**
+   * Show a single status/placeholder message inside #ca-pv-lines safely.
+   */
+  function showPVMessage(shadowRoot, text) {
+    const pvContainer = shadowRoot.getElementById('ca-pv-lines');
+    if (!pvContainer) return;
+    pvContainer.textContent = '';
+    const msgEl = document.createElement('div');
+    msgEl.className = 'ca-pv-line ca-pv-loading';
+    msgEl.textContent = text;
+    pvContainer.appendChild(msgEl);
+  }
+
+  /**
    * Update the PV lines display in the footer.
    */
-  function updatePVLines(shadowRoot, lines) {
+  function formatMoveLabel(fen, uciMove) {
+    const api = chessApi();
+    if (api && fen && uciMove) {
+      return api.moveToSAN(fen, uciMove) || uciMove;
+    }
+    return uciMove || '—';
+  }
+
+  function updatePVLines(shadowRoot, lines, fen = lastFEN) {
     const pvContainer = shadowRoot.getElementById('ca-pv-lines');
     if (!pvContainer) return;
 
-    const rankLabels = ['①', '②', '③'];
-    const rankColors = ['#22c55e', '#eab308', '#f97316'];
+    const rankColors = ['#4ade80', '#eab308', '#fb923c', '#60a5fa', '#c084fc'];
+    const api = chessApi();
 
-    pvContainer.innerHTML = '';
+    pvContainer.textContent = '';
 
-    for (let i = 0; i < Math.min(lines.length, 3); i++) {
+    if (lines && lines.length > 0) {
+      const top = lines[0];
+      const topMeta = formatScoreMeta(top.score);
+      const rawTopMove = (top.pv && top.pv[0]) ? top.pv[0] : '—';
+      const topMove = rawTopMove !== '—' ? formatMoveLabel(fen, rawTopMove) : '—';
+      const topDepth = top.depth != null ? `D${top.depth}` : `D${analysisDepth}`;
+      setBestMoveSummary(shadowRoot, {
+        evalText: topMeta.text,
+        moveText: topMove,
+        depthText: topDepth,
+        tone: topMeta.tone,
+      });
+    }
+
+    const maxShow = Math.min(lines.length, 5);
+    for (let i = 0; i < maxShow; i++) {
       const line = lines[i];
       const pvEl = document.createElement('div');
       pvEl.className = 'ca-pv-line';
 
-      // Score display
-      let scoreText;
-      if (line.score.type === 'mate') {
-        scoreText = `M${Math.abs(line.score.value)}`;
-      } else {
-        const pawns = line.score.value / 100;
-        scoreText = (pawns >= 0 ? '+' : '') + pawns.toFixed(1);
-      }
+      const scoreMeta = formatScoreMeta(line.score);
+      let scoreClass = 'ca-pv-score';
+      if (scoreMeta.tone === 'pos') scoreClass += ' ca-score-pos';
+      else if (scoreMeta.tone === 'neg') scoreClass += ' ca-score-neg';
 
-      // Show first 5 moves of the PV
-      const movesText = (line.pv || []).slice(0, 5).join(' ');
+      const rawMoves = (line.pv || []).slice(0, 5);
+      const movesText = (api && fen) ? api.pvToSAN(fen, rawMoves).join(' ') : rawMoves.join(' ');
 
-      pvEl.innerHTML = `
-        <span class="ca-pv-rank" style="color: ${rankColors[i]}">${rankLabels[i]}</span>
-        <span class="ca-pv-score">${scoreText}</span>
-        <span class="ca-pv-moves">${movesText}</span>
-      `;
+      const rankSpan = document.createElement('span');
+      rankSpan.className = 'ca-pv-rank';
+      rankSpan.style.color = rankColors[i] || '#9ca3af';
+      rankSpan.textContent = String(i + 1);
 
+      const scoreSpan = document.createElement('span');
+      scoreSpan.className = scoreClass;
+      scoreSpan.textContent = scoreMeta.text;
+
+      const movesSpan = document.createElement('span');
+      movesSpan.className = 'ca-pv-moves';
+      movesSpan.textContent = movesText;
+
+      pvEl.appendChild(rankSpan);
+      pvEl.appendChild(scoreSpan);
+      pvEl.appendChild(movesSpan);
       pvContainer.appendChild(pvEl);
     }
   }
 
   /**
    * Update the status indicator.
+   * stateOrActive: boolean | 'active' | 'idle' | 'paused' | 'error'
    */
-  function setStatus(shadowRoot, text, isActive = true) {
+  function setStatus(shadowRoot, text, stateOrActive = true) {
     const statusEl = shadowRoot.getElementById('ca-status');
     if (!statusEl) return;
 
-    statusEl.innerHTML = `
-      <span class="ca-status-dot ${isActive ? 'ca-active' : ''}"></span>
-      <span class="ca-status-text">${text}</span>
-    `;
+    statusEl.textContent = '';
+
+    const dot = document.createElement('span');
+    let dotMod = '';
+    if (stateOrActive === true || stateOrActive === 'active') dotMod = ' ca-active';
+    else if (stateOrActive === 'paused') dotMod = ' ca-paused';
+    else if (stateOrActive === 'error') dotMod = ' ca-error';
+    dot.className = `ca-status-dot${dotMod}`;
+
+    const textSpan = document.createElement('span');
+    textSpan.className = 'ca-status-text';
+    textSpan.textContent = text;
+
+    statusEl.appendChild(dot);
+    statusEl.appendChild(textSpan);
   }
 
   /**
@@ -1304,28 +2177,461 @@
     const host = document.getElementById('chess-assistant-host');
     if (host) {
       const isHidden = host.style.display === 'none';
-      host.style.display = isHidden ? '' : 'none';
+      const nextVisible = isHidden;
+      host.style.display = nextVisible ? '' : 'none';
+      const next = updateSettings({ visible: nextVisible }, true);
+      if (nextVisible) {
+        clampHostToViewport(host, container);
+        soundApi.playCue('toggle', next);
+      }
     }
+  }
+
+  function buildSettingsDrawer() {
+    const drawer = document.createElement('div');
+    drawer.className = 'ca-settings-drawer';
+    drawer.id = 'ca-settings-drawer';
+
+    // Tab Switcher: Engine Center | Panel Settings
+    const tabs = document.createElement('div');
+    tabs.className = 'ca-drawer-tabs';
+    for (const t of [
+      { id: 'engine', label: 'Engine Center' },
+      { id: 'panel', label: 'Appearance & Panel' },
+    ]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `ca-drawer-tab${t.id === 'engine' ? ' ca-active' : ''}`;
+      btn.dataset.drawerTab = t.id;
+      btn.textContent = t.label;
+      tabs.appendChild(btn);
+    }
+    drawer.appendChild(tabs);
+
+    // ── Pane 1: Engine Center ─────────────────────────────────────────────
+    const enginePane = document.createElement('div');
+    enginePane.className = 'ca-drawer-pane ca-active';
+    enginePane.dataset.drawerPane = 'engine';
+
+    const statusSec = document.createElement('div');
+    statusSec.className = 'ca-setting-section';
+    const statusTitle = document.createElement('div');
+    statusTitle.className = 'ca-setting-title';
+    statusTitle.textContent = 'Stockfish 18 Engine';
+    const statusRow = document.createElement('div');
+    statusRow.className = 'ca-setting-row';
+    const stateLabel = document.createElement('span');
+    stateLabel.id = 'ca-engine-state-label';
+    stateLabel.textContent = 'Initializing…';
+    const actionPills = document.createElement('div');
+    actionPills.className = 'ca-pill-group';
+    const runBtn = document.createElement('button');
+    runBtn.className = 'ca-pill';
+    runBtn.id = 'ca-ec-run';
+    runBtn.textContent = 'Analyze';
+    const haltBtn = document.createElement('button');
+    haltBtn.className = 'ca-pill';
+    haltBtn.id = 'ca-ec-stop';
+    haltBtn.textContent = 'Stop';
+    const restartBtn = document.createElement('button');
+    restartBtn.className = 'ca-pill';
+    restartBtn.id = 'ca-ec-restart';
+    restartBtn.textContent = 'Restart';
+    actionPills.appendChild(runBtn);
+    actionPills.appendChild(haltBtn);
+    actionPills.appendChild(restartBtn);
+    statusRow.appendChild(stateLabel);
+    statusRow.appendChild(actionPills);
+    statusSec.appendChild(statusTitle);
+    statusSec.appendChild(statusRow);
+
+    const modeSec = document.createElement('div');
+    modeSec.className = 'ca-setting-section';
+    const modeRow = document.createElement('div');
+    modeRow.className = 'ca-setting-row';
+    const modeLbl = document.createElement('span');
+    modeLbl.textContent = 'Trigger';
+    const autoPills = document.createElement('div');
+    autoPills.className = 'ca-pill-group';
+    for (const m of [
+      { id: 'auto', label: 'Automatic' },
+      { id: 'manual', label: 'Manual' },
+    ]) {
+      const p = document.createElement('button');
+      p.className = 'ca-pill';
+      p.dataset.settingAutoAnalysis = m.id;
+      p.textContent = m.label;
+      autoPills.appendChild(p);
+    }
+    modeRow.appendChild(modeLbl);
+    modeRow.appendChild(autoPills);
+    modeSec.appendChild(modeRow);
+
+    const mpvRow = document.createElement('div');
+    mpvRow.className = 'ca-setting-row';
+    const mpvLbl = document.createElement('span');
+    mpvLbl.textContent = 'Lines (MultiPV)';
+    const mpvPills = document.createElement('div');
+    mpvPills.className = 'ca-pill-group';
+    for (const n of [1, 2, 3, 4, 5]) {
+      const p = document.createElement('button');
+      p.className = 'ca-pill';
+      p.dataset.settingMultipv = String(n);
+      p.textContent = String(n);
+      mpvPills.appendChild(p);
+    }
+    mpvRow.appendChild(mpvLbl);
+    mpvRow.appendChild(mpvPills);
+    modeSec.appendChild(mpvRow);
+
+    const hashRow = document.createElement('div');
+    hashRow.className = 'ca-setting-row';
+    const hashLbl = document.createElement('span');
+    hashLbl.textContent = 'Hash Table';
+    const hashPills = document.createElement('div');
+    hashPills.className = 'ca-pill-group';
+    for (const mb of [16, 32, 64]) {
+      const p = document.createElement('button');
+      p.className = 'ca-pill';
+      p.dataset.settingHash = String(mb);
+      p.textContent = `${mb}M`;
+      hashPills.appendChild(p);
+    }
+    hashRow.appendChild(hashLbl);
+    hashRow.appendChild(hashPills);
+    modeSec.appendChild(hashRow);
+
+    const strengthNote = document.createElement('div');
+    strengthNote.className = 'ca-setting-note';
+    strengthNote.textContent = 'Elo dropdown uses Stockfish Skill Level + depth/time limits (approximate strength, not calibrated Human Mode). Eval bar shows White-positive pawns (+ White, - Black).';
+
+    enginePane.appendChild(statusSec);
+    enginePane.appendChild(modeSec);
+    enginePane.appendChild(strengthNote);
+
+    // ── Pane 2: Panel Settings (Milestone 2) ──────────────────────────────
+    const panelPane = document.createElement('div');
+    panelPane.className = 'ca-drawer-pane';
+    panelPane.dataset.drawerPane = 'panel';
+
+    // 1. Layout & Docking
+    const layoutSec = document.createElement('div');
+    layoutSec.className = 'ca-setting-section';
+    const layoutTitle = document.createElement('div');
+    layoutTitle.className = 'ca-setting-title';
+    layoutTitle.textContent = 'Layout & Docking';
+    layoutSec.appendChild(layoutTitle);
+
+    const layoutRow = document.createElement('div');
+    layoutRow.className = 'ca-setting-row';
+    const modePills = document.createElement('div');
+    modePills.className = 'ca-pill-group';
+    for (const m of [
+      { id: 'full', label: 'Full' },
+      { id: 'compact', label: 'Compact' },
+    ]) {
+      const p = document.createElement('button');
+      p.className = 'ca-pill';
+      p.dataset.settingLayout = m.id;
+      p.textContent = m.label;
+      modePills.appendChild(p);
+    }
+    const dockPills = document.createElement('div');
+    dockPills.className = 'ca-pill-group';
+    for (const d of [
+      { id: 'top-left', label: '↖' },
+      { id: 'top-right', label: '↗' },
+      { id: 'bottom-left', label: '↙' },
+      { id: 'bottom-right', label: '↘' },
+    ]) {
+      const p = document.createElement('button');
+      p.className = 'ca-pill';
+      p.dataset.settingDock = d.id;
+      p.title = `Dock ${d.id}`;
+      p.textContent = d.label;
+      dockPills.appendChild(p);
+    }
+    layoutRow.appendChild(modePills);
+    layoutRow.appendChild(dockPills);
+    layoutSec.appendChild(layoutRow);
+
+    // 2. Theme Presets
+    const themeSec = document.createElement('div');
+    themeSec.className = 'ca-setting-section';
+    const themeTitle = document.createElement('div');
+    themeTitle.className = 'ca-setting-title';
+    themeTitle.textContent = 'Theme';
+    themeSec.appendChild(themeTitle);
+
+    const themePills = document.createElement('div');
+    themePills.className = 'ca-pill-group';
+    for (const t of [
+      { id: 'smoked-obsidian', label: 'Obsidian' },
+      { id: 'midnight-slate', label: 'Slate' },
+      { id: 'carbon-emerald', label: 'Emerald' },
+      { id: 'frosted-light', label: 'Light' },
+    ]) {
+      const p = document.createElement('button');
+      p.className = 'ca-pill';
+      p.dataset.settingTheme = t.id;
+      p.textContent = t.label;
+      themePills.appendChild(p);
+    }
+    themeSec.appendChild(themePills);
+
+    // 3. Glass Opacity & Blur
+    const glassSec = document.createElement('div');
+    glassSec.className = 'ca-setting-section';
+    const glassTitle = document.createElement('div');
+    glassTitle.className = 'ca-setting-title';
+    glassTitle.textContent = 'Glass Surface';
+    glassSec.appendChild(glassTitle);
+
+    const opacityRow = document.createElement('div');
+    opacityRow.className = 'ca-setting-row';
+    const opLbl = document.createElement('span');
+    opLbl.textContent = 'Opacity';
+    const opInput = document.createElement('input');
+    opInput.type = 'range';
+    opInput.min = '55';
+    opInput.max = '98';
+    opInput.id = 'ca-opacity-slider';
+    opInput.className = 'ca-slider';
+    const opVal = document.createElement('span');
+    opVal.id = 'ca-opacity-val';
+    opVal.className = 'ca-slider-val';
+    opacityRow.appendChild(opLbl);
+    opacityRow.appendChild(opInput);
+    opacityRow.appendChild(opVal);
+
+    const blurRow = document.createElement('div');
+    blurRow.className = 'ca-setting-row';
+    const blLbl = document.createElement('span');
+    blLbl.textContent = 'Blur';
+    const blInput = document.createElement('input');
+    blInput.type = 'range';
+    blInput.min = '0';
+    blInput.max = '32';
+    blInput.id = 'ca-blur-slider';
+    blInput.className = 'ca-slider';
+    const blVal = document.createElement('span');
+    blVal.id = 'ca-blur-val';
+    blVal.className = 'ca-slider-val';
+    blurRow.appendChild(blLbl);
+    blurRow.appendChild(blInput);
+    blurRow.appendChild(blVal);
+
+    glassSec.appendChild(opacityRow);
+    glassSec.appendChild(blurRow);
+
+    // 4. Sound & Notifications
+    const audioSec = document.createElement('div');
+    audioSec.className = 'ca-setting-section';
+    const audioTitle = document.createElement('div');
+    audioTitle.className = 'ca-setting-title';
+    audioTitle.textContent = 'Audio & Alerts';
+    audioSec.appendChild(audioTitle);
+
+    const audioRow = document.createElement('div');
+    audioRow.className = 'ca-setting-row';
+    const audioPills = document.createElement('div');
+    audioPills.className = 'ca-pill-group';
+    const soundBtn = document.createElement('button');
+    soundBtn.className = 'ca-pill';
+    soundBtn.id = 'ca-sound-toggle';
+    soundBtn.textContent = 'Sounds';
+    const notifyBtn = document.createElement('button');
+    notifyBtn.className = 'ca-pill';
+    notifyBtn.id = 'ca-notify-toggle';
+    notifyBtn.textContent = 'Toasts';
+    audioPills.appendChild(soundBtn);
+    audioPills.appendChild(notifyBtn);
+
+    const volInput = document.createElement('input');
+    volInput.type = 'range';
+    volInput.min = '0';
+    volInput.max = '100';
+    volInput.id = 'ca-volume-slider';
+    volInput.className = 'ca-slider';
+    volInput.title = 'Sound volume';
+    const volVal = document.createElement('span');
+    volVal.id = 'ca-volume-val';
+    volVal.className = 'ca-slider-val';
+
+    audioRow.appendChild(audioPills);
+    audioRow.appendChild(volInput);
+    audioRow.appendChild(volVal);
+    audioSec.appendChild(audioRow);
+
+    // 5. Keyboard Shortcuts
+    const keySec = document.createElement('div');
+    keySec.className = 'ca-setting-section';
+    const keyTitle = document.createElement('div');
+    keyTitle.className = 'ca-setting-title';
+    keyTitle.textContent = 'Shortcuts (click to rebind)';
+    keySec.appendChild(keyTitle);
+
+    const shortcutDefs = [
+      { key: 'togglePanel', label: 'Toggle Panel' },
+      { key: 'toggleCompact', label: 'Compact Mode' },
+      { key: 'flipBoard', label: 'Flip Board' },
+      { key: 'minimizePanel', label: 'Minimize' },
+      { key: 'pinPanel', label: 'Pin Panel' },
+      { key: 'analyzeNow', label: 'Analyze Now' },
+      { key: 'stopAnalysis', label: 'Stop Analysis' },
+    ];
+    for (const def of shortcutDefs) {
+      const row = document.createElement('div');
+      row.className = 'ca-setting-row';
+      const lbl = document.createElement('span');
+      lbl.textContent = def.label;
+      const btn = document.createElement('button');
+      btn.className = 'ca-shortcut-btn';
+      btn.dataset.shortcutAction = def.key;
+      row.appendChild(lbl);
+      row.appendChild(btn);
+      keySec.appendChild(row);
+    }
+
+    // Reset button
+    const resetRow = document.createElement('div');
+    resetRow.className = 'ca-setting-row';
+    const resetBtn = document.createElement('button');
+    resetBtn.className = 'ca-pill';
+    resetBtn.id = 'ca-reset-settings';
+    resetBtn.textContent = 'Reset Defaults';
+    resetRow.appendChild(resetBtn);
+
+    panelPane.appendChild(layoutSec);
+    panelPane.appendChild(themeSec);
+    panelPane.appendChild(glassSec);
+    panelPane.appendChild(audioSec);
+    panelPane.appendChild(keySec);
+    panelPane.appendChild(resetRow);
+
+    drawer.appendChild(enginePane);
+    drawer.appendChild(panelPane);
+    return drawer;
+  }
+
+  function syncSettingsDrawerUI(shadowRoot, settings) {
+    shadowRoot.querySelectorAll('[data-setting-layout]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingLayout === settings.layoutMode);
+    });
+    shadowRoot.querySelectorAll('[data-setting-dock]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingDock === settings.dock);
+    });
+    shadowRoot.querySelectorAll('[data-setting-theme]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingTheme === settings.theme);
+    });
+
+    const opSlider = shadowRoot.getElementById('ca-opacity-slider');
+    const opVal = shadowRoot.getElementById('ca-opacity-val');
+    if (opSlider) opSlider.value = String(Math.round(settings.opacity * 100));
+    if (opVal) opVal.textContent = `${Math.round(settings.opacity * 100)}%`;
+
+    const blSlider = shadowRoot.getElementById('ca-blur-slider');
+    const blVal = shadowRoot.getElementById('ca-blur-val');
+    if (blSlider) blSlider.value = String(settings.blur);
+    if (blVal) blVal.textContent = `${settings.blur}px`;
+
+    const soundToggle = shadowRoot.getElementById('ca-sound-toggle');
+    if (soundToggle) soundToggle.classList.toggle('ca-active', !!settings.soundEnabled);
+    const notifyToggle = shadowRoot.getElementById('ca-notify-toggle');
+    if (notifyToggle) notifyToggle.classList.toggle('ca-active', !!settings.notificationsEnabled);
+    const volSlider = shadowRoot.getElementById('ca-volume-slider');
+    const volVal = shadowRoot.getElementById('ca-volume-val');
+    const volPct = Math.round((settings.soundVolume ?? 0.35) * 100);
+    if (volSlider) volSlider.value = String(volPct);
+    if (volVal) volVal.textContent = `${volPct}%`;
+
+    const activePlayerColor = settings.playerColor || 'auto';
+    shadowRoot.querySelectorAll('[data-player-color]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.playerColor === activePlayerColor);
+    });
+
+    const autoMode = settings.autoAnalysis !== false ? 'auto' : 'manual';
+    shadowRoot.querySelectorAll('[data-setting-auto-analysis]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingAutoAnalysis === autoMode);
+    });
+    const curMpv = String(settings.multiPV || 3);
+    shadowRoot.querySelectorAll('[data-setting-multipv]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingMultipv === curMpv);
+    });
+    const curHash = String(settings.hashMB || 16);
+    shadowRoot.querySelectorAll('[data-setting-hash]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingHash === curHash);
+    });
+
+    shadowRoot.querySelectorAll('[data-shortcut-action]').forEach((btn) => {
+      const action = btn.dataset.shortcutAction;
+      if (!btn.classList.contains('ca-recording')) {
+        btn.textContent = (settings.shortcuts && settings.shortcuts[action]) || '—';
+      }
+    });
   }
 
   // ===========================================================================
   // UI EVENT LISTENERS
   // ===========================================================================
 
-  function setupUIEventListeners(shadowRoot, container) {
-    // Minimize button — collapse/expand the body
-    const minimizeBtn = shadowRoot.getElementById('ca-minimize-btn');
-    if (minimizeBtn) {
-      minimizeBtn.addEventListener('click', () => {
-        const body = shadowRoot.getElementById('ca-body');
-        const footer = shadowRoot.getElementById('ca-footer');
-        const isMinimized = body.style.display === 'none';
+  let activeShortcutManager = null;
 
-        body.style.display = isMinimized ? '' : 'none';
-        footer.style.display = isMinimized ? '' : 'none';
-        minimizeBtn.textContent = isMinimized ? '─' : '□';
+  function setupUIEventListeners(shadowRoot, container) {
+    const host = document.getElementById('chess-assistant-host');
+
+    const syncAndApply = (partial, toastMsg = null, immediate = false) => {
+      const next = updateSettings(partial, immediate);
+      applyVisualSettings(shadowRoot, host, container, next);
+      syncSettingsDrawerUI(shadowRoot, next);
+      if (toastMsg) {
+        soundApi.showToast(shadowRoot, toastMsg, next.notificationsEnabled);
+      }
+      return next;
+    };
+
+    const toggleCompactMode = () => {
+      const cur = getSettings();
+      const nextMode = cur.layoutMode === 'compact' ? 'full' : 'compact';
+      const next = syncAndApply({ layoutMode: nextMode }, `${nextMode === 'compact' ? 'Compact' : 'Full'} Mode`, true);
+      soundApi.playCue('toggle', next);
+    };
+
+    const togglePinState = () => {
+      const cur = getSettings();
+      const nextPinned = !cur.pinned;
+      const next = syncAndApply({ pinned: nextPinned }, nextPinned ? 'Panel pinned' : 'Panel unpinned', true);
+      soundApi.playCue('toggle', next);
+    };
+
+    const toggleMinimizeState = () => {
+      const cur = getSettings();
+      const nextMin = !cur.minimized;
+      const next = syncAndApply({ minimized: nextMin }, null, true);
+      soundApi.playCue('toggle', next);
+    };
+
+    // Compact / Full Mode button
+    const modeBtn = shadowRoot.getElementById('ca-mode-btn');
+    if (modeBtn) modeBtn.addEventListener('click', toggleCompactMode);
+
+    // Pin / Unpin button
+    const pinBtn = shadowRoot.getElementById('ca-pin-btn');
+    if (pinBtn) pinBtn.addEventListener('click', togglePinState);
+
+    // Settings Drawer toggle button
+    const settingsBtn = shadowRoot.getElementById('ca-settings-btn');
+    const settingsDrawer = shadowRoot.getElementById('ca-settings-drawer');
+    if (settingsBtn && settingsDrawer) {
+      settingsBtn.addEventListener('click', () => {
+        const isOpen = settingsDrawer.classList.toggle('ca-open');
+        settingsBtn.classList.toggle('ca-btn-active', isOpen);
       });
     }
+
+    // Minimize / Restore button
+    const minimizeBtn = shadowRoot.getElementById('ca-minimize-btn');
+    if (minimizeBtn) minimizeBtn.addEventListener('click', toggleMinimizeState);
 
     // Close button — hide the entire panel
     const closeBtn = shadowRoot.getElementById('ca-close-btn');
@@ -1340,10 +2646,9 @@
     if (eloSelect) {
       eloSelect.addEventListener('change', (e) => {
         engineElo = parseInt(e.target.value, 10);
+        updateSettings({ elo: engineElo }, true);
         console.log(`[Chess Assistant] Engine strength set to ${engineElo} Elo`);
-        // Highlight the control whenever it's below full strength.
         eloSelect.classList.toggle('ca-elo-limited', engineElo < 3600);
-        // Re-analyze the current position at the new strength.
         analyzeCurrentPosition();
       });
     }
@@ -1353,53 +2658,252 @@
     if (depthSelect) {
       depthSelect.addEventListener('change', (e) => {
         analysisDepth = parseInt(e.target.value, 10);
+        updateSettings({ depth: analysisDepth }, true);
         console.log(`[Chess Assistant] Depth changed to ${analysisDepth}`);
-
-        // Re-analyze current position with new depth
-        if (lastFEN) {
-          chrome.runtime.sendMessage({
-            type: 'ANALYZE_FEN',
-            fen: lastFEN,
-            depth: analysisDepth,
-            elo: engineElo,
-          });
-        }
-      });
-    }
-
-    // Flip button — override the auto-detected orientation / player side.
-    const flipBtn = shadowRoot.getElementById('ca-flip-btn');
-    if (flipBtn) {
-      flipBtn.addEventListener('click', () => {
-        // Toggle based on the CURRENT effective color so the first click always
-        // visibly flips, even when no override was set yet.
-        const current = detectPlayerColor();
-        playerColorOverride = current === 'white' ? 'black' : 'white';
-        console.log('[Chess Assistant] Board orientation set to', playerColorOverride);
-        // Re-render board + arrows and re-evaluate whose-turn gating.
         analyzeCurrentPosition();
-        if (lastLines) {
-          window.__chessAssistantUI.updateArrows(lastLines, playerColorOverride);
-        }
       });
     }
+
+    // Flip button — changes ONLY visual boardOrientation (does NOT alter playerColor).
+    const flipBtn = shadowRoot.getElementById('ca-flip-btn');
+    const doFlip = () => {
+      const currentOrient = resolveBoardOrientation();
+      const nextOrient = currentOrient === 'white' ? 'black' : 'white';
+      syncAndApply({ boardOrientation: nextOrient }, `Board view: ${nextOrient === 'white' ? 'White bottom' : 'Black bottom'}`, true);
+      if (lastFEN) {
+        window.__chessAssistantUI.updateBoard(lastFEN, nextOrient);
+        if (lastLines) {
+          window.__chessAssistantUI.updateArrows(lastLines, nextOrient);
+        }
+      }
+    };
+    if (flipBtn) flipBtn.addEventListener('click', doFlip);
+
+    // Player Color Segmented Control (Auto / White ♔ / Black ♚)
+    // Assigns player identity ONLY — does NOT flip or rotate the board.
+    shadowRoot.querySelectorAll('[data-player-color]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.playerColor;
+        const label = mode === 'auto' ? 'Auto' : mode === 'white' ? 'White ♔' : 'Black ♚';
+        syncAndApply({ playerColor: mode }, `Player: ${label}`, true);
+        analyzeCurrentPosition();
+      });
+    });
 
     // "My moves only" toggle — when on, suppress analysis on the opponent's turn.
     const myMovesBtn = shadowRoot.getElementById('ca-mymoves-btn');
     if (myMovesBtn) {
       myMovesBtn.addEventListener('click', () => {
         myMovesOnly = !myMovesOnly;
+        updateSettings({ myMovesOnly }, true);
         myMovesBtn.classList.toggle('ca-toggle-on', myMovesOnly);
         myMovesBtn.title = myMovesOnly
           ? "Only show YOUR best moves (hide opponent's)"
           : 'Showing best move for whoever is to move';
         console.log('[Chess Assistant] My-moves-only:', myMovesOnly);
-        // Re-evaluate immediately with the current position.
         analyzeCurrentPosition();
       });
     }
 
-    // ── Make the panel draggable ───────────────────────────────────────────
+    // Analyze / Stop controls in Best Move card & Engine Center
+    const analyzeBtn = shadowRoot.getElementById('ca-analyze-btn');
+    if (analyzeBtn) analyzeBtn.addEventListener('click', () => analyzeCurrentPosition(true));
+    const stopBtn = shadowRoot.getElementById('ca-stop-btn');
+    if (stopBtn) stopBtn.addEventListener('click', () => stopCurrentAnalysis());
+
+    const ecRunBtn = shadowRoot.getElementById('ca-ec-run');
+    if (ecRunBtn) ecRunBtn.addEventListener('click', () => analyzeCurrentPosition(true));
+    const ecStopBtn = shadowRoot.getElementById('ca-ec-stop');
+    if (ecStopBtn) ecStopBtn.addEventListener('click', () => stopCurrentAnalysis());
+    const ecRestartBtn = shadowRoot.getElementById('ca-ec-restart');
+    if (ecRestartBtn) {
+      ecRestartBtn.addEventListener('click', () => {
+        updateEngineCenterState('initializing');
+        window.__chessAssistantUI.setStatus('Restarting engine…', 'paused');
+        chrome.runtime.sendMessage({ type: 'RESTART_ENGINE' }).catch(() => {});
+      });
+    }
+
+    // Drawer tab switching
+    shadowRoot.querySelectorAll('[data-drawer-tab]').forEach((tab) => {
+      tab.addEventListener('click', () => {
+        const target = tab.dataset.drawerTab;
+        shadowRoot.querySelectorAll('[data-drawer-tab]').forEach((t) => {
+          t.classList.toggle('ca-active', t.dataset.drawerTab === target);
+        });
+        shadowRoot.querySelectorAll('[data-drawer-pane]').forEach((p) => {
+          p.classList.toggle('ca-active', p.dataset.drawerPane === target);
+        });
+      });
+    });
+
+    // Engine Center settings pills
+    shadowRoot.querySelectorAll('[data-setting-auto-analysis]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const isAuto = btn.dataset.settingAutoAnalysis === 'auto';
+        syncAndApply({ autoAnalysis: isAuto }, isAuto ? 'Auto analysis' : 'Manual analysis', true);
+        analyzeCurrentPosition(false);
+      });
+    });
+
+    shadowRoot.querySelectorAll('[data-setting-multipv]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const multiPV = parseInt(btn.dataset.settingMultipv, 10);
+        syncAndApply({ multiPV }, `MultiPV: ${multiPV}`, true);
+        analyzeCurrentPosition(false);
+      });
+    });
+
+    shadowRoot.querySelectorAll('[data-setting-hash]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const hashMB = parseInt(btn.dataset.settingHash, 10);
+        syncAndApply({ hashMB }, `Hash: ${hashMB} MB`, true);
+        analyzeCurrentPosition(false);
+      });
+    });
+
+    // ── Settings Drawer Handlers ───────────────────────────────────────────
+    shadowRoot.querySelectorAll('[data-setting-layout]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        syncAndApply({ layoutMode: btn.dataset.settingLayout }, `${btn.textContent} Mode`, true);
+      });
+    });
+
+    shadowRoot.querySelectorAll('[data-setting-dock]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const dock = btn.dataset.settingDock;
+        syncAndApply({ dock }, `Docked ${dock.replace('-', ' ')}`, true);
+      });
+    });
+
+    shadowRoot.querySelectorAll('[data-setting-theme]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        syncAndApply({ theme: btn.dataset.settingTheme }, `Theme: ${btn.textContent}`, true);
+      });
+    });
+
+    const opSlider = shadowRoot.getElementById('ca-opacity-slider');
+    if (opSlider) {
+      opSlider.addEventListener('input', (e) => {
+        syncAndApply({ opacity: parseInt(e.target.value, 10) / 100 });
+      });
+      opSlider.addEventListener('change', (e) => {
+        syncAndApply({ opacity: parseInt(e.target.value, 10) / 100 }, null, true);
+      });
+    }
+
+    const blSlider = shadowRoot.getElementById('ca-blur-slider');
+    if (blSlider) {
+      blSlider.addEventListener('input', (e) => {
+        syncAndApply({ blur: parseInt(e.target.value, 10) });
+      });
+      blSlider.addEventListener('change', (e) => {
+        syncAndApply({ blur: parseInt(e.target.value, 10) }, null, true);
+      });
+    }
+
+    const soundToggle = shadowRoot.getElementById('ca-sound-toggle');
+    if (soundToggle) {
+      soundToggle.addEventListener('click', () => {
+        const nextVal = !getSettings().soundEnabled;
+        const next = syncAndApply({ soundEnabled: nextVal }, nextVal ? 'Sounds on' : 'Sounds off', true);
+        if (nextVal) soundApi.playCue('toggle', next);
+      });
+    }
+
+    const notifyToggle = shadowRoot.getElementById('ca-notify-toggle');
+    if (notifyToggle) {
+      notifyToggle.addEventListener('click', () => {
+        const nextVal = !getSettings().notificationsEnabled;
+        syncAndApply({ notificationsEnabled: nextVal }, null, true);
+        if (nextVal) {
+          soundApi.showToast(shadowRoot, 'Notifications enabled', true);
+        } else if (soundApi.hideToast) {
+          soundApi.hideToast(shadowRoot);
+        }
+      });
+    }
+
+    const volSlider = shadowRoot.getElementById('ca-volume-slider');
+    if (volSlider) {
+      volSlider.addEventListener('input', (e) => {
+        syncAndApply({ soundVolume: parseInt(e.target.value, 10) / 100 });
+      });
+      volSlider.addEventListener('change', (e) => {
+        const next = syncAndApply({ soundVolume: parseInt(e.target.value, 10) / 100 }, null, true);
+        soundApi.playCue('toggle', next);
+      });
+    }
+
+    const resetBtn = shadowRoot.getElementById('ca-reset-settings');
+    if (resetBtn && storageApi) {
+      resetBtn.addEventListener('click', () => {
+        const def = storageApi.reset();
+        engineElo = def.elo;
+        analysisDepth = def.depth;
+        myMovesOnly = def.myMovesOnly;
+        eloSelect.value = String(engineElo);
+        eloSelect.classList.remove('ca-elo-limited');
+        depthSelect.value = String(analysisDepth);
+        myMovesBtn.classList.toggle('ca-toggle-on', myMovesOnly);
+        applyVisualSettings(shadowRoot, host, container, def);
+        syncSettingsDrawerUI(shadowRoot, def);
+        soundApi.showToast(shadowRoot, 'Preferences reset', def.notificationsEnabled);
+      });
+    }
+
+    // Interactive shortcut rebinding
+    shadowRoot.querySelectorAll('[data-shortcut-action]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!shortcutsApi) return;
+        const action = btn.dataset.shortcutAction;
+        btn.classList.add('ca-recording');
+        btn.textContent = 'Press keys…';
+        if (activeShortcutManager) activeShortcutManager.setCapturing(true);
+
+        const onCapture = (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.key === 'Escape') {
+            cleanup();
+            syncSettingsDrawerUI(shadowRoot, getSettings());
+            return;
+          }
+          const combo = shortcutsApi.eventToCombo(e);
+          if (!combo) return;
+          cleanup();
+          const cur = getSettings().shortcuts;
+          syncAndApply({ shortcuts: { ...cur, [action]: combo } }, `Shortcut: ${combo}`, true);
+        };
+
+        const cleanup = () => {
+          btn.classList.remove('ca-recording');
+          document.removeEventListener('keydown', onCapture, true);
+          if (activeShortcutManager) activeShortcutManager.setCapturing(false);
+        };
+
+        document.addEventListener('keydown', onCapture, true);
+      });
+    });
+
+    // Global keyboard shortcut manager with input-focus protection
+    if (shortcutsApi) {
+      if (activeShortcutManager) activeShortcutManager.destroy();
+      activeShortcutManager = shortcutsApi.createShortcutManager(
+        () => getSettings().shortcuts,
+        {
+          togglePanel: () => toggleUI(container),
+          toggleCompact: toggleCompactMode,
+          flipBoard: doFlip,
+          minimizePanel: toggleMinimizeState,
+          pinPanel: togglePinState,
+          analyzeNow: () => analyzeCurrentPosition(true),
+          stopAnalysis: () => stopCurrentAnalysis(),
+        }
+      );
+    }
+
+    // ── Make the panel draggable (with pin guard & viewport clamping) ──────
     const headerEl = shadowRoot.querySelector('.ca-header');
     if (headerEl) {
       let isDragging = false;
@@ -1407,11 +2911,10 @@
       let dragOffsetY = 0;
 
       headerEl.addEventListener('mousedown', (e) => {
-        // Don't drag when clicking buttons/selects
-        if (e.target.tagName === 'BUTTON' || e.target.tagName === 'SELECT') return;
+        if (e.target.closest('button, select')) return;
+        if (getSettings().pinned) return;
 
         isDragging = true;
-        const host = document.getElementById('chess-assistant-host');
         const rect = host.getBoundingClientRect();
         dragOffsetX = e.clientX - rect.left;
         dragOffsetY = e.clientY - rect.top;
@@ -1421,17 +2924,86 @@
 
       document.addEventListener('mousemove', (e) => {
         if (!isDragging) return;
-        const host = document.getElementById('chess-assistant-host');
-        host.style.left = `${e.clientX - dragOffsetX}px`;
-        host.style.top = `${e.clientY - dragOffsetY}px`;
+        const rect = host.getBoundingClientRect();
+        const margin = 8;
+        const maxLeft = Math.max(margin, window.innerWidth - rect.width - margin);
+        const maxTop = Math.max(margin, window.innerHeight - rect.height - margin);
+        const nextLeft = Math.min(maxLeft, Math.max(margin, e.clientX - dragOffsetX));
+        const nextTop = Math.min(maxTop, Math.max(margin, e.clientY - dragOffsetY));
+
+        host.style.left = `${Math.round(nextLeft)}px`;
+        host.style.top = `${Math.round(nextTop)}px`;
         host.style.right = 'auto';
+        host.style.bottom = 'auto';
       });
 
       document.addEventListener('mouseup', () => {
+        if (!isDragging) return;
         isDragging = false;
-        headerEl.style.cursor = 'grab';
+        headerEl.style.cursor = getSettings().pinned ? 'default' : 'grab';
+
+        // Corner snap within 24px of any corner, otherwise persist free coordinates
+        const rect = host.getBoundingClientRect();
+        const snap = 28;
+        const nearLeft = rect.left <= snap;
+        const nearRight = window.innerWidth - rect.right <= snap;
+        const nearTop = rect.top <= snap;
+        const nearBottom = window.innerHeight - rect.bottom <= snap;
+
+        if (nearTop && nearLeft) {
+          syncAndApply({ dock: 'top-left' }, 'Docked top-left', true);
+        } else if (nearTop && nearRight) {
+          syncAndApply({ dock: 'top-right' }, 'Docked top-right', true);
+        } else if (nearBottom && nearLeft) {
+          syncAndApply({ dock: 'bottom-left' }, 'Docked bottom-left', true);
+        } else if (nearBottom && nearRight) {
+          syncAndApply({ dock: 'bottom-right' }, 'Docked bottom-right', true);
+        } else {
+          updateSettings({
+            dock: 'free',
+            position: { x: Math.round(rect.left), y: Math.round(rect.top) },
+          }, true);
+          syncSettingsDrawerUI(shadowRoot, getSettings());
+        }
       });
     }
+
+    // ── Resizable panel (bottom-right grip) ────────────────────────────────
+    const resizeHandle = shadowRoot.getElementById('ca-resize-handle');
+    if (resizeHandle) {
+      let isResizing = false;
+      let startX = 0;
+      let startWidth = 336;
+
+      resizeHandle.addEventListener('mousedown', (e) => {
+        if (getSettings().pinned) return;
+        isResizing = true;
+        startX = e.clientX;
+        startWidth = container.getBoundingClientRect().width || 336;
+        e.preventDefault();
+        e.stopPropagation();
+      });
+
+      document.addEventListener('mousemove', (e) => {
+        if (!isResizing) return;
+        const maxW = Math.min(520, window.innerWidth - 16);
+        const nextWidth = Math.round(Math.min(maxW, Math.max(280, startWidth + (e.clientX - startX))));
+        container.style.setProperty('--ca-panel-width', `${nextWidth}px`);
+        clampHostToViewport(host, container);
+      });
+
+      document.addEventListener('mouseup', () => {
+        if (!isResizing) return;
+        isResizing = false;
+        const finalWidth = Math.round(container.getBoundingClientRect().width || 336);
+        syncAndApply({ width: finalWidth }, null, true);
+      });
+    }
+
+    // ── Viewport resize protection ─────────────────────────────────────────
+    window.addEventListener('resize', () => {
+      clampHostToViewport(host, container);
+    });
   }
 
   // ===========================================================================
@@ -1440,66 +3012,109 @@
 
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.type === 'ENGINE_READY' && window.__chessAssistantUI) {
-      // Engine has initialized — update status from "Initializing engine..."
-      window.__chessAssistantUI.setStatus('Engine ready', true);
+      const s = getSettings();
+      const eloLabel = engineElo >= 3600 ? 'Max' : String(engineElo);
+      updateEngineCenterState('ready');
+      window.__chessAssistantUI.setStatus(`Engine ready · MPV ${s.multiPV || 3} · ${eloLabel}`, 'active');
+      soundApi.playCue('ready');
+      if (lastFEN && s.autoAnalysis !== false) {
+        analyzeCurrentPosition(false);
+      }
+    }
+
+    if (message.type === 'ENGINE_ERROR' && window.__chessAssistantUI) {
+      clearTimeout(analysisWatchdog);
+      const errMsg = (message.data && message.data.message) || 'Engine error';
+      updateEngineCenterState('error', errMsg);
+      window.__chessAssistantUI.setStatus(`Error: ${errMsg}`, 'error');
     }
 
     if (message.type === 'ENGINE_RESULT' && window.__chessAssistantUI) {
-      clearTimeout(analysisWatchdog); // got a result — stop watching
       const data = message.data;
       if (!data) {
         console.warn('[Chess Assistant] ENGINE_RESULT received but data is missing');
         return;
       }
-      console.log('[Chess Assistant] ENGINE_RESULT received:', data.bestMove, 'lines:', data.lines?.length);
+
+      // 1) Stale request / FEN rejection
+      if (data.requestId != null && data.requestId !== activeRequestId) {
+        console.warn('[Chess Assistant] Ignoring stale ENGINE_RESULT requestId:', data.requestId, 'active:', activeRequestId);
+        return;
+      }
+      if (data.fen && lastFEN && fenPositionKey(data.fen) !== fenPositionKey(lastFEN)) {
+        console.warn('[Chess Assistant] Ignoring ENGINE_RESULT for mismatched FEN');
+        return;
+      }
 
       const ui = window.__chessAssistantUI;
+      const currentFen = lastFEN || data.fen;
       const playerColor = detectPlayerColor();
+      const boardOrientation = resolveBoardOrientation();
+      const sideToMove = currentFen && currentFen.split(' ')[1] === 'b' ? 'black' : 'white';
+
+      // 2) Confirm My Turn gating hasn't changed while search was in flight
+      if (myMovesOnly && sideToMove !== playerColor) {
+        return;
+      }
+
+      clearTimeout(analysisWatchdog); // valid result received
 
       // ── Handle terminal positions (checkmate / stalemate) ──────────────
-      // When the game is over, the engine returns bestmove "(none)" because
-      // there are no legal moves. Detect this and show a clear status.
       if (!data.bestMove || data.bestMove === '(none)') {
         lastLines = null;
-        ui.updateArrows([], playerColor);
+        ui.updateArrows([], boardOrientation);
 
-        // Determine if it's checkmate or stalemate from the last known eval.
-        // If the eval is a forced mate-in-0 it's checkmate; otherwise stalemate.
         const lastScore = data.lines?.[0]?.score;
         const isCheckmate = lastScore && lastScore.type === 'mate' && lastScore.value === 0;
         const statusText = isCheckmate ? 'Checkmate' : 'Game Over — No legal moves';
 
         ui.setStatus(statusText, false);
-        const pvContainer = ui.shadowRoot.getElementById('ca-pv-lines');
-        if (pvContainer) {
-          pvContainer.innerHTML =
-            `<div class="ca-pv-line ca-pv-loading">${statusText}</div>`;
-        }
+        showPVMessage(ui.shadowRoot, statusText);
+        setBestMoveSummary(ui.shadowRoot, {
+          evalText: isCheckmate ? '#' : '½',
+          moveText: isCheckmate ? 'Checkmate' : 'No legal moves',
+          depthText: 'END',
+          tone: 'neutral',
+        });
         return;
       }
 
-      // Cache lines so a board flip can redraw arrows without re-analyzing.
-      lastLines = data.lines || null;
+      // 3) Validate move ownership and legality against the current FEN
+      const validLines = (data.lines || []).filter(
+        (l) => l && l.pv && l.pv[0] && (!currentFen || isMoveLegalForFEN(currentFen, l.pv[0]))
+      );
+      const bestMoveLegal = !currentFen || isMoveLegalForFEN(currentFen, data.bestMove);
 
-      // Update evaluation bar with the best line's score
-      if (data.lines && data.lines.length > 0 && data.lines[0].score) {
-        ui.updateEval(data.lines[0].score);
+      if (!bestMoveLegal && validLines.length === 0) {
+        console.warn('[Chess Assistant] Rejected illegal/stale engine bestMove:', data.bestMove, 'for FEN:', currentFen);
+        return;
       }
 
-      // Draw arrows for top 3 moves
-      if (data.lines && data.lines.length > 0) {
-        ui.updateArrows(data.lines, playerColor);
+      const effectiveBestMove = bestMoveLegal ? data.bestMove : validLines[0].pv[0];
+      const displayLines = validLines.length > 0 ? validLines : data.lines;
+
+      lastLines = displayLines || null;
+
+      if (displayLines && displayLines.length > 0 && displayLines[0].score) {
+        ui.updateEval(displayLines[0].score);
       }
 
-      // Update PV lines display
-      if (data.lines) {
-        ui.updatePVLines(data.lines);
+      if (displayLines && displayLines.length > 0) {
+        ui.updateArrows(displayLines, boardOrientation);
       }
 
-      // Update status with depth and best move
-      const depth = data.lines?.[0]?.depth;
-      const depthStr = depth != null ? `Depth ${depth}` : 'Complete';
-      ui.setStatus(`${depthStr} — ${data.bestMove}`, true);
+      if (displayLines) {
+        ui.updatePVLines(displayLines, currentFen);
+      }
+
+      const depth = displayLines?.[0]?.depth;
+      const depthStr = depth != null ? `D${depth}` : 'Complete';
+      const settings = getSettings();
+      const eloLabel = engineElo >= 3600 ? 'Max' : String(engineElo);
+      const sanBest = formatMoveLabel(currentFen, effectiveBestMove);
+      updateEngineCenterState('ready', `${depthStr} · ${sanBest}`);
+      ui.setStatus(`${depthStr} · MPV ${settings.multiPV || 3} · ${eloLabel} — ${sanBest}`, 'active');
+      soundApi.playCue('result');
     }
 
     if (message.type === 'ENGINE_PROGRESS' && window.__chessAssistantUI) {
@@ -1507,15 +3122,31 @@
       const progData = message.data;
       if (!progData) return;
 
-      // Engine is alive and searching — refresh the watchdog so a legitimately
-      // long search doesn't trigger a spurious retry; it only fires after a true
-      // stall (no progress at all for ANALYSIS_TIMEOUT_MS).
+      if (progData.requestId != null && progData.requestId !== activeRequestId) return;
+      if (progData.fen && lastFEN && fenPositionKey(progData.fen) !== fenPositionKey(lastFEN)) return;
+      if (lastFEN) {
+        const sideToMove = lastFEN.split(' ')[1] === 'b' ? 'black' : 'white';
+        if (myMovesOnly && sideToMove !== detectPlayerColor()) return;
+      }
+
       if (lastFEN) armWatchdog(lastFEN);
 
       if (progData.score) {
         ui.updateEval(progData.score);
       }
-      ui.setStatus(`Analyzing... depth ${progData.depth || '?'}`, true);
+      if (progData.score || progData.pv) {
+        const validProgMove = progData.pv && progData.pv[0] && (!lastFEN || isMoveLegalForFEN(lastFEN, progData.pv[0]));
+        const meta = formatScoreMeta(progData.score);
+        const moveText = validProgMove ? formatMoveLabel(lastFEN, progData.pv[0]) : 'Calculating';
+        setBestMoveSummary(ui.shadowRoot, {
+          evalText: meta.text,
+          moveText,
+          depthText: progData.depth ? `D${progData.depth}` : `D${analysisDepth}`,
+          tone: meta.tone,
+        });
+      }
+      updateEngineCenterState('analyzing', `D${progData.depth || '?'}`);
+      ui.setStatus(`Analyzing D${progData.depth || '?'}/${analysisDepth}…`, 'active');
     }
 
     if (message.type === 'TOGGLE_UI' && window.__chessAssistantUI) {
@@ -1526,23 +3157,10 @@
   });
 
   // ===========================================================================
-  // KEYBOARD SHORTCUT — Ctrl+Shift+A to toggle
-  // ===========================================================================
-
-  document.addEventListener('keydown', (e) => {
-    if (e.ctrlKey && e.shiftKey && e.key === 'A') {
-      e.preventDefault();
-      if (window.__chessAssistantUI) {
-        window.__chessAssistantUI.toggle();
-      }
-    }
-  });
-
-  // ===========================================================================
   // INITIALIZATION
   // ===========================================================================
 
-  function init() {
+  async function init() {
     const site = detectSite();
     if (!site) {
       console.log('[Chess Assistant] Not a supported chess site.');
@@ -1550,6 +3168,10 @@
     }
 
     console.log(`[Chess Assistant] Detected site: ${site}`);
+
+    if (storageApi) {
+      await storageApi.load();
+    }
 
     // Inject the UI overlay
     injectUI();

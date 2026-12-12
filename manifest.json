@@ -1,14 +1,15 @@
 {
   "manifest_version": 3,
-  "name": "Chess Assistant",
-  "version": "1.0.0",
+  "name": "Chessio",
+  "version": "2.0.0",
   "description": "Live chess analysis overlay with Stockfish engine — shows best moves, evaluation bar, and mini-board on Chess.com and Lichess.",
 
   "permissions": [
     "activeTab",
     "scripting",
     "offscreen",
-    "tabs"
+    "tabs",
+    "storage"
   ],
 
   "background": {
@@ -21,7 +22,14 @@
         "*://*.chess.com/*",
         "*://*.lichess.org/*"
       ],
-      "js": ["content.js"],
+      "js": [
+        "src/core/namespace.js",
+        "src/core/chess-rules.js",
+        "src/core/storage.js",
+        "src/core/sound.js",
+        "src/ui/shortcuts.js",
+        "content.js"
+      ],
       "css": [],
       "run_at": "document_idle"
     }
@@ -34,9 +42,6 @@
   "web_accessible_resources": [
     {
       "resources": [
-        "engine/*",
-        "offscreen.html",
-        "ui.js",
         "styles.css"
       ],
       "matches": [
@@ -58,6 +63,6 @@
       "48": "icons/icon48.png",
       "128": "icons/icon128.png"
     },
-    "default_title": "Chess Assistant"
+    "default_title": "Chessio"
   }
 }
