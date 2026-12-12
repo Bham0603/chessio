@@ -15,6 +15,11 @@ let pvLines = {};
 let analysisTabId = null;
 let pendingCommands = [];
 
+// Search correlation state — prevents aborted search bestmove from matching a newer FEN
+let isSearching = false;
+let activeSearch = null; // { fen, depth, elo, tabId, requestId }
+let queuedSearch = null;
+
 // Module mode: serial command queue
 let moduleCommandQueue = [];
 let moduleCommandRunning = false;
@@ -224,6 +229,7 @@ function handleEngineOutput(line) {
   }
 
   if (line.startsWith('info depth')) {
+    if (!activeSearch || queuedSearch) return;
     const parsed = parseInfoLine(line);
     if (parsed && parsed.pv && parsed.pv.length) {
       // In strength-limited mode (UCI_LimitStrength on) Stockfish runs single-PV
@@ -234,8 +240,14 @@ function handleEngineOutput(line) {
       if (mpv === 1) {
         safeSendMessage({
           type: 'ENGINE_PROGRESS',
-          tabId: analysisTabId,
-          data: { depth: parsed.depth, score: parsed.score, pv: parsed.pv },
+          tabId: activeSearch.tabId || analysisTabId,
+          data: {
+            depth: parsed.depth,
+            score: parsed.score,
+            pv: parsed.pv,
+            fen: activeSearch.fen,
+            requestId: activeSearch.requestId,
+          },
         });
       }
     }
@@ -244,7 +256,33 @@ function handleEngineOutput(line) {
 
   if (line.startsWith('bestmove')) {
     const bestMove = line.split(' ')[1];
-    const result = { bestMove, lines: [] };
+    isSearching = false;
+
+    // If a newer search was queued while stopping an aborted search, discard this
+    // stale bestmove and immediately start the queued search.
+    if (queuedSearch) {
+      const next = queuedSearch;
+      queuedSearch = null;
+      pvLines = {};
+      startSearch(next);
+      return;
+    }
+
+    if (!activeSearch) {
+      // Stopped explicitly with no pending search — discard cleanly
+      pvLines = {};
+      return;
+    }
+
+    const finished = activeSearch;
+    activeSearch = null;
+
+    const result = {
+      bestMove,
+      fen: finished.fen,
+      requestId: finished.requestId,
+      lines: [],
+    };
 
     for (let i = 1; i <= 3; i++) {
       if (pvLines[i]) {
@@ -279,7 +317,7 @@ function handleEngineOutput(line) {
     }
 
     console.log('[Chess Assistant] ENGINE_RESULT:', bestMove, 'lines:', result.lines.length);
-    safeSendMessage({ type: 'ENGINE_RESULT', tabId: analysisTabId, data: result });
+    safeSendMessage({ type: 'ENGINE_RESULT', tabId: finished.tabId || analysisTabId, data: result });
     pvLines = {};
     return;
   }
@@ -387,36 +425,54 @@ function parseInfoLine(line) {
 // Message Listener
 // -----------------------------------------------------------------------------
 
+function startSearch(req) {
+  const { fen, depth, tabId, elo, requestId } = req;
+  analysisTabId = tabId || null;
+  activeSearch = { fen, depth, elo, tabId, requestId: requestId || null };
+  isSearching = true;
+  pvLines = {};
+
+  const strengthCmds = strengthCommands(elo);
+  const goDepth = effectiveDepth(elo, depth);
+  const goCmd = `go depth ${goDepth} movetime ${searchTime(elo, goDepth)}`;
+
+  if (!isEngineReady) {
+    pendingCommands = pendingCommands.filter(c =>
+      !c.startsWith('position') && !c.startsWith('go') && c !== 'stop' &&
+      !c.startsWith('setoption name UCI_LimitStrength') &&
+      !c.startsWith('setoption name UCI_Elo') &&
+      !c.startsWith('setoption name Skill Level')
+    );
+    strengthCmds.forEach((c) => pendingCommands.push(c));
+    pendingCommands.push(`position fen ${fen}`);
+    pendingCommands.push(goCmd);
+  } else {
+    strengthCmds.forEach((c) => sendToEngine(c));
+    sendToEngine(`position fen ${fen}`);
+    sendToEngine(goCmd);
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'ANALYZE_FEN') {
-    const { fen, depth, tabId, elo } = message;
-    analysisTabId = tabId || null;
+    const req = {
+      fen: message.fen,
+      depth: message.depth,
+      tabId: message.tabId,
+      elo: message.elo,
+      requestId: message.requestId || null,
+    };
+    analysisTabId = req.tabId || null;
 
     if (!stockfishWorker && !engineModule) initEngine();
 
-    const strengthCmds = strengthCommands(elo);
-    const goDepth = effectiveDepth(elo, depth);
-    // Stop at whichever limit is hit first: the target depth OR the time cap.
-    const goCmd = `go depth ${goDepth} movetime ${searchTime(elo, goDepth)}`;
-
-    if (!isEngineReady) {
-      console.log('[Chess Assistant] Not ready, queuing analysis...');
-      pendingCommands = pendingCommands.filter(c =>
-        !c.startsWith('position') && !c.startsWith('go') && c !== 'stop' &&
-        !c.startsWith('setoption name UCI_LimitStrength') &&
-        !c.startsWith('setoption name UCI_Elo') &&
-        !c.startsWith('setoption name Skill Level')
-      );
-      pendingCommands.push('stop');
-      strengthCmds.forEach((c) => pendingCommands.push(c));
-      pendingCommands.push(`position fen ${fen}`);
-      pendingCommands.push(goCmd);
-    } else {
-      // Send analysis commands (they'll be queued properly in module mode)
+    if (isSearching && isEngineReady) {
+      // Queue behind 'stop' so the aborted search's bestmove is cleanly discarded
+      queuedSearch = req;
       sendToEngine('stop');
-      strengthCmds.forEach((c) => sendToEngine(c));
-      sendToEngine(`position fen ${fen}`);
-      sendToEngine(goCmd);
+    } else {
+      queuedSearch = null;
+      startSearch(req);
     }
 
     sendResponse({ status: 'analysis_started' });
@@ -424,10 +480,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'STOP_ENGINE') {
-    sendToEngine('stop');
+    queuedSearch = null;
+    activeSearch = null;
     pvLines = {};
     pendingCommands = [];
-    moduleCommandQueue = [];
+    if (isSearching) {
+      sendToEngine('stop');
+    }
     sendResponse({ status: 'stopped' });
     return true;
   }

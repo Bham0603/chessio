@@ -438,47 +438,517 @@
   // FEN CONVERSION UTILITY
   // ===========================================================================
 
-  /**
-   * Detect whose turn it is from the page's move list.
-   *
-   * Plies are 1-indexed: ply 1 = White's first move, ply 2 = Black's reply, …
-   * After the highest completed ply P, the side to move is White when P is even
-   * and Black when P is odd. Using the MAX ply (rather than counting elements)
-   * is robust against duplicate/variation nodes that would corrupt a raw count.
-   *
-   * @returns {'w'|'b'} Active color
-   */
-  function detectActiveTurn() {
-    try {
-      // 1) Most reliable: explicit ply numbers (Chess.com + Lichess both expose
-      //    data-ply on move nodes). Take the largest one.
-      let maxPly = 0;
-      document.querySelectorAll('[data-ply]').forEach((el) => {
-        const ply = parseInt(el.getAttribute('data-ply'), 10);
-        if (!isNaN(ply) && ply > maxPly) maxPly = ply;
-      });
-      if (maxPly > 0) {
-        return maxPly % 2 === 0 ? 'w' : 'b';
-      }
+  // ===========================================================================
+  // CHESS RULES, DEEP DOM QUERY & TURN DETECTION HELPERS
+  // ===========================================================================
 
-      // 2) Fallback: count individual move nodes (one selector at a time so we
-      //    never double-count an element that matches several selectors).
-      const moveSelectors = [
-        '.main-line-ply',        // Chess.com
-        '.move-text-component',  // Chess.com (older)
-        'kwdb',                  // Lichess move SAN tags
-        'l4x move, .tview2 move',// Lichess move list
-      ];
-      for (const sel of moveSelectors) {
-        const count = document.querySelectorAll(sel).length;
-        if (count > 0) {
-          return count % 2 === 0 ? 'w' : 'b';
+  let prevBoardGrid = null;
+
+  /**
+   * Query elements matching a CSS selector across light DOM and open Shadow DOMs.
+   */
+  function queryAllDeep(selector, root = document) {
+    const results = [];
+    const seen = new Set();
+
+    function walk(node) {
+      if (!node || !node.querySelectorAll) return;
+      try {
+        node.querySelectorAll(selector).forEach((el) => {
+          if (!seen.has(el)) {
+            seen.add(el);
+            results.push(el);
+          }
+        });
+        const all = node.querySelectorAll('*');
+        for (let i = 0; i < all.length; i++) {
+          if (all[i].shadowRoot) {
+            walk(all[i].shadowRoot);
+          }
+        }
+      } catch (_) { /* ignore invalid selector */ }
+    }
+
+    walk(root);
+    return results;
+  }
+
+  function isPieceColor(ch, color) {
+    if (!ch) return false;
+    return color === 'w' ? ch === ch.toUpperCase() : ch === ch.toLowerCase();
+  }
+
+  function cloneBoard(board) {
+    return board.map((r) => r.slice());
+  }
+
+  function boardPlacementString(board) {
+    const ranks = [];
+    for (let row = 0; row < 8; row++) {
+      let rankStr = '';
+      let emptyCount = 0;
+      for (let col = 0; col < 8; col++) {
+        if (!board[row][col]) {
+          emptyCount++;
+        } else {
+          if (emptyCount > 0) {
+            rankStr += emptyCount;
+            emptyCount = 0;
+          }
+          rankStr += board[row][col];
         }
       }
+      if (emptyCount > 0) rankStr += emptyCount;
+      ranks.push(rankStr);
+    }
+    return ranks.join('/');
+  }
 
-      // 3) No moves played yet → White to move.
-    } catch (e) {
-      // If anything fails, default to white.
+  function isSquareAttacked(board, targetRow, targetCol, byColor) {
+    // Pawns
+    const pawnDir = byColor === 'w' ? 1 : -1;
+    const pawnPiece = byColor === 'w' ? 'P' : 'p';
+    for (const dc of [-1, 1]) {
+      const r = targetRow + pawnDir;
+      const c = targetCol + dc;
+      if (r >= 0 && r < 8 && c >= 0 && c < 8 && board[r][c] === pawnPiece) return true;
+    }
+
+    // Knights
+    const knightPiece = byColor === 'w' ? 'N' : 'n';
+    const knightDeltas = [[-2,-1],[-2,1],[-1,-2],[-1,2],[1,-2],[1,2],[2,-1],[2,1]];
+    for (const [dr, dc] of knightDeltas) {
+      const r = targetRow + dr;
+      const c = targetCol + dc;
+      if (r >= 0 && r < 8 && c >= 0 && c < 8 && board[r][c] === knightPiece) return true;
+    }
+
+    // King
+    const kingPiece = byColor === 'w' ? 'K' : 'k';
+    for (let dr = -1; dr <= 1; dr++) {
+      for (let dc = -1; dc <= 1; dc++) {
+        if (dr === 0 && dc === 0) continue;
+        const r = targetRow + dr;
+        const c = targetCol + dc;
+        if (r >= 0 && r < 8 && c >= 0 && c < 8 && board[r][c] === kingPiece) return true;
+      }
+    }
+
+    // Diagonals (Bishop / Queen)
+    const bPiece = byColor === 'w' ? 'B' : 'b';
+    const qPiece = byColor === 'w' ? 'Q' : 'q';
+    for (const [dr, dc] of [[-1,-1],[-1,1],[1,-1],[1,1]]) {
+      let r = targetRow + dr;
+      let c = targetCol + dc;
+      while (r >= 0 && r < 8 && c >= 0 && c < 8) {
+        const p = board[r][c];
+        if (p) {
+          if (p === bPiece || p === qPiece) return true;
+          break;
+        }
+        r += dr;
+        c += dc;
+      }
+    }
+
+    // Orthogonals (Rook / Queen)
+    const rPiece = byColor === 'w' ? 'R' : 'r';
+    for (const [dr, dc] of [[-1,0],[1,0],[0,-1],[0,1]]) {
+      let r = targetRow + dr;
+      let c = targetCol + dc;
+      while (r >= 0 && r < 8 && c >= 0 && c < 8) {
+        const p = board[r][c];
+        if (p) {
+          if (p === rPiece || p === qPiece) return true;
+          break;
+        }
+        r += dr;
+        c += dc;
+      }
+    }
+    return false;
+  }
+
+  function isKingInCheck(board, kingColor) {
+    const kingChar = kingColor === 'w' ? 'K' : 'k';
+    const attacker = kingColor === 'w' ? 'b' : 'w';
+    for (let r = 0; r < 8; r++) {
+      for (let c = 0; c < 8; c++) {
+        if (board[r][c] === kingChar) {
+          return isSquareAttacked(board, r, c, attacker);
+        }
+      }
+    }
+    return false;
+  }
+
+  function parseFenState(fen) {
+    if (!fen) return null;
+    const parts = fen.trim().split(/\s+/);
+    const rows = (parts[0] || '').split('/');
+    if (rows.length !== 8) return null;
+
+    const board = Array.from({ length: 8 }, () => Array(8).fill(null));
+    for (let r = 0; r < 8; r++) {
+      let c = 0;
+      for (const ch of rows[r]) {
+        if (ch >= '1' && ch <= '8') {
+          c += parseInt(ch, 10);
+        } else {
+          if (c < 8) board[r][c++] = ch;
+        }
+      }
+    }
+
+    return {
+      board,
+      activeColor: parts[1] === 'b' ? 'b' : 'w',
+      castling: parts[2] || '-',
+      ep: parts[3] || '-',
+    };
+  }
+
+  /**
+   * Validate that a UCI move (e.g. "e7e5", "f3e5") is legal for the given FEN's
+   * active color and board geometry, including king-safety verification.
+   */
+  function isMoveLegalForFEN(fen, uciMove) {
+    if (!fen || !uciMove || uciMove === '(none)' || uciMove.length < 4) return false;
+    const state = parseFenState(fen);
+    if (!state) return false;
+
+    const { board, activeColor, castling } = state;
+    const fc = uciMove.charCodeAt(0) - 97;
+    const fr = 8 - parseInt(uciMove[1], 10);
+    const tc = uciMove.charCodeAt(2) - 97;
+    const tr = 8 - parseInt(uciMove[3], 10);
+    const promo = uciMove.length >= 5 ? uciMove[4].toLowerCase() : null;
+
+    if (fc < 0 || fc > 7 || fr < 0 || fr > 7 || tc < 0 || tc > 7 || tr < 0 || tr > 7) return false;
+    if (fc === tc && fr === tr) return false;
+
+    const piece = board[fr][fc];
+    if (!piece || !isPieceColor(piece, activeColor)) return false;
+
+    const target = board[tr][tc];
+    if (target && isPieceColor(target, activeColor)) return false;
+
+    const dr = tr - fr;
+    const dc = tc - fc;
+    const absDr = Math.abs(dr);
+    const absDc = Math.abs(dc);
+    const type = piece.toLowerCase();
+
+    let pathClear = true;
+    if (type === 'b' || type === 'r' || type === 'q') {
+      const stepR = Math.sign(dr);
+      const stepC = Math.sign(dc);
+      let r = fr + stepR;
+      let c = fc + stepC;
+      while (r !== tr || c !== tc) {
+        if (board[r][c] !== null) {
+          pathClear = false;
+          break;
+        }
+        r += stepR;
+        c += stepC;
+      }
+      if (!pathClear) return false;
+    }
+
+    let isCastling = false;
+    let isEnPassant = false;
+
+    if (type === 'p') {
+      const dir = activeColor === 'w' ? -1 : 1;
+      const startRow = activeColor === 'w' ? 6 : 1;
+      const promoRow = activeColor === 'w' ? 0 : 7;
+      if (tr === promoRow && (!promo || !'qrbn'.includes(promo))) return false;
+      if (tr !== promoRow && promo) return false;
+
+      if (dc === 0) {
+        if (target !== null) return false;
+        if (dr === dir) {
+          // valid 1-step
+        } else if (dr === 2 * dir && fr === startRow && board[fr + dir][fc] === null) {
+          // valid 2-step
+        } else {
+          return false;
+        }
+      } else if (absDc === 1 && dr === dir) {
+        if (target !== null && !isPieceColor(target, activeColor)) {
+          // normal capture
+        } else if (target === null) {
+          // Allow en passant capture when an enemy pawn sits beside from-square on rank 4/5
+          const epRankRow = activeColor === 'w' ? 3 : 4;
+          const enemyPawn = activeColor === 'w' ? 'p' : 'P';
+          if (fr === epRankRow && board[fr][tc] === enemyPawn) {
+            isEnPassant = true;
+          } else {
+            return false;
+          }
+        } else {
+          return false;
+        }
+      } else {
+        return false;
+      }
+    } else if (type === 'n') {
+      if (!((absDr === 2 && absDc === 1) || (absDr === 1 && absDc === 2))) return false;
+    } else if (type === 'b') {
+      if (absDr !== absDc) return false;
+    } else if (type === 'r') {
+      if (dr !== 0 && dc !== 0) return false;
+    } else if (type === 'q') {
+      if (dr !== 0 && dc !== 0 && absDr !== absDc) return false;
+    } else if (type === 'k') {
+      if (absDr <= 1 && absDc <= 1) {
+        // normal king move
+      } else if (dr === 0 && absDc === 2) {
+        // castling
+        const homeRow = activeColor === 'w' ? 7 : 0;
+        const enemy = activeColor === 'w' ? 'b' : 'w';
+        if (fr !== homeRow || fc !== 4) return false;
+        if (isSquareAttacked(board, fr, fc, enemy)) return false;
+        if (dc === 2) {
+          if (activeColor === 'w' && !castling.includes('K')) return false;
+          if (activeColor === 'b' && !castling.includes('k')) return false;
+          if (board[homeRow][5] !== null || board[homeRow][6] !== null) return false;
+          if (isSquareAttacked(board, homeRow, 5, enemy) || isSquareAttacked(board, homeRow, 6, enemy)) return false;
+        } else {
+          if (activeColor === 'w' && !castling.includes('Q')) return false;
+          if (activeColor === 'b' && !castling.includes('q')) return false;
+          if (board[homeRow][3] !== null || board[homeRow][2] !== null || board[homeRow][1] !== null) return false;
+          if (isSquareAttacked(board, homeRow, 3, enemy) || isSquareAttacked(board, homeRow, 2, enemy)) return false;
+        }
+        isCastling = true;
+      } else {
+        return false;
+      }
+    } else {
+      return false;
+    }
+
+    // Simulate move and ensure own king is not left in check
+    const next = cloneBoard(board);
+    next[tr][tc] = promo ? (activeColor === 'w' ? promo.toUpperCase() : promo.toLowerCase()) : piece;
+    next[fr][fc] = null;
+    if (isEnPassant) {
+      next[fr][tc] = null;
+    }
+    if (isCastling) {
+      const homeRow = activeColor === 'w' ? 7 : 0;
+      if (dc === 2) {
+        next[homeRow][5] = next[homeRow][7];
+        next[homeRow][7] = null;
+      } else {
+        next[homeRow][3] = next[homeRow][0];
+        next[homeRow][0] = null;
+      }
+    }
+
+    return !isKingInCheck(next, activeColor);
+  }
+
+  const SAN_TOKEN_RE = /^(?:O-O(?:-O)?|0-0(?:-0)?|[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?[+#!?]*)$/;
+
+  /**
+   * Read the authoritative ply count from Chess.com / Lichess move lists,
+   * piercing open Shadow DOMs and respecting selected/active move navigation.
+   * Returns null if no move list nodes are found.
+   */
+  function detectPlyFromMoveHistory(site) {
+    // 1) Selected/active move node with explicit data-ply (position navigation)
+    const activePlyNodes = queryAllDeep('[data-ply].selected, [data-ply].active, [data-ply].a1t');
+    for (const el of activePlyNodes) {
+      const ply = parseInt(el.getAttribute('data-ply'), 10);
+      if (!isNaN(ply) && ply > 0) return ply;
+    }
+
+    // 2) Explicit [data-ply] across move list containers (prefer main-line move lists)
+    const listRoots = queryAllDeep(
+      'wc-simple-move-list, wc-move-list, .vertical-move-list, .move-list, l4x, .tview2'
+    );
+    const searchRoots = listRoots.length > 0 ? listRoots : [document];
+
+    let maxPly = 0;
+    for (const root of searchRoots) {
+      const plyEls = queryAllDeep('[data-ply]', root);
+      for (const el of plyEls) {
+        const ply = parseInt(el.getAttribute('data-ply'), 10);
+        if (!isNaN(ply) && ply > maxPly) maxPly = ply;
+      }
+    }
+    if (maxPly > 0) return maxPly;
+
+    // 3) Count individual SAN ply nodes inside Chess.com / Lichess move lists
+    //    (carefully avoiding move-pair row wrappers so incomplete pairs count as 1!)
+    if (site === 'chesscom') {
+      const plySelectors = [
+        '.main-line-ply',
+        '.move-text-component',
+        '[data-node] .node-highlight-content',
+        '.node[data-node]',
+        '.white-move, .black-move',
+      ];
+      for (const root of searchRoots) {
+        for (const sel of plySelectors) {
+          const nodes = queryAllDeep(sel, root);
+          if (nodes.length > 0) {
+            // If user navigated to a selected node, stop counting at selected index
+            const selIdx = nodes.findIndex((n) => n.classList.contains('selected') || n.closest?.('.selected'));
+            return selIdx >= 0 ? selIdx + 1 : nodes.length;
+          }
+        }
+
+        // Fallback: parse raw SAN tokens from move-list text (handles "1. e4 e5 2. Nf3")
+        const rawText = (root.shadowRoot ? root.shadowRoot.textContent : root.textContent) || '';
+        const tokens = rawText.trim().split(/\s+/).filter((t) => SAN_TOKEN_RE.test(t));
+        if (tokens.length > 0) return tokens.length;
+      }
+    }
+
+    if (site === 'lichess') {
+      const lichessMoves = queryAllDeep('l4x kwdb, .tview2 kwdb, l4x move, .tview2 move');
+      if (lichessMoves.length > 0) {
+        const activeIdx = lichessMoves.findIndex((el) => el.classList.contains('a1t') || el.classList.contains('active'));
+        return activeIdx >= 0 ? activeIdx + 1 : lichessMoves.length;
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Detect which side made the most recent move using the host board's
+   * last-move square highlights (Chess.com .highlight.square-XY / Lichess square.last-move).
+   * Returns 'w' (White to move next), 'b' (Black to move next), or null if ambiguous.
+   */
+  function detectTurnFromLastMoveHighlight(board, site) {
+    const highlightedCoords = [];
+
+    if (site === 'chesscom') {
+      const boardEl = document.querySelector(CHESSCOM_CONFIG.boardSelector);
+      if (boardEl) {
+        const highlights = queryAllDeep('.highlight', boardEl);
+        for (const el of highlights) {
+          const cls = typeof el.className === 'string' ? el.className : '';
+          const m = cls.match(CHESSCOM_CONFIG.squareClassPattern);
+          if (m) {
+            const file = parseInt(m[1], 10) - 1;
+            const rank = parseInt(m[2], 10) - 1;
+            if (file >= 0 && file <= 7 && rank >= 0 && rank <= 7) {
+              highlightedCoords.push([7 - rank, file]);
+            }
+          }
+        }
+      }
+    } else if (site === 'lichess') {
+      const boardEl = document.querySelector(LICHESS_CONFIG.boardSelector);
+      if (boardEl) {
+        const rect = boardEl.getBoundingClientRect();
+        const sw = rect.width / 8;
+        const sh = rect.height / 8;
+        const wrap = boardEl.closest('.cg-wrap');
+        const isFlipped = (wrap && wrap.classList.contains('orientation-black')) || LICHESS_CONFIG.isFlipped();
+        const squares = boardEl.querySelectorAll('square.last-move');
+        for (const sq of squares) {
+          const tx = sq.style.transform || '';
+          const m = tx.match(/translate(?:3d)?\(\s*(-?[\d.]+)(px|%)\s*,\s*(-?[\d.]+)(px|%)/);
+          if (!m) continue;
+          let col = m[2] === '%' ? Math.round(parseFloat(m[1]) / 12.5) : (sw > 0 ? Math.round(parseFloat(m[1]) / sw) : -1);
+          let row = m[4] === '%' ? Math.round(parseFloat(m[3]) / 12.5) : (sh > 0 ? Math.round(parseFloat(m[3]) / sh) : -1);
+          if (col < 0 || col > 7 || row < 0 || row > 7) continue;
+          if (isFlipped) {
+            col = 7 - col;
+            row = 7 - row;
+          }
+          highlightedCoords.push([row, col]);
+        }
+      }
+    }
+
+    if (highlightedCoords.length === 0) return null;
+
+    let sawWhite = false;
+    let sawBlack = false;
+    for (const [r, c] of highlightedCoords) {
+      const p = board[r][c];
+      if (!p) continue;
+      if (isPieceColor(p, 'w')) sawWhite = true;
+      else sawBlack = true;
+    }
+
+    // If a White piece sits on the last-move square (and no Black piece does),
+    // White moved last → Black ('b') is to move next.
+    if (sawWhite && !sawBlack) return 'b';
+    if (sawBlack && !sawWhite) return 'w';
+    return null;
+  }
+
+  /**
+   * Detect which side moved between prevBoardGrid and current board.
+   */
+  function detectTurnFromBoardDiff(prevBoard, currBoard) {
+    if (!prevBoard || !currBoard) return null;
+    let whiteChanged = 0;
+    let blackChanged = 0;
+    let diffCount = 0;
+
+    for (let r = 0; r < 8; r++) {
+      for (let c = 0; c < 8; c++) {
+        const before = prevBoard[r][c];
+        const after = currBoard[r][c];
+        if (before === after) continue;
+        diffCount++;
+        if (after && isPieceColor(after, 'w')) whiteChanged++;
+        if (after && isPieceColor(after, 'b')) blackChanged++;
+      }
+    }
+
+    if (diffCount === 0 || diffCount > 6) return null;
+    if (whiteChanged > 0 && blackChanged === 0) return 'b';
+    if (blackChanged > 0 && whiteChanged === 0) return 'w';
+    return null;
+  }
+
+  /**
+   * Authoritative side-to-move detection derived solely from actual chess
+   * position, check legality, host move history, last-move highlights, and
+   * board transition diff — never from playerColor or boardOrientation.
+   *
+   * @param {Array<Array<string|null>>} board
+   * @returns {'w'|'b'} Active color
+   */
+  function detectActiveTurn(board) {
+    try {
+      const site = detectSite();
+
+      // 1) Exact starting position is always White to move (handles resets & new games)
+      if (board && boardPlacementString(board) === 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR') {
+        prevBoardGrid = cloneBoard(board);
+        return 'w';
+      }
+
+      // 2) Check legality guard: a side whose king is NOT to move cannot be in check
+      if (board) {
+        const whiteInCheck = isKingInCheck(board, 'w');
+        const blackInCheck = isKingInCheck(board, 'b');
+        if (blackInCheck && !whiteInCheck) return 'b';
+        if (whiteInCheck && !blackInCheck) return 'w';
+      }
+
+      // 3) Cross-check move history ply vs last-move highlight & board diff
+      const ply = detectPlyFromMoveHistory(site);
+      const plyTurn = ply !== null ? (ply % 2 === 0 ? 'w' : 'b') : null;
+      const highlightTurn = board ? detectTurnFromLastMoveHighlight(board, site) : null;
+      const diffTurn = board ? detectTurnFromBoardDiff(prevBoardGrid, board) : null;
+
+      if (diffTurn) return diffTurn;
+      if (highlightTurn) return highlightTurn;
+      if (plyTurn) return plyTurn;
+    } catch (_) {
+      // Fall through to safe default
     }
     return 'w';
   }
@@ -490,34 +960,9 @@
    * @returns {string} Complete FEN string
    */
   function boardToFEN(board) {
-    const ranks = [];
-
-    for (let row = 0; row < 8; row++) {
-      let rankStr = '';
-      let emptyCount = 0;
-
-      for (let col = 0; col < 8; col++) {
-        if (board[row][col] === null) {
-          emptyCount++;
-        } else {
-          if (emptyCount > 0) {
-            rankStr += emptyCount;
-            emptyCount = 0;
-          }
-          rankStr += board[row][col];
-        }
-      }
-
-      if (emptyCount > 0) {
-        rankStr += emptyCount;
-      }
-
-      ranks.push(rankStr);
-    }
+    const position = boardPlacementString(board);
 
     // Determine castling rights based on current piece positions
-    // White: King on e1 (row 7, col 4), Rooks on h1 (7, 7) and a1 (7, 0)
-    // Black: King on e8 (row 0, col 4), Rooks on h8 (0, 7) and a8 (0, 0)
     let castling = '';
     if (board[7][4] === 'K') {
       if (board[7][7] === 'R') castling += 'K';
@@ -529,10 +974,8 @@
     }
     if (castling === '') castling = '-';
 
-    // Join ranks with '/' and append metadata
-    // Try to detect active color; default others to safe values
-    const position = ranks.join('/');
-    const activeColor = detectActiveTurn();
+    const activeColor = detectActiveTurn(board);
+    prevBoardGrid = cloneBoard(board);
     return `${position} ${activeColor} ${castling} - 0 1`;
   }
 
@@ -568,14 +1011,14 @@
   }
 
   // ===========================================================================
-  // BOARD ORIENTATION DETECTION
+  // PLAYER COLOR & VISUAL BOARD ORIENTATION (Strictly Decoupled)
   // ===========================================================================
 
   /**
-   * Automatically detect the player's board color from host site DOM.
+   * Detect the host website's visual board flip state ('white' = unflipped, 'black' = flipped).
    * @returns {"white"|"black"}
    */
-  function autoDetectPlayerColor() {
+  function autoDetectBoardOrientation() {
     const site = detectSite();
 
     if (site === 'chesscom') {
@@ -589,7 +1032,6 @@
         ) {
           return 'black';
         }
-        // Fallback: inspect coordinate SVG text ('1' at top-left means flipped Black view)
         const coordText = searchRoot.querySelector('svg.coordinates text');
         if (coordText && coordText.textContent && coordText.textContent.trim() === '1') {
           return 'black';
@@ -609,15 +1051,43 @@
   }
 
   /**
-   * Resolve effective player color: manual selection ('white' | 'black')
-   * takes priority over automatic site detection ('auto').
+   * Automatically detect the player's assigned color ('white' | 'black') from host DOM.
+   * Separated from visual boardOrientation so manual flip never alters playerColor.
    * @returns {"white"|"black"}
+   */
+  function autoDetectPlayerColor() {
+    const site = detectSite();
+    if (site === 'chesscom') {
+      // Check bottom player component color indicators if present on Chess.com
+      const bottomPlayer = document.querySelector(
+        '.board-layout-bottom .clock-component, .player-bottom .clock-component'
+      );
+      if (bottomPlayer) {
+        if (bottomPlayer.classList.contains('clock-black')) return 'black';
+        if (bottomPlayer.classList.contains('clock-white')) return 'white';
+      }
+    }
+    return autoDetectBoardOrientation();
+  }
+
+  /**
+   * Resolve user's assigned player color ('white' | 'black').
+   * Manual selection ('white' | 'black') overrides auto-detection.
    */
   function detectPlayerColor() {
     const mode = getSettings().playerColor || 'auto';
     if (mode === 'white' || mode === 'black') return mode;
-    if (playerColorOverride) return playerColorOverride;
     return autoDetectPlayerColor();
+  }
+
+  /**
+   * Resolve visual mini-board & arrow orientation ('white' | 'black').
+   * Completely independent of playerColor.
+   */
+  function resolveBoardOrientation() {
+    const orient = getSettings().boardOrientation || 'auto';
+    if (orient === 'white' || orient === 'black') return orient;
+    return autoDetectBoardOrientation();
   }
 
   // ===========================================================================
@@ -666,62 +1136,72 @@
       watchdogRetries++;
       if (ui) ui.setStatus('Engine slow — retrying…', true);
       console.warn(`[Chess Assistant] Engine silent — retry ${watchdogRetries}/${MAX_WATCHDOG_RETRIES}`);
-      chrome.runtime.sendMessage({ type: 'STOP_ENGINE' });
+      chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId });
       chrome.runtime.sendMessage({
-        type: 'ANALYZE_FEN', fen, depth: analysisDepth, elo: engineElo,
+        type: 'ANALYZE_FEN', fen, depth: analysisDepth, elo: engineElo, requestId: activeRequestId,
       });
       armWatchdog(fen, true); // keep watching, preserving the retry count
     }, getWatchdogTimeout());
   }
 
-  // ── User-facing orientation / move-filter state ─────────────────────────────
-  // playerColorOverride: null = auto-detect from the site; otherwise force
-  //   'white' | 'black'. Set by the manual flip button when auto-detection is
-  //   wrong (or the user just wants the other perspective).
-  let playerColorOverride = null;
   // myMovesOnly: when true, only analyze and draw arrows while it is the user's
   //   own turn. Stops the engine from suggesting the opponent's best moves.
   let myMovesOnly = true;
-  // Cache of the most recent engine PV lines so we can re-render arrows when the
-  // user flips the board without waiting for a fresh analysis.
+  // Cache of the most recent engine PV lines for the current lastFEN so visual
+  // orientation flips can redraw arrows without waiting for a fresh analysis.
   let lastLines = null;
+  // Monotonic request ID to invalidate stale/superseded engine results.
+  let activeRequestId = 0;
 
   /**
-   * Compare only the piece-placement portion of two FEN strings.
-   * This avoids false negatives from metadata differences (turn, castling, etc.)
+   * Compare piece placement AND side-to-move of two FEN strings.
    */
-  function fenPositionPart(fen) {
-    return fen ? fen.split(' ')[0] : '';
+  function fenPositionKey(fen) {
+    if (!fen) return '';
+    const parts = fen.trim().split(/\s+/);
+    return `${parts[0] || ''} ${parts[1] || 'w'}`;
   }
 
   let lastEffectiveColor = null;
+  let lastEffectiveOrientation = null;
 
   /**
-   * Process a newly detected position: update the UI and trigger engine analysis.
-   * Also re-evaluates if auto-detected player color changed (e.g., delayed .flipped class).
+   * Process a newly detected position or orientation/color state change.
    */
   function processNewPosition(fen) {
-    const curColor = detectPlayerColor();
-    const posChanged = fenPositionPart(fen) !== fenPositionPart(lastFEN);
-    const colorChanged = curColor !== lastEffectiveColor;
-    if (!posChanged && !colorChanged) return;
+    const curPlayerColor = detectPlayerColor();
+    const curOrientation = resolveBoardOrientation();
+    const posChanged = fenPositionKey(fen) !== fenPositionKey(lastFEN);
+    const colorChanged = curPlayerColor !== lastEffectiveColor;
+    const orientChanged = curOrientation !== lastEffectiveOrientation;
+
+    if (!posChanged && !colorChanged && !orientChanged) return;
 
     lastFEN = fen;
-    lastEffectiveColor = curColor;
+    lastEffectiveColor = curPlayerColor;
+    lastEffectiveOrientation = curOrientation;
 
     if (posChanged) {
+      lastLines = null;
       console.log('[Chess Assistant] New position detected:', fen);
-    } else {
-      console.log('[Chess Assistant] Player orientation updated:', curColor);
+      analyzeCurrentPosition();
+    } else if (colorChanged) {
+      console.log('[Chess Assistant] Auto player color updated:', curPlayerColor);
+      analyzeCurrentPosition();
+    } else if (orientChanged && window.__chessAssistantUI) {
+      window.__chessAssistantUI.updateBoard(fen, curOrientation);
+      if (lastLines) {
+        window.__chessAssistantUI.updateArrows(lastLines, curOrientation);
+      }
     }
-    analyzeCurrentPosition();
   }
 
   /**
-   * Render the current position (lastFEN) and either trigger analysis or, when
-   * "my moves only" is on and it is the opponent's turn, show a waiting state.
-   * Safe to call repeatedly (e.g. after the user flips the board or toggles the
-   * move filter) — it does not depend on the position having changed.
+   * Render the current position (lastFEN) using strictly separated state:
+   *   - playerColor: user identity ('white' | 'black')
+   *   - boardOrientation: visual board rotation ('white' | 'black')
+   *   - sideToMove: derived from FEN active-color ('white' | 'black')
+   *   - isMyTurn: sideToMove === playerColor
    */
   function analyzeCurrentPosition() {
     const fen = lastFEN;
@@ -729,44 +1209,46 @@
 
     const ui = window.__chessAssistantUI;
     const playerColor = detectPlayerColor();
+    const boardOrientation = resolveBoardOrientation();
     lastEffectiveColor = playerColor;
+    lastEffectiveOrientation = boardOrientation;
 
-    // Always reflect the live position on the mini-board.
-    ui.updateBoard(fen, playerColor);
+    // Visual board orientation is strictly independent of playerColor.
+    ui.updateBoard(fen, boardOrientation);
 
-    // Whose move is it? The active-color field of the FEN we built.
-    const activeColor = fen.split(' ')[1] === 'b' ? 'black' : 'white';
-    const isMyTurn = activeColor === playerColor;
+    // Side-to-move comes exclusively from the current chess position FEN.
+    const sideToMove = fen.split(' ')[1] === 'b' ? 'black' : 'white';
+    const isMyTurn = sideToMove === playerColor;
 
-    // When the filter is on and it's the opponent to move, don't analyze —
-    // suppress arrows/PV so we never surface the opponent's best move.
+    // Invalidate any prior in-flight engine search before issuing/suppressing.
+    activeRequestId++;
+
     if (myMovesOnly && !isMyTurn) {
       clearTimeout(analysisWatchdog);
       lastLines = null;
-      ui.updateArrows([], playerColor);
+      chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
+      ui.updateArrows([], boardOrientation);
       ui.updatePVLines([]);
       ui.setStatus("Opponent's turn — waiting", false);
-      const pvContainer = ui.shadowRoot.getElementById('ca-pv-lines');
-      if (pvContainer) {
-        showPVMessage(ui.shadowRoot, 'Opponent to move…');
-      }
+      showPVMessage(ui.shadowRoot, 'Opponent to move…');
       setBestMoveSummary(ui.shadowRoot, { evalText: '—', moveText: 'Opponent turn', depthText: 'WAIT', tone: 'neutral' });
       return;
     }
 
+    // Never leave an old position's arrows or best move displayed while analyzing
+    lastLines = null;
+    ui.updateArrows([], boardOrientation);
     ui.setStatus('Analyzing...', true);
-    const pvContainer = ui.shadowRoot.getElementById('ca-pv-lines');
-    if (pvContainer) {
-      showPVMessage(ui.shadowRoot, 'Analyzing position...');
-    }
+    showPVMessage(ui.shadowRoot, 'Analyzing position...');
     setBestMoveSummary(ui.shadowRoot, { evalText: '…', moveText: 'Calculating', depthText: `D${analysisDepth}`, tone: 'neutral' });
 
-    // Send FEN to the background for Stockfish analysis
+    const reqId = activeRequestId;
     chrome.runtime.sendMessage({
       type: 'ANALYZE_FEN',
       fen: fen,
       depth: analysisDepth,
       elo: engineElo,
+      requestId: reqId,
     });
     armWatchdog(fen);
   }
@@ -895,6 +1377,7 @@
       depth: 18,
       myMovesOnly: true,
       playerColor: 'auto',
+      boardOrientation: 'auto',
       soundEnabled: false,
       soundVolume: 0.35,
       notificationsEnabled: true,
@@ -2191,44 +2674,33 @@
         analysisDepth = parseInt(e.target.value, 10);
         updateSettings({ depth: analysisDepth }, true);
         console.log(`[Chess Assistant] Depth changed to ${analysisDepth}`);
-
-        if (lastFEN) {
-          chrome.runtime.sendMessage({
-            type: 'ANALYZE_FEN',
-            fen: lastFEN,
-            depth: analysisDepth,
-            elo: engineElo,
-          });
-        }
+        analyzeCurrentPosition();
       });
     }
 
-    // Flip button — override the auto-detected orientation / player side and persist.
+    // Flip button — changes ONLY visual boardOrientation (does NOT alter playerColor).
     const flipBtn = shadowRoot.getElementById('ca-flip-btn');
     const doFlip = () => {
-      const current = detectPlayerColor();
-      const nextColor = current === 'white' ? 'black' : 'white';
-      playerColorOverride = null;
-      syncAndApply({ playerColor: nextColor }, `Player: ${nextColor === 'white' ? 'White ♔' : 'Black ♚'}`, true);
-      console.log('[Chess Assistant] Board orientation set to', nextColor);
-      analyzeCurrentPosition();
-      if (lastLines) {
-        window.__chessAssistantUI.updateArrows(lastLines, nextColor);
+      const currentOrient = resolveBoardOrientation();
+      const nextOrient = currentOrient === 'white' ? 'black' : 'white';
+      syncAndApply({ boardOrientation: nextOrient }, `Board view: ${nextOrient === 'white' ? 'White bottom' : 'Black bottom'}`, true);
+      if (lastFEN) {
+        window.__chessAssistantUI.updateBoard(lastFEN, nextOrient);
+        if (lastLines) {
+          window.__chessAssistantUI.updateArrows(lastLines, nextOrient);
+        }
       }
     };
     if (flipBtn) flipBtn.addEventListener('click', doFlip);
 
     // Player Color Segmented Control (Auto / White ♔ / Black ♚)
+    // Assigns player identity ONLY — does NOT flip or rotate the board.
     shadowRoot.querySelectorAll('[data-player-color]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const mode = btn.dataset.playerColor;
-        playerColorOverride = null;
         const label = mode === 'auto' ? 'Auto' : mode === 'white' ? 'White ♔' : 'Black ♚';
         syncAndApply({ playerColor: mode }, `Player: ${label}`, true);
         analyzeCurrentPosition();
-        if (lastLines) {
-          window.__chessAssistantUI.updateArrows(lastLines, detectPlayerColor());
-        }
       });
     });
 
@@ -2501,26 +2973,40 @@
     }
 
     if (message.type === 'ENGINE_RESULT' && window.__chessAssistantUI) {
-      clearTimeout(analysisWatchdog); // got a result — stop watching
       const data = message.data;
       if (!data) {
         console.warn('[Chess Assistant] ENGINE_RESULT received but data is missing');
         return;
       }
-      console.log('[Chess Assistant] ENGINE_RESULT received:', data.bestMove, 'lines:', data.lines?.length);
+
+      // 1) Stale request / FEN rejection
+      if (data.requestId != null && data.requestId !== activeRequestId) {
+        console.warn('[Chess Assistant] Ignoring stale ENGINE_RESULT requestId:', data.requestId, 'active:', activeRequestId);
+        return;
+      }
+      if (data.fen && lastFEN && fenPositionKey(data.fen) !== fenPositionKey(lastFEN)) {
+        console.warn('[Chess Assistant] Ignoring ENGINE_RESULT for mismatched FEN');
+        return;
+      }
 
       const ui = window.__chessAssistantUI;
+      const currentFen = lastFEN || data.fen;
       const playerColor = detectPlayerColor();
+      const boardOrientation = resolveBoardOrientation();
+      const sideToMove = currentFen && currentFen.split(' ')[1] === 'b' ? 'black' : 'white';
+
+      // 2) Confirm My Turn gating hasn't changed while search was in flight
+      if (myMovesOnly && sideToMove !== playerColor) {
+        return;
+      }
+
+      clearTimeout(analysisWatchdog); // valid result received
 
       // ── Handle terminal positions (checkmate / stalemate) ──────────────
-      // When the game is over, the engine returns bestmove "(none)" because
-      // there are no legal moves. Detect this and show a clear status.
       if (!data.bestMove || data.bestMove === '(none)') {
         lastLines = null;
-        ui.updateArrows([], playerColor);
+        ui.updateArrows([], boardOrientation);
 
-        // Determine if it's checkmate or stalemate from the last known eval.
-        // If the eval is a forced mate-in-0 it's checkmate; otherwise stalemate.
         const lastScore = data.lines?.[0]?.score;
         const isCheckmate = lastScore && lastScore.type === 'mate' && lastScore.value === 0;
         const statusText = isCheckmate ? 'Checkmate' : 'Game Over — No legal moves';
@@ -2536,28 +3022,37 @@
         return;
       }
 
-      // Cache lines so a board flip can redraw arrows without re-analyzing.
-      lastLines = data.lines || null;
+      // 3) Validate move ownership and legality against the current FEN
+      const validLines = (data.lines || []).filter(
+        (l) => l && l.pv && l.pv[0] && (!currentFen || isMoveLegalForFEN(currentFen, l.pv[0]))
+      );
+      const bestMoveLegal = !currentFen || isMoveLegalForFEN(currentFen, data.bestMove);
 
-      // Update evaluation bar with the best line's score
-      if (data.lines && data.lines.length > 0 && data.lines[0].score) {
-        ui.updateEval(data.lines[0].score);
+      if (!bestMoveLegal && validLines.length === 0) {
+        console.warn('[Chess Assistant] Rejected illegal/stale engine bestMove:', data.bestMove, 'for FEN:', currentFen);
+        return;
       }
 
-      // Draw arrows for top 3 moves
-      if (data.lines && data.lines.length > 0) {
-        ui.updateArrows(data.lines, playerColor);
+      const effectiveBestMove = bestMoveLegal ? data.bestMove : validLines[0].pv[0];
+      const displayLines = validLines.length > 0 ? validLines : data.lines;
+
+      lastLines = displayLines || null;
+
+      if (displayLines && displayLines.length > 0 && displayLines[0].score) {
+        ui.updateEval(displayLines[0].score);
       }
 
-      // Update PV lines display
-      if (data.lines) {
-        ui.updatePVLines(data.lines);
+      if (displayLines && displayLines.length > 0) {
+        ui.updateArrows(displayLines, boardOrientation);
       }
 
-      // Update status with depth and best move
-      const depth = data.lines?.[0]?.depth;
+      if (displayLines) {
+        ui.updatePVLines(displayLines);
+      }
+
+      const depth = displayLines?.[0]?.depth;
       const depthStr = depth != null ? `Depth ${depth}` : 'Complete';
-      ui.setStatus(`${depthStr} — ${data.bestMove}`, true);
+      ui.setStatus(`${depthStr} — ${effectiveBestMove}`, true);
       soundApi.playCue('result');
     }
 
@@ -2566,17 +3061,22 @@
       const progData = message.data;
       if (!progData) return;
 
-      // Engine is alive and searching — refresh the watchdog so a legitimately
-      // long search doesn't trigger a spurious retry; it only fires after a true
-      // stall (no progress at all for ANALYSIS_TIMEOUT_MS).
+      if (progData.requestId != null && progData.requestId !== activeRequestId) return;
+      if (progData.fen && lastFEN && fenPositionKey(progData.fen) !== fenPositionKey(lastFEN)) return;
+      if (lastFEN) {
+        const sideToMove = lastFEN.split(' ')[1] === 'b' ? 'black' : 'white';
+        if (myMovesOnly && sideToMove !== detectPlayerColor()) return;
+      }
+
       if (lastFEN) armWatchdog(lastFEN);
 
       if (progData.score) {
         ui.updateEval(progData.score);
       }
       if (progData.score || progData.pv) {
+        const validProgMove = progData.pv && progData.pv[0] && (!lastFEN || isMoveLegalForFEN(lastFEN, progData.pv[0]));
         const meta = formatScoreMeta(progData.score);
-        const moveText = (progData.pv && progData.pv[0]) ? progData.pv[0] : 'Calculating';
+        const moveText = validProgMove ? progData.pv[0] : 'Calculating';
         setBestMoveSummary(ui.shadowRoot, {
           evalText: meta.text,
           moveText,

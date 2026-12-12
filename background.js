@@ -144,18 +144,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // Store the tab ID so we can route results back
       activeAnalysisTabId = sender.tab.id;
 
-      // Forward the FEN analysis request to the offscreen document (with retry)
+      const payload = {
+        type: 'ANALYZE_FEN',
+        fen: message.fen,
+        depth: message.depth || 18,
+        elo: message.elo,
+        requestId: message.requestId || null,
+        tabId: sender.tab.id,
+      };
+
+      // Forward immediately when offscreen exists; small delay only on first cold boot
+      const wasCreated = offscreenDocumentCreated;
       ensureOffscreenDocument().then(() => {
-        // Small delay to let offscreen.js register its listener on first load
-        setTimeout(() => {
-          sendToOffscreen({
-            type: 'ANALYZE_FEN',
-            fen: message.fen,
-            depth: message.depth || 18,
-            elo: message.elo,      // target engine strength (undefined = full)
-            tabId: sender.tab.id,  // pass tabId for round-trip
-          });
-        }, 100);
+        if (wasCreated) {
+          sendToOffscreen(payload);
+        } else {
+          setTimeout(() => sendToOffscreen(payload), 100);
+        }
       });
 
       sendResponse({ status: 'forwarded' });
@@ -163,7 +168,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (message.type === 'STOP_ENGINE') {
-      sendToOffscreen({ type: 'STOP_ENGINE' });
+      sendToOffscreen({ type: 'STOP_ENGINE', requestId: message.requestId || null });
       sendResponse({ status: 'stop_forwarded' });
       return true;
     }

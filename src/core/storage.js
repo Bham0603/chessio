@@ -21,6 +21,7 @@
   const VALID_DOCKS = ['top-left', 'top-right', 'bottom-left', 'bottom-right', 'free'];
   const VALID_THEMES = ['smoked-obsidian', 'midnight-slate', 'carbon-emerald', 'frosted-light'];
   const VALID_PLAYER_COLORS = ['auto', 'white', 'black'];
+  const VALID_BOARD_ORIENTATIONS = ['auto', 'white', 'black'];
 
   const DEFAULT_SHORTCUTS = {
     togglePanel: 'Ctrl+Shift+A',
@@ -46,6 +47,7 @@
     depth: 18,
     myMovesOnly: true,
     playerColor: 'auto',
+    boardOrientation: 'auto',
     soundEnabled: false,
     soundVolume: 0.35,
     notificationsEnabled: true,
@@ -119,6 +121,9 @@
     out.myMovesOnly = typeof migrated.myMovesOnly === 'boolean' ? migrated.myMovesOnly : DEFAULTS.myMovesOnly;
     if (VALID_PLAYER_COLORS.includes(migrated.playerColor)) {
       out.playerColor = migrated.playerColor;
+    }
+    if (VALID_BOARD_ORIENTATIONS.includes(migrated.boardOrientation)) {
+      out.boardOrientation = migrated.boardOrientation;
     }
     out.soundEnabled = typeof migrated.soundEnabled === 'boolean' ? migrated.soundEnabled : DEFAULTS.soundEnabled;
     out.soundVolume = Math.round(clamp(migrated.soundVolume, 0, 1, DEFAULTS.soundVolume) * 100) / 100;
@@ -253,6 +258,7 @@
     VALID_THEMES,
     VALID_DOCKS,
     VALID_PLAYER_COLORS,
+    VALID_BOARD_ORIENTATIONS,
     load,
     get,
     update,
