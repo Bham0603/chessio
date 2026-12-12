@@ -1,0 +1,258 @@
+// =============================================================================
+// src/core/storage.js — Centralized Settings Manager
+// =============================================================================
+// Manages persistent Chessio preferences via chrome.storage.local with:
+//   - Schema versioning & forward migration
+//   - Strict field validation and range clamping
+//   - Debounced persistence & change listeners
+//   - Safe fallback to memory / localStorage when chrome.storage is unavailable
+// =============================================================================
+
+(function (global) {
+  'use strict';
+
+  const ns = (global.__chessio = global.__chessio || { modules: {} });
+
+  const STORAGE_KEY = 'chessio_settings';
+  const FALLBACK_KEY = 'chessio_settings_fallback_v1';
+  const SCHEMA_VERSION = 1;
+
+  const VALID_LAYOUT_MODES = ['full', 'compact'];
+  const VALID_DOCKS = ['top-left', 'top-right', 'bottom-left', 'bottom-right', 'free'];
+  const VALID_THEMES = ['smoked-obsidian', 'midnight-slate', 'carbon-emerald', 'frosted-light'];
+
+  const DEFAULT_SHORTCUTS = {
+    togglePanel: 'Ctrl+Shift+A',
+    toggleCompact: 'Alt+C',
+    flipBoard: 'Alt+F',
+    minimizePanel: 'Alt+M',
+    pinPanel: 'Alt+P',
+  };
+
+  const DEFAULTS = {
+    schemaVersion: SCHEMA_VERSION,
+    layoutMode: 'full',
+    dock: 'top-right',
+    position: { x: null, y: null },
+    width: 336,
+    minimized: false,
+    visible: true,
+    pinned: false,
+    theme: 'smoked-obsidian',
+    opacity: 0.86,
+    blur: 20,
+    elo: 3600,
+    depth: 18,
+    myMovesOnly: true,
+    soundEnabled: false,
+    soundVolume: 0.35,
+    notificationsEnabled: true,
+    shortcuts: { ...DEFAULT_SHORTCUTS },
+  };
+
+  function clamp(num, min, max, fallback) {
+    if (typeof num !== 'number' || Number.isNaN(num) || !Number.isFinite(num)) {
+      return fallback;
+    }
+    return Math.min(max, Math.max(min, num));
+  }
+
+  function cloneDefaults() {
+    return {
+      ...DEFAULTS,
+      position: { ...DEFAULTS.position },
+      shortcuts: { ...DEFAULT_SHORTCUTS },
+    };
+  }
+
+  /**
+   * Migrate settings from older or unversioned schemas to SCHEMA_VERSION.
+   */
+  function migrateSettings(raw) {
+    if (!raw || typeof raw !== 'object') return cloneDefaults();
+    const migrated = { ...raw };
+    const version = typeof migrated.schemaVersion === 'number' ? migrated.schemaVersion : 0;
+
+    if (version < 1) {
+      migrated.schemaVersion = 1;
+    }
+    return migrated;
+  }
+
+  /**
+   * Validate and sanitize a raw settings object against defaults and bounds.
+   */
+  function validateSettings(raw) {
+    const migrated = migrateSettings(raw);
+    const out = cloneDefaults();
+
+    if (VALID_LAYOUT_MODES.includes(migrated.layoutMode)) {
+      out.layoutMode = migrated.layoutMode;
+    }
+    if (VALID_DOCKS.includes(migrated.dock)) {
+      out.dock = migrated.dock;
+    }
+    if (migrated.position && typeof migrated.position === 'object') {
+      const px = migrated.position.x;
+      const py = migrated.position.y;
+      out.position = {
+        x: typeof px === 'number' && Number.isFinite(px) ? Math.round(px) : null,
+        y: typeof py === 'number' && Number.isFinite(py) ? Math.round(py) : null,
+      };
+    }
+
+    out.width = Math.round(clamp(migrated.width, 280, 520, DEFAULTS.width));
+    out.minimized = typeof migrated.minimized === 'boolean' ? migrated.minimized : DEFAULTS.minimized;
+    out.visible = typeof migrated.visible === 'boolean' ? migrated.visible : DEFAULTS.visible;
+    out.pinned = typeof migrated.pinned === 'boolean' ? migrated.pinned : DEFAULTS.pinned;
+
+    if (VALID_THEMES.includes(migrated.theme)) {
+      out.theme = migrated.theme;
+    }
+
+    out.opacity = Math.round(clamp(migrated.opacity, 0.55, 0.98, DEFAULTS.opacity) * 100) / 100;
+    out.blur = Math.round(clamp(migrated.blur, 0, 32, DEFAULTS.blur));
+    out.elo = Math.round(clamp(migrated.elo, 250, 3600, DEFAULTS.elo));
+    out.depth = Math.round(clamp(migrated.depth, 10, 24, DEFAULTS.depth));
+    out.myMovesOnly = typeof migrated.myMovesOnly === 'boolean' ? migrated.myMovesOnly : DEFAULTS.myMovesOnly;
+    out.soundEnabled = typeof migrated.soundEnabled === 'boolean' ? migrated.soundEnabled : DEFAULTS.soundEnabled;
+    out.soundVolume = Math.round(clamp(migrated.soundVolume, 0, 1, DEFAULTS.soundVolume) * 100) / 100;
+    out.notificationsEnabled = typeof migrated.notificationsEnabled === 'boolean'
+      ? migrated.notificationsEnabled
+      : DEFAULTS.notificationsEnabled;
+
+    if (migrated.shortcuts && typeof migrated.shortcuts === 'object') {
+      for (const key of Object.keys(DEFAULT_SHORTCUTS)) {
+        const val = migrated.shortcuts[key];
+        if (typeof val === 'string' && val.trim().length > 0 && val.trim().length <= 32) {
+          out.shortcuts[key] = val.trim();
+        }
+      }
+    }
+
+    out.schemaVersion = SCHEMA_VERSION;
+    return out;
+  }
+
+  let currentSettings = cloneDefaults();
+  const listeners = new Set();
+  let saveTimer = null;
+
+  function hasChromeStorage() {
+    return typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local;
+  }
+
+  function readFallback() {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem(FALLBACK_KEY);
+        if (raw) return JSON.parse(raw);
+      }
+    } catch (_) { /* ignore storage errors */ }
+    return null;
+  }
+
+  function writeFallback(settings) {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(FALLBACK_KEY, JSON.stringify(settings));
+      }
+    } catch (_) { /* ignore storage errors */ }
+  }
+
+  async function load() {
+    let raw = null;
+    if (hasChromeStorage()) {
+      try {
+        const res = await chrome.storage.local.get([STORAGE_KEY]);
+        raw = res ? res[STORAGE_KEY] : null;
+      } catch (_) {
+        raw = readFallback();
+      }
+    } else {
+      raw = readFallback();
+    }
+
+    currentSettings = validateSettings(raw);
+    return get();
+  }
+
+  function persistNow(settings) {
+    writeFallback(settings);
+    if (hasChromeStorage()) {
+      try {
+        chrome.storage.local.set({ [STORAGE_KEY]: settings }, () => {
+          if (chrome.runtime && chrome.runtime.lastError) {
+            void chrome.runtime.lastError;
+          }
+        });
+      } catch (_) { /* fallback already written */ }
+    }
+  }
+
+  function update(partial, immediate = false) {
+    const merged = {
+      ...currentSettings,
+      ...partial,
+      position: partial.position
+        ? { ...currentSettings.position, ...partial.position }
+        : { ...currentSettings.position },
+      shortcuts: partial.shortcuts
+        ? { ...currentSettings.shortcuts, ...partial.shortcuts }
+        : { ...currentSettings.shortcuts },
+    };
+    currentSettings = validateSettings(merged);
+
+    for (const fn of listeners) {
+      try {
+        fn(get());
+      } catch (_) { /* listener error isolated */ }
+    }
+
+    clearTimeout(saveTimer);
+    if (immediate) {
+      persistNow(currentSettings);
+    } else {
+      saveTimer = setTimeout(() => persistNow(currentSettings), 150);
+    }
+    return get();
+  }
+
+  function get() {
+    return {
+      ...currentSettings,
+      position: { ...currentSettings.position },
+      shortcuts: { ...currentSettings.shortcuts },
+    };
+  }
+
+  function reset() {
+    currentSettings = cloneDefaults();
+    persistNow(currentSettings);
+    for (const fn of listeners) {
+      try {
+        fn(get());
+      } catch (_) { /* ignore */ }
+    }
+    return get();
+  }
+
+  function subscribe(fn) {
+    listeners.add(fn);
+    return () => listeners.delete(fn);
+  }
+
+  ns.storage = {
+    SCHEMA_VERSION,
+    DEFAULTS: cloneDefaults(),
+    VALID_THEMES,
+    VALID_DOCKS,
+    load,
+    get,
+    update,
+    reset,
+    subscribe,
+    validateSettings,
+    migrateSettings,
+  };
+})(typeof window !== 'undefined' ? window : globalThis);

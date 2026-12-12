@@ -840,17 +840,179 @@
    * Inject the Chess Assistant UI into the page using Shadow DOM.
    * Shadow DOM prevents the host page's CSS from breaking our layout.
    */
+  // ===========================================================================
+  // MILESTONE 2 HELPERS — Settings, Sound, Shortcuts, Viewport Clamping
+  // ===========================================================================
+
+  const ns = window.__chessio || {};
+  const storageApi = ns.storage || null;
+  const soundApi = ns.sound || { playCue: () => {}, showToast: () => {} };
+  const shortcutsApi = ns.shortcuts || null;
+
+  function getSettings() {
+    return storageApi ? storageApi.get() : {
+      layoutMode: 'full',
+      dock: 'top-right',
+      position: { x: null, y: null },
+      width: 336,
+      minimized: false,
+      visible: true,
+      pinned: false,
+      theme: 'smoked-obsidian',
+      opacity: 0.86,
+      blur: 20,
+      elo: 3600,
+      depth: 18,
+      myMovesOnly: true,
+      soundEnabled: false,
+      soundVolume: 0.35,
+      notificationsEnabled: true,
+      shortcuts: {
+        togglePanel: 'Ctrl+Shift+A',
+        toggleCompact: 'Alt+C',
+        flipBoard: 'Alt+F',
+        minimizePanel: 'Alt+M',
+        pinPanel: 'Alt+P',
+      },
+    };
+  }
+
+  function updateSettings(partial, immediate = false) {
+    if (storageApi) {
+      return storageApi.update(partial, immediate);
+    }
+    return getSettings();
+  }
+
+  function clampHostToViewport(host, container) {
+    if (!host) return;
+    const margin = 8;
+    const maxW = Math.max(280, window.innerWidth - margin * 2);
+    if (container) {
+      const currentW = parseInt(getComputedStyle(container).getPropertyValue('--ca-panel-width'), 10) || 336;
+      if (currentW > maxW) {
+        container.style.setProperty('--ca-panel-width', `${maxW}px`);
+      }
+    }
+
+    const rect = host.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+
+    const settings = getSettings();
+    if (settings.dock !== 'free') return;
+
+    let left = rect.left;
+    let top = rect.top;
+    const maxLeft = Math.max(margin, window.innerWidth - rect.width - margin);
+    const maxTop = Math.max(margin, window.innerHeight - rect.height - margin);
+    left = Math.min(maxLeft, Math.max(margin, left));
+    top = Math.min(maxTop, Math.max(margin, top));
+
+    host.style.left = `${Math.round(left)}px`;
+    host.style.top = `${Math.round(top)}px`;
+    host.style.right = 'auto';
+    host.style.bottom = 'auto';
+  }
+
+  function applyPanelPosition(host, container, settings) {
+    if (!host) return;
+    const pad = '16px';
+    host.style.left = 'auto';
+    host.style.right = 'auto';
+    host.style.top = 'auto';
+    host.style.bottom = 'auto';
+
+    switch (settings.dock) {
+      case 'top-left':
+        host.style.top = pad;
+        host.style.left = pad;
+        break;
+      case 'bottom-left':
+        host.style.bottom = pad;
+        host.style.left = pad;
+        break;
+      case 'bottom-right':
+        host.style.bottom = pad;
+        host.style.right = pad;
+        break;
+      case 'free':
+        if (settings.position && settings.position.x != null && settings.position.y != null) {
+          host.style.left = `${settings.position.x}px`;
+          host.style.top = `${settings.position.y}px`;
+          clampHostToViewport(host, container);
+          break;
+        }
+        // fall through to top-right if coordinates missing
+      case 'top-right':
+      default:
+        host.style.top = pad;
+        host.style.right = pad;
+        break;
+    }
+  }
+
+  function applyVisualSettings(shadowRoot, host, container, settings) {
+    if (!shadowRoot || !container) return;
+
+    container.dataset.theme = settings.theme || 'smoked-obsidian';
+    container.style.setProperty('--ca-opacity', String(settings.opacity));
+    container.style.setProperty('--ca-blur', `${settings.blur}px`);
+
+    const maxW = Math.max(280, window.innerWidth - 16);
+    const safeWidth = Math.min(settings.width || 336, maxW);
+    container.style.setProperty('--ca-panel-width', `${safeWidth}px`);
+
+    container.classList.toggle('ca-compact', settings.layoutMode === 'compact');
+    container.classList.toggle('ca-pinned', !!settings.pinned);
+    container.classList.toggle('ca-minimized', !!settings.minimized);
+
+    const toolbar = shadowRoot.getElementById('ca-toolbar');
+    const body = shadowRoot.getElementById('ca-body');
+    const footer = shadowRoot.getElementById('ca-footer');
+    const drawer = shadowRoot.getElementById('ca-settings-drawer');
+    if (toolbar) toolbar.style.display = settings.minimized ? 'none' : '';
+    if (body) body.style.display = settings.minimized ? 'none' : '';
+    if (footer) footer.style.display = settings.minimized ? 'none' : '';
+    if (drawer && settings.minimized) drawer.classList.remove('ca-open');
+
+    const minBtn = shadowRoot.getElementById('ca-minimize-btn');
+    if (minBtn) {
+      minBtn.replaceChildren(createSvgIcon(settings.minimized ? ['M4 4h8v8H4z'] : ['M3.5 8h9']));
+      minBtn.title = settings.minimized ? 'Restore' : 'Minimize';
+    }
+
+    const modeBtn = shadowRoot.getElementById('ca-mode-btn');
+    if (modeBtn) {
+      modeBtn.classList.toggle('ca-btn-active', settings.layoutMode === 'compact');
+      modeBtn.title = settings.layoutMode === 'compact' ? 'Switch to Full Mode' : 'Switch to Compact Mode';
+    }
+
+    const pinBtn = shadowRoot.getElementById('ca-pin-btn');
+    if (pinBtn) {
+      pinBtn.classList.toggle('ca-btn-active', !!settings.pinned);
+      pinBtn.title = settings.pinned ? 'Unpin panel position' : 'Pin panel position';
+    }
+
+    if (host) {
+      host.style.display = settings.visible === false ? 'none' : '';
+      applyPanelPosition(host, container, settings);
+    }
+  }
+
   function injectUI() {
+    const initial = getSettings();
+
     // Create the host element
     const host = document.createElement('div');
     host.id = 'chess-assistant-host';
     host.style.cssText = `
       position: fixed;
-      top: 20px;
-      right: 20px;
+      top: 16px;
+      right: 16px;
       z-index: 2147483647;
       font-family: 'Inter', 'Segoe UI', system-ui, sans-serif;
     `;
+    if (initial.visible === false) host.style.display = 'none';
     document.body.appendChild(host);
 
     // Attach Shadow DOM
@@ -872,7 +1034,6 @@
 
     // Wait for styles to load, then initialize UI
     styleLink.onload = tryInitUI;
-    // Fallback: if onload never fires (cache, error, etc.), init after 500ms
     styleLink.onerror = () => {
       console.warn('[Chess Assistant] styles.css failed to load via shadow link, initializing anyway.');
       tryInitUI();
@@ -943,6 +1104,27 @@
     const headerControls = document.createElement('div');
     headerControls.className = 'ca-header-controls';
 
+    const modeBtn = document.createElement('button');
+    modeBtn.className = 'ca-btn ca-mode-btn';
+    modeBtn.id = 'ca-mode-btn';
+    modeBtn.title = 'Switch to Compact Mode';
+    modeBtn.appendChild(createSvgIcon(['M2.5 3.5h11v9h-11z', 'M2.5 7h11']));
+
+    const pinBtn = document.createElement('button');
+    pinBtn.className = 'ca-btn ca-pin-btn';
+    pinBtn.id = 'ca-pin-btn';
+    pinBtn.title = 'Pin panel position';
+    pinBtn.appendChild(createSvgIcon(['M5.5 3h5l-1 4 2 2H4.5l2-2-1-4z', 'M8 9v4.5']));
+
+    const settingsBtn = document.createElement('button');
+    settingsBtn.className = 'ca-btn ca-settings-btn';
+    settingsBtn.id = 'ca-settings-btn';
+    settingsBtn.title = 'Appearance & Panel Settings';
+    settingsBtn.appendChild(createSvgIcon([
+      'M8 5.8a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.4z',
+      'M8 2v1.4M8 12.6V14M2 8h1.4M12.6 8H14M3.8 3.8l1 1M11.2 11.2l1 1M12.2 3.8l-1 1M4.8 11.2l-1 1',
+    ]));
+
     const flipBtn = document.createElement('button');
     flipBtn.className = 'ca-btn ca-flip-btn';
     flipBtn.id = 'ca-flip-btn';
@@ -958,9 +1140,12 @@
     const closeBtn = document.createElement('button');
     closeBtn.className = 'ca-btn ca-close-btn';
     closeBtn.id = 'ca-close-btn';
-    closeBtn.title = 'Hide (Ctrl+Shift+A)';
+    closeBtn.title = 'Hide panel';
     closeBtn.appendChild(createSvgIcon(['M4 4l8 8M12 4l-8 8']));
 
+    headerControls.appendChild(modeBtn);
+    headerControls.appendChild(pinBtn);
+    headerControls.appendChild(settingsBtn);
     headerControls.appendChild(flipBtn);
     headerControls.appendChild(minimizeBtn);
     headerControls.appendChild(closeBtn);
@@ -1156,12 +1341,41 @@
     footer.appendChild(pvLinesEl);
     footer.appendChild(statusBar);
 
+    const settingsDrawer = buildSettingsDrawer();
+
+    const toastEl = document.createElement('div');
+    toastEl.className = 'ca-toast';
+    toastEl.id = 'ca-toast';
+
+    const resizeHandle = document.createElement('div');
+    resizeHandle.className = 'ca-resize-handle';
+    resizeHandle.id = 'ca-resize-handle';
+    resizeHandle.title = 'Drag to resize panel';
+
     // ── Assemble ──────────────────────────────────────────────────────────
     container.appendChild(header);
     container.appendChild(toolbar);
+    container.appendChild(settingsDrawer);
     container.appendChild(body);
     container.appendChild(footer);
+    container.appendChild(toastEl);
+    container.appendChild(resizeHandle);
     shadowRoot.appendChild(container);
+
+    // ── Apply persisted preferences immediately ───────────────────────────
+    const initialSettings = getSettings();
+    engineElo = initialSettings.elo;
+    analysisDepth = initialSettings.depth;
+    myMovesOnly = initialSettings.myMovesOnly;
+    eloSelect.value = String(engineElo);
+    eloSelect.classList.toggle('ca-elo-limited', engineElo < 3600);
+    depthSelect.value = String(analysisDepth);
+    myMovesBtn.classList.toggle('ca-toggle-on', myMovesOnly);
+    bestDepth.textContent = `D${analysisDepth}`;
+
+    const host = document.getElementById('chess-assistant-host');
+    applyVisualSettings(shadowRoot, host, container, initialSettings);
+    syncSettingsDrawerUI(shadowRoot, initialSettings);
 
     // ── Wire up event listeners ───────────────────────────────────────────
     setupUIEventListeners(shadowRoot, container);
@@ -1300,6 +1514,9 @@
     }
 
     fill.style.height = `${percentage}%`;
+    fill.style.setProperty('--ca-eval-pct', `${percentage}%`);
+    const evalBarEl = shadowRoot.getElementById('ca-eval-bar');
+    if (evalBarEl) evalBarEl.style.setProperty('--ca-eval-pct', `${percentage}%`);
     label.textContent = displayText;
 
     // Position the score label inside the dominant region for high legibility
@@ -1567,33 +1784,309 @@
     const host = document.getElementById('chess-assistant-host');
     if (host) {
       const isHidden = host.style.display === 'none';
-      host.style.display = isHidden ? '' : 'none';
+      const nextVisible = isHidden;
+      host.style.display = nextVisible ? '' : 'none';
+      const next = updateSettings({ visible: nextVisible }, true);
+      if (nextVisible) {
+        clampHostToViewport(host, container);
+        soundApi.playCue('toggle', next);
+      }
     }
+  }
+
+  function buildSettingsDrawer() {
+    const drawer = document.createElement('div');
+    drawer.className = 'ca-settings-drawer';
+    drawer.id = 'ca-settings-drawer';
+
+    // 1. Layout & Docking
+    const layoutSec = document.createElement('div');
+    layoutSec.className = 'ca-setting-section';
+    const layoutTitle = document.createElement('div');
+    layoutTitle.className = 'ca-setting-title';
+    layoutTitle.textContent = 'Layout & Docking';
+    layoutSec.appendChild(layoutTitle);
+
+    const layoutRow = document.createElement('div');
+    layoutRow.className = 'ca-setting-row';
+    const modePills = document.createElement('div');
+    modePills.className = 'ca-pill-group';
+    for (const m of [
+      { id: 'full', label: 'Full' },
+      { id: 'compact', label: 'Compact' },
+    ]) {
+      const p = document.createElement('button');
+      p.className = 'ca-pill';
+      p.dataset.settingLayout = m.id;
+      p.textContent = m.label;
+      modePills.appendChild(p);
+    }
+    const dockPills = document.createElement('div');
+    dockPills.className = 'ca-pill-group';
+    for (const d of [
+      { id: 'top-left', label: '↖' },
+      { id: 'top-right', label: '↗' },
+      { id: 'bottom-left', label: '↙' },
+      { id: 'bottom-right', label: '↘' },
+    ]) {
+      const p = document.createElement('button');
+      p.className = 'ca-pill';
+      p.dataset.settingDock = d.id;
+      p.title = `Dock ${d.id}`;
+      p.textContent = d.label;
+      dockPills.appendChild(p);
+    }
+    layoutRow.appendChild(modePills);
+    layoutRow.appendChild(dockPills);
+    layoutSec.appendChild(layoutRow);
+
+    // 2. Theme Presets
+    const themeSec = document.createElement('div');
+    themeSec.className = 'ca-setting-section';
+    const themeTitle = document.createElement('div');
+    themeTitle.className = 'ca-setting-title';
+    themeTitle.textContent = 'Theme';
+    themeSec.appendChild(themeTitle);
+
+    const themePills = document.createElement('div');
+    themePills.className = 'ca-pill-group';
+    for (const t of [
+      { id: 'smoked-obsidian', label: 'Obsidian' },
+      { id: 'midnight-slate', label: 'Slate' },
+      { id: 'carbon-emerald', label: 'Emerald' },
+      { id: 'frosted-light', label: 'Light' },
+    ]) {
+      const p = document.createElement('button');
+      p.className = 'ca-pill';
+      p.dataset.settingTheme = t.id;
+      p.textContent = t.label;
+      themePills.appendChild(p);
+    }
+    themeSec.appendChild(themePills);
+
+    // 3. Glass Opacity & Blur
+    const glassSec = document.createElement('div');
+    glassSec.className = 'ca-setting-section';
+    const glassTitle = document.createElement('div');
+    glassTitle.className = 'ca-setting-title';
+    glassTitle.textContent = 'Glass Surface';
+    glassSec.appendChild(glassTitle);
+
+    const opacityRow = document.createElement('div');
+    opacityRow.className = 'ca-setting-row';
+    const opLbl = document.createElement('span');
+    opLbl.textContent = 'Opacity';
+    const opInput = document.createElement('input');
+    opInput.type = 'range';
+    opInput.min = '55';
+    opInput.max = '98';
+    opInput.id = 'ca-opacity-slider';
+    opInput.className = 'ca-slider';
+    const opVal = document.createElement('span');
+    opVal.id = 'ca-opacity-val';
+    opVal.className = 'ca-slider-val';
+    opacityRow.appendChild(opLbl);
+    opacityRow.appendChild(opInput);
+    opacityRow.appendChild(opVal);
+
+    const blurRow = document.createElement('div');
+    blurRow.className = 'ca-setting-row';
+    const blLbl = document.createElement('span');
+    blLbl.textContent = 'Blur';
+    const blInput = document.createElement('input');
+    blInput.type = 'range';
+    blInput.min = '0';
+    blInput.max = '32';
+    blInput.id = 'ca-blur-slider';
+    blInput.className = 'ca-slider';
+    const blVal = document.createElement('span');
+    blVal.id = 'ca-blur-val';
+    blVal.className = 'ca-slider-val';
+    blurRow.appendChild(blLbl);
+    blurRow.appendChild(blInput);
+    blurRow.appendChild(blVal);
+
+    glassSec.appendChild(opacityRow);
+    glassSec.appendChild(blurRow);
+
+    // 4. Sound & Notifications
+    const audioSec = document.createElement('div');
+    audioSec.className = 'ca-setting-section';
+    const audioTitle = document.createElement('div');
+    audioTitle.className = 'ca-setting-title';
+    audioTitle.textContent = 'Audio & Alerts';
+    audioSec.appendChild(audioTitle);
+
+    const audioRow = document.createElement('div');
+    audioRow.className = 'ca-setting-row';
+    const audioPills = document.createElement('div');
+    audioPills.className = 'ca-pill-group';
+    const soundBtn = document.createElement('button');
+    soundBtn.className = 'ca-pill';
+    soundBtn.id = 'ca-sound-toggle';
+    soundBtn.textContent = 'Sounds';
+    const notifyBtn = document.createElement('button');
+    notifyBtn.className = 'ca-pill';
+    notifyBtn.id = 'ca-notify-toggle';
+    notifyBtn.textContent = 'Toasts';
+    audioPills.appendChild(soundBtn);
+    audioPills.appendChild(notifyBtn);
+
+    const volInput = document.createElement('input');
+    volInput.type = 'range';
+    volInput.min = '0';
+    volInput.max = '100';
+    volInput.id = 'ca-volume-slider';
+    volInput.className = 'ca-slider';
+    volInput.title = 'Sound volume';
+
+    audioRow.appendChild(audioPills);
+    audioRow.appendChild(volInput);
+    audioSec.appendChild(audioRow);
+
+    // 5. Keyboard Shortcuts
+    const keySec = document.createElement('div');
+    keySec.className = 'ca-setting-section';
+    const keyTitle = document.createElement('div');
+    keyTitle.className = 'ca-setting-title';
+    keyTitle.textContent = 'Shortcuts (click to rebind)';
+    keySec.appendChild(keyTitle);
+
+    const shortcutDefs = [
+      { key: 'togglePanel', label: 'Toggle Panel' },
+      { key: 'toggleCompact', label: 'Compact Mode' },
+      { key: 'flipBoard', label: 'Flip Board' },
+      { key: 'minimizePanel', label: 'Minimize' },
+      { key: 'pinPanel', label: 'Pin Panel' },
+    ];
+    for (const def of shortcutDefs) {
+      const row = document.createElement('div');
+      row.className = 'ca-setting-row';
+      const lbl = document.createElement('span');
+      lbl.textContent = def.label;
+      const btn = document.createElement('button');
+      btn.className = 'ca-shortcut-btn';
+      btn.dataset.shortcutAction = def.key;
+      row.appendChild(lbl);
+      row.appendChild(btn);
+      keySec.appendChild(row);
+    }
+
+    // Reset button
+    const resetRow = document.createElement('div');
+    resetRow.className = 'ca-setting-row';
+    const resetBtn = document.createElement('button');
+    resetBtn.className = 'ca-pill';
+    resetBtn.id = 'ca-reset-settings';
+    resetBtn.textContent = 'Reset Defaults';
+    resetRow.appendChild(resetBtn);
+
+    drawer.appendChild(layoutSec);
+    drawer.appendChild(themeSec);
+    drawer.appendChild(glassSec);
+    drawer.appendChild(audioSec);
+    drawer.appendChild(keySec);
+    drawer.appendChild(resetRow);
+    return drawer;
+  }
+
+  function syncSettingsDrawerUI(shadowRoot, settings) {
+    shadowRoot.querySelectorAll('[data-setting-layout]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingLayout === settings.layoutMode);
+    });
+    shadowRoot.querySelectorAll('[data-setting-dock]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingDock === settings.dock);
+    });
+    shadowRoot.querySelectorAll('[data-setting-theme]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingTheme === settings.theme);
+    });
+
+    const opSlider = shadowRoot.getElementById('ca-opacity-slider');
+    const opVal = shadowRoot.getElementById('ca-opacity-val');
+    if (opSlider) opSlider.value = String(Math.round(settings.opacity * 100));
+    if (opVal) opVal.textContent = `${Math.round(settings.opacity * 100)}%`;
+
+    const blSlider = shadowRoot.getElementById('ca-blur-slider');
+    const blVal = shadowRoot.getElementById('ca-blur-val');
+    if (blSlider) blSlider.value = String(settings.blur);
+    if (blVal) blVal.textContent = `${settings.blur}px`;
+
+    const soundToggle = shadowRoot.getElementById('ca-sound-toggle');
+    if (soundToggle) soundToggle.classList.toggle('ca-active', !!settings.soundEnabled);
+    const notifyToggle = shadowRoot.getElementById('ca-notify-toggle');
+    if (notifyToggle) notifyToggle.classList.toggle('ca-active', !!settings.notificationsEnabled);
+    const volSlider = shadowRoot.getElementById('ca-volume-slider');
+    if (volSlider) volSlider.value = String(Math.round((settings.soundVolume ?? 0.35) * 100));
+
+    shadowRoot.querySelectorAll('[data-shortcut-action]').forEach((btn) => {
+      const action = btn.dataset.shortcutAction;
+      if (!btn.classList.contains('ca-recording')) {
+        btn.textContent = (settings.shortcuts && settings.shortcuts[action]) || '—';
+      }
+    });
   }
 
   // ===========================================================================
   // UI EVENT LISTENERS
   // ===========================================================================
 
-  function setupUIEventListeners(shadowRoot, container) {
-    // Minimize button — collapse/expand toolbar, body, and footer
-    const minimizeBtn = shadowRoot.getElementById('ca-minimize-btn');
-    if (minimizeBtn) {
-      minimizeBtn.addEventListener('click', () => {
-        const toolbar = shadowRoot.getElementById('ca-toolbar');
-        const body = shadowRoot.getElementById('ca-body');
-        const footer = shadowRoot.getElementById('ca-footer');
-        const isMinimized = body.style.display === 'none';
+  let activeShortcutManager = null;
 
-        if (toolbar) toolbar.style.display = isMinimized ? '' : 'none';
-        body.style.display = isMinimized ? '' : 'none';
-        footer.style.display = isMinimized ? '' : 'none';
-        minimizeBtn.replaceChildren(
-          createSvgIcon(isMinimized ? ['M3.5 8h9'] : ['M4 4h8v8H4z'])
-        );
-        minimizeBtn.title = isMinimized ? 'Minimize' : 'Expand';
+  function setupUIEventListeners(shadowRoot, container) {
+    const host = document.getElementById('chess-assistant-host');
+
+    const syncAndApply = (partial, toastMsg = null, immediate = false) => {
+      const next = updateSettings(partial, immediate);
+      applyVisualSettings(shadowRoot, host, container, next);
+      syncSettingsDrawerUI(shadowRoot, next);
+      if (toastMsg) {
+        soundApi.showToast(shadowRoot, toastMsg, next.notificationsEnabled);
+      }
+      return next;
+    };
+
+    const toggleCompactMode = () => {
+      const cur = getSettings();
+      const nextMode = cur.layoutMode === 'compact' ? 'full' : 'compact';
+      const next = syncAndApply({ layoutMode: nextMode }, `${nextMode === 'compact' ? 'Compact' : 'Full'} Mode`, true);
+      soundApi.playCue('toggle', next);
+    };
+
+    const togglePinState = () => {
+      const cur = getSettings();
+      const nextPinned = !cur.pinned;
+      const next = syncAndApply({ pinned: nextPinned }, nextPinned ? 'Panel pinned' : 'Panel unpinned', true);
+      soundApi.playCue('toggle', next);
+    };
+
+    const toggleMinimizeState = () => {
+      const cur = getSettings();
+      const nextMin = !cur.minimized;
+      const next = syncAndApply({ minimized: nextMin }, null, true);
+      soundApi.playCue('toggle', next);
+    };
+
+    // Compact / Full Mode button
+    const modeBtn = shadowRoot.getElementById('ca-mode-btn');
+    if (modeBtn) modeBtn.addEventListener('click', toggleCompactMode);
+
+    // Pin / Unpin button
+    const pinBtn = shadowRoot.getElementById('ca-pin-btn');
+    if (pinBtn) pinBtn.addEventListener('click', togglePinState);
+
+    // Settings Drawer toggle button
+    const settingsBtn = shadowRoot.getElementById('ca-settings-btn');
+    const settingsDrawer = shadowRoot.getElementById('ca-settings-drawer');
+    if (settingsBtn && settingsDrawer) {
+      settingsBtn.addEventListener('click', () => {
+        const isOpen = settingsDrawer.classList.toggle('ca-open');
+        settingsBtn.classList.toggle('ca-btn-active', isOpen);
       });
     }
+
+    // Minimize / Restore button
+    const minimizeBtn = shadowRoot.getElementById('ca-minimize-btn');
+    if (minimizeBtn) minimizeBtn.addEventListener('click', toggleMinimizeState);
 
     // Close button — hide the entire panel
     const closeBtn = shadowRoot.getElementById('ca-close-btn');
@@ -1608,10 +2101,9 @@
     if (eloSelect) {
       eloSelect.addEventListener('change', (e) => {
         engineElo = parseInt(e.target.value, 10);
+        updateSettings({ elo: engineElo }, true);
         console.log(`[Chess Assistant] Engine strength set to ${engineElo} Elo`);
-        // Highlight the control whenever it's below full strength.
         eloSelect.classList.toggle('ca-elo-limited', engineElo < 3600);
-        // Re-analyze the current position at the new strength.
         analyzeCurrentPosition();
       });
     }
@@ -1621,9 +2113,9 @@
     if (depthSelect) {
       depthSelect.addEventListener('change', (e) => {
         analysisDepth = parseInt(e.target.value, 10);
+        updateSettings({ depth: analysisDepth }, true);
         console.log(`[Chess Assistant] Depth changed to ${analysisDepth}`);
 
-        // Re-analyze current position with new depth
         if (lastFEN) {
           chrome.runtime.sendMessage({
             type: 'ANALYZE_FEN',
@@ -1637,37 +2129,158 @@
 
     // Flip button — override the auto-detected orientation / player side.
     const flipBtn = shadowRoot.getElementById('ca-flip-btn');
-    if (flipBtn) {
-      flipBtn.addEventListener('click', () => {
-        // Toggle based on the CURRENT effective color so the first click always
-        // visibly flips, even when no override was set yet.
-        const current = detectPlayerColor();
-        playerColorOverride = current === 'white' ? 'black' : 'white';
-        console.log('[Chess Assistant] Board orientation set to', playerColorOverride);
-        // Re-render board + arrows and re-evaluate whose-turn gating.
-        analyzeCurrentPosition();
-        if (lastLines) {
-          window.__chessAssistantUI.updateArrows(lastLines, playerColorOverride);
-        }
-      });
-    }
+    const doFlip = () => {
+      const current = detectPlayerColor();
+      playerColorOverride = current === 'white' ? 'black' : 'white';
+      console.log('[Chess Assistant] Board orientation set to', playerColorOverride);
+      analyzeCurrentPosition();
+      if (lastLines) {
+        window.__chessAssistantUI.updateArrows(lastLines, playerColorOverride);
+      }
+    };
+    if (flipBtn) flipBtn.addEventListener('click', doFlip);
 
     // "My moves only" toggle — when on, suppress analysis on the opponent's turn.
     const myMovesBtn = shadowRoot.getElementById('ca-mymoves-btn');
     if (myMovesBtn) {
       myMovesBtn.addEventListener('click', () => {
         myMovesOnly = !myMovesOnly;
+        updateSettings({ myMovesOnly }, true);
         myMovesBtn.classList.toggle('ca-toggle-on', myMovesOnly);
         myMovesBtn.title = myMovesOnly
           ? "Only show YOUR best moves (hide opponent's)"
           : 'Showing best move for whoever is to move';
         console.log('[Chess Assistant] My-moves-only:', myMovesOnly);
-        // Re-evaluate immediately with the current position.
         analyzeCurrentPosition();
       });
     }
 
-    // ── Make the panel draggable ───────────────────────────────────────────
+    // ── Settings Drawer Handlers ───────────────────────────────────────────
+    shadowRoot.querySelectorAll('[data-setting-layout]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        syncAndApply({ layoutMode: btn.dataset.settingLayout }, `${btn.textContent} Mode`, true);
+      });
+    });
+
+    shadowRoot.querySelectorAll('[data-setting-dock]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const dock = btn.dataset.settingDock;
+        syncAndApply({ dock }, `Docked ${dock.replace('-', ' ')}`, true);
+      });
+    });
+
+    shadowRoot.querySelectorAll('[data-setting-theme]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        syncAndApply({ theme: btn.dataset.settingTheme }, `Theme: ${btn.textContent}`, true);
+      });
+    });
+
+    const opSlider = shadowRoot.getElementById('ca-opacity-slider');
+    if (opSlider) {
+      opSlider.addEventListener('input', (e) => {
+        syncAndApply({ opacity: parseInt(e.target.value, 10) / 100 });
+      });
+    }
+
+    const blSlider = shadowRoot.getElementById('ca-blur-slider');
+    if (blSlider) {
+      blSlider.addEventListener('input', (e) => {
+        syncAndApply({ blur: parseInt(e.target.value, 10) });
+      });
+    }
+
+    const soundToggle = shadowRoot.getElementById('ca-sound-toggle');
+    if (soundToggle) {
+      soundToggle.addEventListener('click', () => {
+        const nextVal = !getSettings().soundEnabled;
+        const next = syncAndApply({ soundEnabled: nextVal }, nextVal ? 'Sounds on' : 'Sounds off', true);
+        if (nextVal) soundApi.playCue('toggle', next);
+      });
+    }
+
+    const notifyToggle = shadowRoot.getElementById('ca-notify-toggle');
+    if (notifyToggle) {
+      notifyToggle.addEventListener('click', () => {
+        const nextVal = !getSettings().notificationsEnabled;
+        const next = syncAndApply({ notificationsEnabled: nextVal }, null, true);
+        if (nextVal) soundApi.showToast(shadowRoot, 'Notifications enabled', true);
+      });
+    }
+
+    const volSlider = shadowRoot.getElementById('ca-volume-slider');
+    if (volSlider) {
+      volSlider.addEventListener('input', (e) => {
+        syncAndApply({ soundVolume: parseInt(e.target.value, 10) / 100 });
+      });
+    }
+
+    const resetBtn = shadowRoot.getElementById('ca-reset-settings');
+    if (resetBtn && storageApi) {
+      resetBtn.addEventListener('click', () => {
+        const def = storageApi.reset();
+        engineElo = def.elo;
+        analysisDepth = def.depth;
+        myMovesOnly = def.myMovesOnly;
+        eloSelect.value = String(engineElo);
+        eloSelect.classList.remove('ca-elo-limited');
+        depthSelect.value = String(analysisDepth);
+        myMovesBtn.classList.toggle('ca-toggle-on', myMovesOnly);
+        applyVisualSettings(shadowRoot, host, container, def);
+        syncSettingsDrawerUI(shadowRoot, def);
+        soundApi.showToast(shadowRoot, 'Preferences reset', def.notificationsEnabled);
+      });
+    }
+
+    // Interactive shortcut rebinding
+    shadowRoot.querySelectorAll('[data-shortcut-action]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!shortcutsApi) return;
+        const action = btn.dataset.shortcutAction;
+        btn.classList.add('ca-recording');
+        btn.textContent = 'Press keys…';
+        if (activeShortcutManager) activeShortcutManager.setCapturing(true);
+
+        const onCapture = (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.key === 'Escape') {
+            cleanup();
+            syncSettingsDrawerUI(shadowRoot, getSettings());
+            return;
+          }
+          const combo = shortcutsApi.eventToCombo(e);
+          if (!combo) return;
+          cleanup();
+          const cur = getSettings().shortcuts;
+          syncAndApply({ shortcuts: { ...cur, [action]: combo } }, `Shortcut: ${combo}`, true);
+        };
+
+        const cleanup = () => {
+          btn.classList.remove('ca-recording');
+          document.removeEventListener('keydown', onCapture, true);
+          if (activeShortcutManager) activeShortcutManager.setCapturing(false);
+        };
+
+        document.addEventListener('keydown', onCapture, true);
+      });
+    });
+
+    // Global keyboard shortcut manager with input-focus protection
+    if (shortcutsApi) {
+      if (activeShortcutManager) activeShortcutManager.destroy();
+      activeShortcutManager = shortcutsApi.createShortcutManager(
+        () => getSettings().shortcuts,
+        {
+          togglePanel: () => toggleUI(container),
+          toggleCompact: toggleCompactMode,
+          flipBoard: doFlip,
+          minimizePanel: toggleMinimizeState,
+          pinPanel: togglePinState,
+        }
+      );
+    }
+
+    // ── Make the panel draggable (with pin guard & viewport clamping) ──────
     const headerEl = shadowRoot.querySelector('.ca-header');
     if (headerEl) {
       let isDragging = false;
@@ -1675,11 +2288,10 @@
       let dragOffsetY = 0;
 
       headerEl.addEventListener('mousedown', (e) => {
-        // Don't drag when clicking buttons/selects (including child SVG icons)
         if (e.target.closest('button, select')) return;
+        if (getSettings().pinned) return;
 
         isDragging = true;
-        const host = document.getElementById('chess-assistant-host');
         const rect = host.getBoundingClientRect();
         dragOffsetX = e.clientX - rect.left;
         dragOffsetY = e.clientY - rect.top;
@@ -1689,17 +2301,86 @@
 
       document.addEventListener('mousemove', (e) => {
         if (!isDragging) return;
-        const host = document.getElementById('chess-assistant-host');
-        host.style.left = `${e.clientX - dragOffsetX}px`;
-        host.style.top = `${e.clientY - dragOffsetY}px`;
+        const rect = host.getBoundingClientRect();
+        const margin = 8;
+        const maxLeft = Math.max(margin, window.innerWidth - rect.width - margin);
+        const maxTop = Math.max(margin, window.innerHeight - rect.height - margin);
+        const nextLeft = Math.min(maxLeft, Math.max(margin, e.clientX - dragOffsetX));
+        const nextTop = Math.min(maxTop, Math.max(margin, e.clientY - dragOffsetY));
+
+        host.style.left = `${Math.round(nextLeft)}px`;
+        host.style.top = `${Math.round(nextTop)}px`;
         host.style.right = 'auto';
+        host.style.bottom = 'auto';
       });
 
       document.addEventListener('mouseup', () => {
+        if (!isDragging) return;
         isDragging = false;
-        headerEl.style.cursor = 'grab';
+        headerEl.style.cursor = getSettings().pinned ? 'default' : 'grab';
+
+        // Corner snap within 24px of any corner, otherwise persist free coordinates
+        const rect = host.getBoundingClientRect();
+        const snap = 28;
+        const nearLeft = rect.left <= snap;
+        const nearRight = window.innerWidth - rect.right <= snap;
+        const nearTop = rect.top <= snap;
+        const nearBottom = window.innerHeight - rect.bottom <= snap;
+
+        if (nearTop && nearLeft) {
+          syncAndApply({ dock: 'top-left' }, 'Docked top-left', true);
+        } else if (nearTop && nearRight) {
+          syncAndApply({ dock: 'top-right' }, 'Docked top-right', true);
+        } else if (nearBottom && nearLeft) {
+          syncAndApply({ dock: 'bottom-left' }, 'Docked bottom-left', true);
+        } else if (nearBottom && nearRight) {
+          syncAndApply({ dock: 'bottom-right' }, 'Docked bottom-right', true);
+        } else {
+          updateSettings({
+            dock: 'free',
+            position: { x: Math.round(rect.left), y: Math.round(rect.top) },
+          }, true);
+          syncSettingsDrawerUI(shadowRoot, getSettings());
+        }
       });
     }
+
+    // ── Resizable panel (bottom-right grip) ────────────────────────────────
+    const resizeHandle = shadowRoot.getElementById('ca-resize-handle');
+    if (resizeHandle) {
+      let isResizing = false;
+      let startX = 0;
+      let startWidth = 336;
+
+      resizeHandle.addEventListener('mousedown', (e) => {
+        if (getSettings().pinned) return;
+        isResizing = true;
+        startX = e.clientX;
+        startWidth = container.getBoundingClientRect().width || 336;
+        e.preventDefault();
+        e.stopPropagation();
+      });
+
+      document.addEventListener('mousemove', (e) => {
+        if (!isResizing) return;
+        const maxW = Math.min(520, window.innerWidth - 16);
+        const nextWidth = Math.round(Math.min(maxW, Math.max(280, startWidth + (e.clientX - startX))));
+        container.style.setProperty('--ca-panel-width', `${nextWidth}px`);
+        clampHostToViewport(host, container);
+      });
+
+      document.addEventListener('mouseup', () => {
+        if (!isResizing) return;
+        isResizing = false;
+        const finalWidth = Math.round(container.getBoundingClientRect().width || 336);
+        syncAndApply({ width: finalWidth }, null, true);
+      });
+    }
+
+    // ── Viewport resize protection ─────────────────────────────────────────
+    window.addEventListener('resize', () => {
+      clampHostToViewport(host, container);
+    });
   }
 
   // ===========================================================================
@@ -1806,23 +2487,10 @@
   });
 
   // ===========================================================================
-  // KEYBOARD SHORTCUT — Ctrl+Shift+A to toggle
-  // ===========================================================================
-
-  document.addEventListener('keydown', (e) => {
-    if (e.ctrlKey && e.shiftKey && e.key === 'A') {
-      e.preventDefault();
-      if (window.__chessAssistantUI) {
-        window.__chessAssistantUI.toggle();
-      }
-    }
-  });
-
-  // ===========================================================================
   // INITIALIZATION
   // ===========================================================================
 
-  function init() {
+  async function init() {
     const site = detectSite();
     if (!site) {
       console.log('[Chess Assistant] Not a supported chess site.');
@@ -1830,6 +2498,10 @@
     }
 
     console.log(`[Chess Assistant] Detected site: ${site}`);
+
+    if (storageApi) {
+      await storageApi.load();
+    }
 
     // Inject the UI overlay
     injectUI();

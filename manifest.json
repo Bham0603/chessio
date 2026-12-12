@@ -8,7 +8,8 @@
     "activeTab",
     "scripting",
     "offscreen",
-    "tabs"
+    "tabs",
+    "storage"
   ],
 
   "background": {
@@ -21,7 +22,13 @@
         "*://*.chess.com/*",
         "*://*.lichess.org/*"
       ],
-      "js": ["content.js"],
+      "js": [
+        "src/core/namespace.js",
+        "src/core/storage.js",
+        "src/core/sound.js",
+        "src/ui/shortcuts.js",
+        "content.js"
+      ],
       "css": [],
       "run_at": "document_idle"
     }

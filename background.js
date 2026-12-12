@@ -215,7 +215,13 @@ chrome.action.onClicked.addListener(async (tab) => {
     console.log('[Chess Assistant] Content script not ready, injecting...');
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      files: ['content.js'],
+      files: [
+        'src/core/namespace.js',
+        'src/core/storage.js',
+        'src/core/sound.js',
+        'src/ui/shortcuts.js',
+        'content.js',
+      ],
     });
   }
 });
