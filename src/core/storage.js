@@ -29,6 +29,8 @@
     flipBoard: 'Alt+F',
     minimizePanel: 'Alt+M',
     pinPanel: 'Alt+P',
+    analyzeNow: 'Alt+A',
+    stopAnalysis: 'Alt+S',
   };
 
   const DEFAULTS = {
@@ -45,6 +47,9 @@
     blur: 20,
     elo: 3600,
     depth: 18,
+    multiPV: 3,
+    hashMB: 16,
+    autoAnalysis: true,
     myMovesOnly: true,
     playerColor: 'auto',
     boardOrientation: 'auto',
@@ -118,6 +123,9 @@
     out.blur = Math.round(clamp(migrated.blur, 0, 32, DEFAULTS.blur));
     out.elo = Math.round(clamp(migrated.elo, 250, 3600, DEFAULTS.elo));
     out.depth = Math.round(clamp(migrated.depth, 10, 24, DEFAULTS.depth));
+    out.multiPV = Math.round(clamp(migrated.multiPV, 1, 5, DEFAULTS.multiPV));
+    out.hashMB = [16, 32, 64].includes(migrated.hashMB) ? migrated.hashMB : DEFAULTS.hashMB;
+    out.autoAnalysis = typeof migrated.autoAnalysis === 'boolean' ? migrated.autoAnalysis : DEFAULTS.autoAnalysis;
     out.myMovesOnly = typeof migrated.myMovesOnly === 'boolean' ? migrated.myMovesOnly : DEFAULTS.myMovesOnly;
     if (VALID_PLAYER_COLORS.includes(migrated.playerColor)) {
       out.playerColor = migrated.playerColor;

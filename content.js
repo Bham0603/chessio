@@ -444,6 +444,10 @@
 
   let prevBoardGrid = null;
 
+  function chessApi() {
+    return (window.__chessio && window.__chessio.chess) || null;
+  }
+
   /**
    * Query elements matching a CSS selector across light DOM and open Shadow DOMs.
    */
@@ -483,18 +487,16 @@
   }
 
   function boardPlacementString(board) {
+    const api = chessApi();
+    if (api) return api.boardToPlacement(board);
     const ranks = [];
     for (let row = 0; row < 8; row++) {
       let rankStr = '';
       let emptyCount = 0;
       for (let col = 0; col < 8; col++) {
-        if (!board[row][col]) {
-          emptyCount++;
-        } else {
-          if (emptyCount > 0) {
-            rankStr += emptyCount;
-            emptyCount = 0;
-          }
+        if (!board[row][col]) emptyCount++;
+        else {
+          if (emptyCount > 0) { rankStr += emptyCount; emptyCount = 0; }
           rankStr += board[row][col];
         }
       }
@@ -504,250 +506,15 @@
     return ranks.join('/');
   }
 
-  function isSquareAttacked(board, targetRow, targetCol, byColor) {
-    // Pawns
-    const pawnDir = byColor === 'w' ? 1 : -1;
-    const pawnPiece = byColor === 'w' ? 'P' : 'p';
-    for (const dc of [-1, 1]) {
-      const r = targetRow + pawnDir;
-      const c = targetCol + dc;
-      if (r >= 0 && r < 8 && c >= 0 && c < 8 && board[r][c] === pawnPiece) return true;
-    }
-
-    // Knights
-    const knightPiece = byColor === 'w' ? 'N' : 'n';
-    const knightDeltas = [[-2,-1],[-2,1],[-1,-2],[-1,2],[1,-2],[1,2],[2,-1],[2,1]];
-    for (const [dr, dc] of knightDeltas) {
-      const r = targetRow + dr;
-      const c = targetCol + dc;
-      if (r >= 0 && r < 8 && c >= 0 && c < 8 && board[r][c] === knightPiece) return true;
-    }
-
-    // King
-    const kingPiece = byColor === 'w' ? 'K' : 'k';
-    for (let dr = -1; dr <= 1; dr++) {
-      for (let dc = -1; dc <= 1; dc++) {
-        if (dr === 0 && dc === 0) continue;
-        const r = targetRow + dr;
-        const c = targetCol + dc;
-        if (r >= 0 && r < 8 && c >= 0 && c < 8 && board[r][c] === kingPiece) return true;
-      }
-    }
-
-    // Diagonals (Bishop / Queen)
-    const bPiece = byColor === 'w' ? 'B' : 'b';
-    const qPiece = byColor === 'w' ? 'Q' : 'q';
-    for (const [dr, dc] of [[-1,-1],[-1,1],[1,-1],[1,1]]) {
-      let r = targetRow + dr;
-      let c = targetCol + dc;
-      while (r >= 0 && r < 8 && c >= 0 && c < 8) {
-        const p = board[r][c];
-        if (p) {
-          if (p === bPiece || p === qPiece) return true;
-          break;
-        }
-        r += dr;
-        c += dc;
-      }
-    }
-
-    // Orthogonals (Rook / Queen)
-    const rPiece = byColor === 'w' ? 'R' : 'r';
-    for (const [dr, dc] of [[-1,0],[1,0],[0,-1],[0,1]]) {
-      let r = targetRow + dr;
-      let c = targetCol + dc;
-      while (r >= 0 && r < 8 && c >= 0 && c < 8) {
-        const p = board[r][c];
-        if (p) {
-          if (p === rPiece || p === qPiece) return true;
-          break;
-        }
-        r += dr;
-        c += dc;
-      }
-    }
-    return false;
-  }
-
   function isKingInCheck(board, kingColor) {
-    const kingChar = kingColor === 'w' ? 'K' : 'k';
-    const attacker = kingColor === 'w' ? 'b' : 'w';
-    for (let r = 0; r < 8; r++) {
-      for (let c = 0; c < 8; c++) {
-        if (board[r][c] === kingChar) {
-          return isSquareAttacked(board, r, c, attacker);
-        }
-      }
-    }
-    return false;
+    const api = chessApi();
+    return api ? api.isInCheck(board, kingColor) : false;
   }
 
-  function parseFenState(fen) {
-    if (!fen) return null;
-    const parts = fen.trim().split(/\s+/);
-    const rows = (parts[0] || '').split('/');
-    if (rows.length !== 8) return null;
-
-    const board = Array.from({ length: 8 }, () => Array(8).fill(null));
-    for (let r = 0; r < 8; r++) {
-      let c = 0;
-      for (const ch of rows[r]) {
-        if (ch >= '1' && ch <= '8') {
-          c += parseInt(ch, 10);
-        } else {
-          if (c < 8) board[r][c++] = ch;
-        }
-      }
-    }
-
-    return {
-      board,
-      activeColor: parts[1] === 'b' ? 'b' : 'w',
-      castling: parts[2] || '-',
-      ep: parts[3] || '-',
-    };
-  }
-
-  /**
-   * Validate that a UCI move (e.g. "e7e5", "f3e5") is legal for the given FEN's
-   * active color and board geometry, including king-safety verification.
-   */
   function isMoveLegalForFEN(fen, uciMove) {
-    if (!fen || !uciMove || uciMove === '(none)' || uciMove.length < 4) return false;
-    const state = parseFenState(fen);
-    if (!state) return false;
-
-    const { board, activeColor, castling } = state;
-    const fc = uciMove.charCodeAt(0) - 97;
-    const fr = 8 - parseInt(uciMove[1], 10);
-    const tc = uciMove.charCodeAt(2) - 97;
-    const tr = 8 - parseInt(uciMove[3], 10);
-    const promo = uciMove.length >= 5 ? uciMove[4].toLowerCase() : null;
-
-    if (fc < 0 || fc > 7 || fr < 0 || fr > 7 || tc < 0 || tc > 7 || tr < 0 || tr > 7) return false;
-    if (fc === tc && fr === tr) return false;
-
-    const piece = board[fr][fc];
-    if (!piece || !isPieceColor(piece, activeColor)) return false;
-
-    const target = board[tr][tc];
-    if (target && isPieceColor(target, activeColor)) return false;
-
-    const dr = tr - fr;
-    const dc = tc - fc;
-    const absDr = Math.abs(dr);
-    const absDc = Math.abs(dc);
-    const type = piece.toLowerCase();
-
-    let pathClear = true;
-    if (type === 'b' || type === 'r' || type === 'q') {
-      const stepR = Math.sign(dr);
-      const stepC = Math.sign(dc);
-      let r = fr + stepR;
-      let c = fc + stepC;
-      while (r !== tr || c !== tc) {
-        if (board[r][c] !== null) {
-          pathClear = false;
-          break;
-        }
-        r += stepR;
-        c += stepC;
-      }
-      if (!pathClear) return false;
-    }
-
-    let isCastling = false;
-    let isEnPassant = false;
-
-    if (type === 'p') {
-      const dir = activeColor === 'w' ? -1 : 1;
-      const startRow = activeColor === 'w' ? 6 : 1;
-      const promoRow = activeColor === 'w' ? 0 : 7;
-      if (tr === promoRow && (!promo || !'qrbn'.includes(promo))) return false;
-      if (tr !== promoRow && promo) return false;
-
-      if (dc === 0) {
-        if (target !== null) return false;
-        if (dr === dir) {
-          // valid 1-step
-        } else if (dr === 2 * dir && fr === startRow && board[fr + dir][fc] === null) {
-          // valid 2-step
-        } else {
-          return false;
-        }
-      } else if (absDc === 1 && dr === dir) {
-        if (target !== null && !isPieceColor(target, activeColor)) {
-          // normal capture
-        } else if (target === null) {
-          // Allow en passant capture when an enemy pawn sits beside from-square on rank 4/5
-          const epRankRow = activeColor === 'w' ? 3 : 4;
-          const enemyPawn = activeColor === 'w' ? 'p' : 'P';
-          if (fr === epRankRow && board[fr][tc] === enemyPawn) {
-            isEnPassant = true;
-          } else {
-            return false;
-          }
-        } else {
-          return false;
-        }
-      } else {
-        return false;
-      }
-    } else if (type === 'n') {
-      if (!((absDr === 2 && absDc === 1) || (absDr === 1 && absDc === 2))) return false;
-    } else if (type === 'b') {
-      if (absDr !== absDc) return false;
-    } else if (type === 'r') {
-      if (dr !== 0 && dc !== 0) return false;
-    } else if (type === 'q') {
-      if (dr !== 0 && dc !== 0 && absDr !== absDc) return false;
-    } else if (type === 'k') {
-      if (absDr <= 1 && absDc <= 1) {
-        // normal king move
-      } else if (dr === 0 && absDc === 2) {
-        // castling
-        const homeRow = activeColor === 'w' ? 7 : 0;
-        const enemy = activeColor === 'w' ? 'b' : 'w';
-        if (fr !== homeRow || fc !== 4) return false;
-        if (isSquareAttacked(board, fr, fc, enemy)) return false;
-        if (dc === 2) {
-          if (activeColor === 'w' && !castling.includes('K')) return false;
-          if (activeColor === 'b' && !castling.includes('k')) return false;
-          if (board[homeRow][5] !== null || board[homeRow][6] !== null) return false;
-          if (isSquareAttacked(board, homeRow, 5, enemy) || isSquareAttacked(board, homeRow, 6, enemy)) return false;
-        } else {
-          if (activeColor === 'w' && !castling.includes('Q')) return false;
-          if (activeColor === 'b' && !castling.includes('q')) return false;
-          if (board[homeRow][3] !== null || board[homeRow][2] !== null || board[homeRow][1] !== null) return false;
-          if (isSquareAttacked(board, homeRow, 3, enemy) || isSquareAttacked(board, homeRow, 2, enemy)) return false;
-        }
-        isCastling = true;
-      } else {
-        return false;
-      }
-    } else {
-      return false;
-    }
-
-    // Simulate move and ensure own king is not left in check
-    const next = cloneBoard(board);
-    next[tr][tc] = promo ? (activeColor === 'w' ? promo.toUpperCase() : promo.toLowerCase()) : piece;
-    next[fr][fc] = null;
-    if (isEnPassant) {
-      next[fr][tc] = null;
-    }
-    if (isCastling) {
-      const homeRow = activeColor === 'w' ? 7 : 0;
-      if (dc === 2) {
-        next[homeRow][5] = next[homeRow][7];
-        next[homeRow][7] = null;
-      } else {
-        next[homeRow][3] = next[homeRow][0];
-        next[homeRow][0] = null;
-      }
-    }
-
-    return !isKingInCheck(next, activeColor);
+    const api = chessApi();
+    if (api) return api.isLegalMove(fen, uciMove);
+    return !!(fen && uciMove && uciMove !== '(none)' && uciMove.length >= 4);
   }
 
   const SAN_TOKEN_RE = /^(?:O-O(?:-O)?|0-0(?:-0)?|[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?[+#!?]*)$/;
@@ -1144,18 +911,32 @@
     }, getWatchdogTimeout());
   }
 
-  // myMovesOnly: when true, only analyze and draw arrows while it is the user's
-  //   own turn. Stops the engine from suggesting the opponent's best moves.
   let myMovesOnly = true;
-  // Cache of the most recent engine PV lines for the current lastFEN so visual
-  // orientation flips can redraw arrows without waiting for a fresh analysis.
   let lastLines = null;
-  // Monotonic request ID to invalidate stale/superseded engine results.
   let activeRequestId = 0;
+  let engineState = 'initializing';
+  let observedBoardEl = null;
+  let boardObserver = null;
+  let shadowBoardObserver = null;
 
-  /**
-   * Compare piece placement AND side-to-move of two FEN strings.
-   */
+  function updateEngineCenterState(state, detail = null) {
+    engineState = state;
+    const ui = window.__chessAssistantUI;
+    if (!ui || !ui.shadowRoot) return;
+    const stateLabel = ui.shadowRoot.getElementById('ca-engine-state-label');
+    if (stateLabel) {
+      const names = {
+        initializing: 'Initializing…',
+        ready: 'Ready',
+        analyzing: 'Analyzing',
+        paused: 'Paused (Manual)',
+        stopped: 'Stopped',
+        error: 'Error',
+      };
+      stateLabel.textContent = detail ? `${names[state] || state} · ${detail}` : (names[state] || state);
+    }
+  }
+
   function fenPositionKey(fen) {
     if (!fen) return '';
     const parts = fen.trim().split(/\s+/);
@@ -1165,9 +946,6 @@
   let lastEffectiveColor = null;
   let lastEffectiveOrientation = null;
 
-  /**
-   * Process a newly detected position or orientation/color state change.
-   */
   function processNewPosition(fen) {
     const curPlayerColor = detectPlayerColor();
     const curOrientation = resolveBoardOrientation();
@@ -1183,11 +961,11 @@
 
     if (posChanged) {
       lastLines = null;
-      console.log('[Chess Assistant] New position detected:', fen);
-      analyzeCurrentPosition();
+      console.log('[Chessio] New position detected:', fen);
+      analyzeCurrentPosition(false);
     } else if (colorChanged) {
-      console.log('[Chess Assistant] Auto player color updated:', curPlayerColor);
-      analyzeCurrentPosition();
+      console.log('[Chessio] Auto player color updated:', curPlayerColor);
+      analyzeCurrentPosition(false);
     } else if (orientChanged && window.__chessAssistantUI) {
       window.__chessAssistantUI.updateBoard(fen, curOrientation);
       if (lastLines) {
@@ -1196,49 +974,59 @@
     }
   }
 
-  /**
-   * Render the current position (lastFEN) using strictly separated state:
-   *   - playerColor: user identity ('white' | 'black')
-   *   - boardOrientation: visual board rotation ('white' | 'black')
-   *   - sideToMove: derived from FEN active-color ('white' | 'black')
-   *   - isMyTurn: sideToMove === playerColor
-   */
-  function analyzeCurrentPosition() {
+  function analyzeCurrentPosition(forceRun = false) {
     const fen = lastFEN;
     if (!fen || !window.__chessAssistantUI) return;
 
     const ui = window.__chessAssistantUI;
+    const settings = getSettings();
     const playerColor = detectPlayerColor();
     const boardOrientation = resolveBoardOrientation();
+    const multiPV = settings.multiPV || 3;
+    const hashMB = settings.hashMB || 16;
+    const autoAnalysis = settings.autoAnalysis !== false;
+    const eloLabel = engineElo >= 3600 ? 'Max' : String(engineElo);
+
     lastEffectiveColor = playerColor;
     lastEffectiveOrientation = boardOrientation;
 
-    // Visual board orientation is strictly independent of playerColor.
     ui.updateBoard(fen, boardOrientation);
 
-    // Side-to-move comes exclusively from the current chess position FEN.
     const sideToMove = fen.split(' ')[1] === 'b' ? 'black' : 'white';
     const isMyTurn = sideToMove === playerColor;
 
-    // Invalidate any prior in-flight engine search before issuing/suppressing.
     activeRequestId++;
 
-    if (myMovesOnly && !isMyTurn) {
+    if (myMovesOnly && !isMyTurn && !forceRun) {
       clearTimeout(analysisWatchdog);
       lastLines = null;
       chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
       ui.updateArrows([], boardOrientation);
-      ui.updatePVLines([]);
-      ui.setStatus("Opponent's turn — waiting", false);
+      ui.updatePVLines([], fen);
+      ui.setStatus(`Waiting (opponent turn) · MPV ${multiPV}`, 'idle');
+      updateEngineCenterState('ready', 'Opponent turn');
       showPVMessage(ui.shadowRoot, 'Opponent to move…');
       setBestMoveSummary(ui.shadowRoot, { evalText: '—', moveText: 'Opponent turn', depthText: 'WAIT', tone: 'neutral' });
       return;
     }
 
-    // Never leave an old position's arrows or best move displayed while analyzing
+    if (!autoAnalysis && !forceRun) {
+      clearTimeout(analysisWatchdog);
+      lastLines = null;
+      chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
+      ui.updateArrows([], boardOrientation);
+      ui.updatePVLines([], fen);
+      ui.setStatus(`Paused (Manual) · MPV ${multiPV} · ${eloLabel}`, 'paused');
+      updateEngineCenterState('paused');
+      showPVMessage(ui.shadowRoot, 'Manual mode — click Analyze (▶)');
+      setBestMoveSummary(ui.shadowRoot, { evalText: '—', moveText: 'Paused', depthText: `D${analysisDepth}`, tone: 'neutral' });
+      return;
+    }
+
     lastLines = null;
     ui.updateArrows([], boardOrientation);
-    ui.setStatus('Analyzing...', true);
+    ui.setStatus(`Analyzing D${analysisDepth} · MPV ${multiPV} · ${eloLabel}`, 'active');
+    updateEngineCenterState('analyzing', `D${analysisDepth}`);
     showPVMessage(ui.shadowRoot, 'Analyzing position...');
     setBestMoveSummary(ui.shadowRoot, { evalText: '…', moveText: 'Calculating', depthText: `D${analysisDepth}`, tone: 'neutral' });
 
@@ -1248,9 +1036,22 @@
       fen: fen,
       depth: analysisDepth,
       elo: engineElo,
+      multiPV,
+      hashMB,
       requestId: reqId,
     });
     armWatchdog(fen);
+  }
+
+  function stopCurrentAnalysis() {
+    clearTimeout(analysisWatchdog);
+    activeRequestId++;
+    chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
+    const ui = window.__chessAssistantUI;
+    if (ui) {
+      ui.setStatus('Stopped by user', 'idle');
+      updateEngineCenterState('stopped');
+    }
   }
 
   /**
@@ -1277,17 +1078,27 @@
     if (pollingInterval) return;
 
     pollingInterval = setInterval(() => {
+      if (observedBoardEl && !observedBoardEl.isConnected) {
+        console.log('[Chessio] Board replaced in SPA navigation; re-attaching observer...');
+        if (boardObserver) { boardObserver.disconnect(); boardObserver = null; }
+        if (shadowBoardObserver) { shadowBoardObserver.disconnect(); shadowBoardObserver = null; }
+        observedBoardEl = null;
+        lastFEN = null;
+        prevBoardGrid = null;
+        lastLines = null;
+        activeRequestId++;
+        startObserver();
+        return;
+      }
+
       const fen = extractFEN();
       if (!fen) return;
       processNewPosition(fen);
-    }, 1500); // Check every 1.5 seconds
+    }, 1500);
 
-    console.log('[Chess Assistant] Polling fallback started (1.5s interval).');
+    console.log('[Chessio] Polling fallback started (1.5s interval).');
   }
 
-  /**
-   * Start observing the chess board DOM for changes.
-   */
   function startObserver() {
     const site = detectSite();
     if (!site) return;
@@ -1297,50 +1108,43 @@
 
     const boardEl = document.querySelector(boardSelector);
     if (!boardEl) {
-      // Board not loaded yet — retry after a short delay
-      console.log('[Chess Assistant] Board not found, retrying in 2s...');
       setTimeout(startObserver, 2000);
       return;
     }
 
-    console.log(`[Chess Assistant] Board found on ${site}. Starting observer.`);
+    if (observedBoardEl === boardEl && boardObserver) return;
+    if (boardObserver) boardObserver.disconnect();
+    if (shadowBoardObserver) shadowBoardObserver.disconnect();
+    observedBoardEl = boardEl;
+
+    console.log(`[Chessio] Board found on ${site}. Starting observer.`);
 
     const observerCallback = (mutations) => {
-      // Filter for relevant changes (piece movements, additions, removals)
       const hasRelevantChange = mutations.some(
         (m) =>
           m.type === 'childList' ||
           (m.type === 'attributes' &&
-            (m.attributeName === 'class' || m.attributeName === 'style'))
+            (m.attributeName === 'class' || m.attributeName === 'style' || m.attributeName === 'transform'))
       );
-
-      if (hasRelevantChange) {
-        onBoardChange();
-      }
+      if (hasRelevantChange) onBoardChange();
     };
 
     const observerConfig = {
-      childList: true,      // Watch for pieces being added/removed
-      subtree: true,        // Watch nested elements too
-      attributes: true,     // Watch for class/style changes (piece movements)
+      childList: true,
+      subtree: true,
+      attributes: true,
       attributeFilter: ['class', 'style', 'transform'],
     };
 
-    // Observe the board element itself (light DOM children)
-    const observer = new MutationObserver(observerCallback);
-    observer.observe(boardEl, observerConfig);
+    boardObserver = new MutationObserver(observerCallback);
+    boardObserver.observe(boardEl, observerConfig);
 
-    // Also observe the shadow root if it exists (shadow DOM children)
     if (site === 'chesscom' && boardEl.shadowRoot) {
-      const shadowObserver = new MutationObserver(observerCallback);
-      shadowObserver.observe(boardEl.shadowRoot, observerConfig);
-      console.log('[Chess Assistant] Also observing shadow root.');
+      shadowBoardObserver = new MutationObserver(observerCallback);
+      shadowBoardObserver.observe(boardEl.shadowRoot, observerConfig);
     }
 
-    // Also do an initial extraction
     onBoardChange();
-
-    // Start polling as a safety net for missed mutations (e.g., opponent moves)
     startPolling();
   }
 
@@ -1375,6 +1179,9 @@
       blur: 20,
       elo: 3600,
       depth: 18,
+      multiPV: 3,
+      hashMB: 16,
+      autoAnalysis: true,
       myMovesOnly: true,
       playerColor: 'auto',
       boardOrientation: 'auto',
@@ -1387,6 +1194,8 @@
         flipBoard: 'Alt+F',
         minimizePanel: 'Alt+M',
         pinPanel: 'Alt+P',
+        analyzeNow: 'Alt+A',
+        stopAnalysis: 'Alt+S',
       },
     };
   }
@@ -1862,8 +1671,26 @@
     bestDepth.id = 'ca-best-depth';
     bestDepth.textContent = 'D18';
 
+    const analyzeBtn = document.createElement('button');
+    analyzeBtn.className = 'ca-btn';
+    analyzeBtn.id = 'ca-analyze-btn';
+    analyzeBtn.title = 'Analyze position (Alt+A)';
+    analyzeBtn.appendChild(createSvgIcon(['M5 3.5l8 4.5-8 4.5z']));
+
+    const stopBtn = document.createElement('button');
+    stopBtn.className = 'ca-btn';
+    stopBtn.id = 'ca-stop-btn';
+    stopBtn.title = 'Stop analysis (Alt+S)';
+    stopBtn.appendChild(createSvgIcon(['M4.5 4.5h7v7h-7z']));
+
+    const bestActions = document.createElement('div');
+    bestActions.className = 'ca-toolbar-group';
+    bestActions.appendChild(bestDepth);
+    bestActions.appendChild(analyzeBtn);
+    bestActions.appendChild(stopBtn);
+
     bestCard.appendChild(bestLeft);
-    bestCard.appendChild(bestDepth);
+    bestCard.appendChild(bestActions);
 
     const pvLinesEl = document.createElement('div');
     pvLinesEl.className = 'ca-pv-lines';
@@ -1934,8 +1761,8 @@
       updateBoard: (fen, playerColor) => updateMiniBoard(shadowRoot, fen, playerColor),
       updateEval: (score) => updateEvalBar(shadowRoot, score),
       updateArrows: (lines, playerColor) => updateArrows(shadowRoot, lines, playerColor),
-      updatePVLines: (lines) => updatePVLines(shadowRoot, lines),
-      setStatus: (text, isActive) => setStatus(shadowRoot, text, isActive),
+      updatePVLines: (lines, fen = lastFEN) => updatePVLines(shadowRoot, lines, fen),
+      setStatus: (text, stateOrActive) => setStatus(shadowRoot, text, stateOrActive),
       toggle: () => toggleUI(container),
       setDepth: (d) => { analysisDepth = d; },
       setElo: (e) => { engineElo = e; },
@@ -2087,11 +1914,13 @@
     const squareSize = 280 / 8; // 35px per square
     const isFlipped  = playerColor === 'black';
 
-    // Arrow visual styles for top 3 lines (smoked-glass palette)
+    // Arrow visual styles for up to 5 MultiPV lines (smoked-glass palette)
     const arrowStyles = [
       { color: '#4ade80', shaft: 5.5, headSize: 13, opacity: 0.94 }, // #1 best
       { color: '#eab308', shaft: 3.5, headSize: 10, opacity: 0.80 }, // #2
       { color: '#fb923c', shaft: 2.5, headSize:  8, opacity: 0.65 }, // #3
+      { color: '#60a5fa', shaft: 2.2, headSize:  7, opacity: 0.55 }, // #4
+      { color: '#c084fc', shaft: 2.0, headSize: 6.5, opacity: 0.50 }, // #5
     ];
 
     /**
@@ -2168,7 +1997,7 @@
       svg.appendChild(head);
     }
 
-    for (let i = 0; i < Math.min(lines.length, 3); i++) {
+    for (let i = 0; i < Math.min(lines.length, arrowStyles.length); i++) {
       const line = lines[i];
       if (!line.pv || line.pv.length === 0) continue;
 
@@ -2251,18 +2080,28 @@
   /**
    * Update the PV lines display in the footer.
    */
-  function updatePVLines(shadowRoot, lines) {
+  function formatMoveLabel(fen, uciMove) {
+    const api = chessApi();
+    if (api && fen && uciMove) {
+      return api.moveToSAN(fen, uciMove) || uciMove;
+    }
+    return uciMove || '—';
+  }
+
+  function updatePVLines(shadowRoot, lines, fen = lastFEN) {
     const pvContainer = shadowRoot.getElementById('ca-pv-lines');
     if (!pvContainer) return;
 
-    const rankColors = ['#4ade80', '#eab308', '#fb923c'];
+    const rankColors = ['#4ade80', '#eab308', '#fb923c', '#60a5fa', '#c084fc'];
+    const api = chessApi();
 
     pvContainer.textContent = '';
 
     if (lines && lines.length > 0) {
       const top = lines[0];
       const topMeta = formatScoreMeta(top.score);
-      const topMove = (top.pv && top.pv[0]) ? top.pv[0] : '—';
+      const rawTopMove = (top.pv && top.pv[0]) ? top.pv[0] : '—';
+      const topMove = rawTopMove !== '—' ? formatMoveLabel(fen, rawTopMove) : '—';
       const topDepth = top.depth != null ? `D${top.depth}` : `D${analysisDepth}`;
       setBestMoveSummary(shadowRoot, {
         evalText: topMeta.text,
@@ -2272,7 +2111,8 @@
       });
     }
 
-    for (let i = 0; i < Math.min(lines.length, 3); i++) {
+    const maxShow = Math.min(lines.length, 5);
+    for (let i = 0; i < maxShow; i++) {
       const line = lines[i];
       const pvEl = document.createElement('div');
       pvEl.className = 'ca-pv-line';
@@ -2282,11 +2122,12 @@
       if (scoreMeta.tone === 'pos') scoreClass += ' ca-score-pos';
       else if (scoreMeta.tone === 'neg') scoreClass += ' ca-score-neg';
 
-      const movesText = (line.pv || []).slice(0, 5).join(' ');
+      const rawMoves = (line.pv || []).slice(0, 5);
+      const movesText = (api && fen) ? api.pvToSAN(fen, rawMoves).join(' ') : rawMoves.join(' ');
 
       const rankSpan = document.createElement('span');
       rankSpan.className = 'ca-pv-rank';
-      rankSpan.style.color = rankColors[i];
+      rankSpan.style.color = rankColors[i] || '#9ca3af';
       rankSpan.textContent = String(i + 1);
 
       const scoreSpan = document.createElement('span');
@@ -2306,15 +2147,20 @@
 
   /**
    * Update the status indicator.
+   * stateOrActive: boolean | 'active' | 'idle' | 'paused' | 'error'
    */
-  function setStatus(shadowRoot, text, isActive = true) {
+  function setStatus(shadowRoot, text, stateOrActive = true) {
     const statusEl = shadowRoot.getElementById('ca-status');
     if (!statusEl) return;
 
     statusEl.textContent = '';
 
     const dot = document.createElement('span');
-    dot.className = `ca-status-dot${isActive ? ' ca-active' : ''}`;
+    let dotMod = '';
+    if (stateOrActive === true || stateOrActive === 'active') dotMod = ' ca-active';
+    else if (stateOrActive === 'paused') dotMod = ' ca-paused';
+    else if (stateOrActive === 'error') dotMod = ' ca-error';
+    dot.className = `ca-status-dot${dotMod}`;
 
     const textSpan = document.createElement('span');
     textSpan.className = 'ca-status-text';
@@ -2345,6 +2191,128 @@
     const drawer = document.createElement('div');
     drawer.className = 'ca-settings-drawer';
     drawer.id = 'ca-settings-drawer';
+
+    // Tab Switcher: Engine Center | Panel Settings
+    const tabs = document.createElement('div');
+    tabs.className = 'ca-drawer-tabs';
+    for (const t of [
+      { id: 'engine', label: 'Engine Center' },
+      { id: 'panel', label: 'Appearance & Panel' },
+    ]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `ca-drawer-tab${t.id === 'engine' ? ' ca-active' : ''}`;
+      btn.dataset.drawerTab = t.id;
+      btn.textContent = t.label;
+      tabs.appendChild(btn);
+    }
+    drawer.appendChild(tabs);
+
+    // ── Pane 1: Engine Center ─────────────────────────────────────────────
+    const enginePane = document.createElement('div');
+    enginePane.className = 'ca-drawer-pane ca-active';
+    enginePane.dataset.drawerPane = 'engine';
+
+    const statusSec = document.createElement('div');
+    statusSec.className = 'ca-setting-section';
+    const statusTitle = document.createElement('div');
+    statusTitle.className = 'ca-setting-title';
+    statusTitle.textContent = 'Stockfish 18 Engine';
+    const statusRow = document.createElement('div');
+    statusRow.className = 'ca-setting-row';
+    const stateLabel = document.createElement('span');
+    stateLabel.id = 'ca-engine-state-label';
+    stateLabel.textContent = 'Initializing…';
+    const actionPills = document.createElement('div');
+    actionPills.className = 'ca-pill-group';
+    const runBtn = document.createElement('button');
+    runBtn.className = 'ca-pill';
+    runBtn.id = 'ca-ec-run';
+    runBtn.textContent = 'Analyze';
+    const haltBtn = document.createElement('button');
+    haltBtn.className = 'ca-pill';
+    haltBtn.id = 'ca-ec-stop';
+    haltBtn.textContent = 'Stop';
+    const restartBtn = document.createElement('button');
+    restartBtn.className = 'ca-pill';
+    restartBtn.id = 'ca-ec-restart';
+    restartBtn.textContent = 'Restart';
+    actionPills.appendChild(runBtn);
+    actionPills.appendChild(haltBtn);
+    actionPills.appendChild(restartBtn);
+    statusRow.appendChild(stateLabel);
+    statusRow.appendChild(actionPills);
+    statusSec.appendChild(statusTitle);
+    statusSec.appendChild(statusRow);
+
+    const modeSec = document.createElement('div');
+    modeSec.className = 'ca-setting-section';
+    const modeRow = document.createElement('div');
+    modeRow.className = 'ca-setting-row';
+    const modeLbl = document.createElement('span');
+    modeLbl.textContent = 'Trigger';
+    const autoPills = document.createElement('div');
+    autoPills.className = 'ca-pill-group';
+    for (const m of [
+      { id: 'auto', label: 'Automatic' },
+      { id: 'manual', label: 'Manual' },
+    ]) {
+      const p = document.createElement('button');
+      p.className = 'ca-pill';
+      p.dataset.settingAutoAnalysis = m.id;
+      p.textContent = m.label;
+      autoPills.appendChild(p);
+    }
+    modeRow.appendChild(modeLbl);
+    modeRow.appendChild(autoPills);
+    modeSec.appendChild(modeRow);
+
+    const mpvRow = document.createElement('div');
+    mpvRow.className = 'ca-setting-row';
+    const mpvLbl = document.createElement('span');
+    mpvLbl.textContent = 'Lines (MultiPV)';
+    const mpvPills = document.createElement('div');
+    mpvPills.className = 'ca-pill-group';
+    for (const n of [1, 2, 3, 4, 5]) {
+      const p = document.createElement('button');
+      p.className = 'ca-pill';
+      p.dataset.settingMultipv = String(n);
+      p.textContent = String(n);
+      mpvPills.appendChild(p);
+    }
+    mpvRow.appendChild(mpvLbl);
+    mpvRow.appendChild(mpvPills);
+    modeSec.appendChild(mpvRow);
+
+    const hashRow = document.createElement('div');
+    hashRow.className = 'ca-setting-row';
+    const hashLbl = document.createElement('span');
+    hashLbl.textContent = 'Hash Table';
+    const hashPills = document.createElement('div');
+    hashPills.className = 'ca-pill-group';
+    for (const mb of [16, 32, 64]) {
+      const p = document.createElement('button');
+      p.className = 'ca-pill';
+      p.dataset.settingHash = String(mb);
+      p.textContent = `${mb}M`;
+      hashPills.appendChild(p);
+    }
+    hashRow.appendChild(hashLbl);
+    hashRow.appendChild(hashPills);
+    modeSec.appendChild(hashRow);
+
+    const strengthNote = document.createElement('div');
+    strengthNote.className = 'ca-setting-note';
+    strengthNote.textContent = 'Elo dropdown uses Stockfish Skill Level + depth/time limits (approximate strength, not calibrated Human Mode). Eval bar shows White-positive pawns (+ White, - Black).';
+
+    enginePane.appendChild(statusSec);
+    enginePane.appendChild(modeSec);
+    enginePane.appendChild(strengthNote);
+
+    // ── Pane 2: Panel Settings (Milestone 2) ──────────────────────────────
+    const panelPane = document.createElement('div');
+    panelPane.className = 'ca-drawer-pane';
+    panelPane.dataset.drawerPane = 'panel';
 
     // 1. Layout & Docking
     const layoutSec = document.createElement('div');
@@ -2509,6 +2477,8 @@
       { key: 'flipBoard', label: 'Flip Board' },
       { key: 'minimizePanel', label: 'Minimize' },
       { key: 'pinPanel', label: 'Pin Panel' },
+      { key: 'analyzeNow', label: 'Analyze Now' },
+      { key: 'stopAnalysis', label: 'Stop Analysis' },
     ];
     for (const def of shortcutDefs) {
       const row = document.createElement('div');
@@ -2532,12 +2502,15 @@
     resetBtn.textContent = 'Reset Defaults';
     resetRow.appendChild(resetBtn);
 
-    drawer.appendChild(layoutSec);
-    drawer.appendChild(themeSec);
-    drawer.appendChild(glassSec);
-    drawer.appendChild(audioSec);
-    drawer.appendChild(keySec);
-    drawer.appendChild(resetRow);
+    panelPane.appendChild(layoutSec);
+    panelPane.appendChild(themeSec);
+    panelPane.appendChild(glassSec);
+    panelPane.appendChild(audioSec);
+    panelPane.appendChild(keySec);
+    panelPane.appendChild(resetRow);
+
+    drawer.appendChild(enginePane);
+    drawer.appendChild(panelPane);
     return drawer;
   }
 
@@ -2575,6 +2548,19 @@
     const activePlayerColor = settings.playerColor || 'auto';
     shadowRoot.querySelectorAll('[data-player-color]').forEach((el) => {
       el.classList.toggle('ca-active', el.dataset.playerColor === activePlayerColor);
+    });
+
+    const autoMode = settings.autoAnalysis !== false ? 'auto' : 'manual';
+    shadowRoot.querySelectorAll('[data-setting-auto-analysis]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingAutoAnalysis === autoMode);
+    });
+    const curMpv = String(settings.multiPV || 3);
+    shadowRoot.querySelectorAll('[data-setting-multipv]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingMultipv === curMpv);
+    });
+    const curHash = String(settings.hashMB || 16);
+    shadowRoot.querySelectorAll('[data-setting-hash]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingHash === curHash);
     });
 
     shadowRoot.querySelectorAll('[data-shortcut-action]').forEach((btn) => {
@@ -2719,6 +2705,63 @@
       });
     }
 
+    // Analyze / Stop controls in Best Move card & Engine Center
+    const analyzeBtn = shadowRoot.getElementById('ca-analyze-btn');
+    if (analyzeBtn) analyzeBtn.addEventListener('click', () => analyzeCurrentPosition(true));
+    const stopBtn = shadowRoot.getElementById('ca-stop-btn');
+    if (stopBtn) stopBtn.addEventListener('click', () => stopCurrentAnalysis());
+
+    const ecRunBtn = shadowRoot.getElementById('ca-ec-run');
+    if (ecRunBtn) ecRunBtn.addEventListener('click', () => analyzeCurrentPosition(true));
+    const ecStopBtn = shadowRoot.getElementById('ca-ec-stop');
+    if (ecStopBtn) ecStopBtn.addEventListener('click', () => stopCurrentAnalysis());
+    const ecRestartBtn = shadowRoot.getElementById('ca-ec-restart');
+    if (ecRestartBtn) {
+      ecRestartBtn.addEventListener('click', () => {
+        updateEngineCenterState('initializing');
+        window.__chessAssistantUI.setStatus('Restarting engine…', 'paused');
+        chrome.runtime.sendMessage({ type: 'RESTART_ENGINE' }).catch(() => {});
+      });
+    }
+
+    // Drawer tab switching
+    shadowRoot.querySelectorAll('[data-drawer-tab]').forEach((tab) => {
+      tab.addEventListener('click', () => {
+        const target = tab.dataset.drawerTab;
+        shadowRoot.querySelectorAll('[data-drawer-tab]').forEach((t) => {
+          t.classList.toggle('ca-active', t.dataset.drawerTab === target);
+        });
+        shadowRoot.querySelectorAll('[data-drawer-pane]').forEach((p) => {
+          p.classList.toggle('ca-active', p.dataset.drawerPane === target);
+        });
+      });
+    });
+
+    // Engine Center settings pills
+    shadowRoot.querySelectorAll('[data-setting-auto-analysis]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const isAuto = btn.dataset.settingAutoAnalysis === 'auto';
+        syncAndApply({ autoAnalysis: isAuto }, isAuto ? 'Auto analysis' : 'Manual analysis', true);
+        analyzeCurrentPosition(false);
+      });
+    });
+
+    shadowRoot.querySelectorAll('[data-setting-multipv]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const multiPV = parseInt(btn.dataset.settingMultipv, 10);
+        syncAndApply({ multiPV }, `MultiPV: ${multiPV}`, true);
+        analyzeCurrentPosition(false);
+      });
+    });
+
+    shadowRoot.querySelectorAll('[data-setting-hash]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const hashMB = parseInt(btn.dataset.settingHash, 10);
+        syncAndApply({ hashMB }, `Hash: ${hashMB} MB`, true);
+        analyzeCurrentPosition(false);
+      });
+    });
+
     // ── Settings Drawer Handlers ───────────────────────────────────────────
     shadowRoot.querySelectorAll('[data-setting-layout]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -2854,6 +2897,8 @@
           flipBoard: doFlip,
           minimizePanel: toggleMinimizeState,
           pinPanel: togglePinState,
+          analyzeNow: () => analyzeCurrentPosition(true),
+          stopAnalysis: () => stopCurrentAnalysis(),
         }
       );
     }
@@ -2967,9 +3012,21 @@
 
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.type === 'ENGINE_READY' && window.__chessAssistantUI) {
-      // Engine has initialized — update status from "Initializing engine..."
-      window.__chessAssistantUI.setStatus('Engine ready', true);
+      const s = getSettings();
+      const eloLabel = engineElo >= 3600 ? 'Max' : String(engineElo);
+      updateEngineCenterState('ready');
+      window.__chessAssistantUI.setStatus(`Engine ready · MPV ${s.multiPV || 3} · ${eloLabel}`, 'active');
       soundApi.playCue('ready');
+      if (lastFEN && s.autoAnalysis !== false) {
+        analyzeCurrentPosition(false);
+      }
+    }
+
+    if (message.type === 'ENGINE_ERROR' && window.__chessAssistantUI) {
+      clearTimeout(analysisWatchdog);
+      const errMsg = (message.data && message.data.message) || 'Engine error';
+      updateEngineCenterState('error', errMsg);
+      window.__chessAssistantUI.setStatus(`Error: ${errMsg}`, 'error');
     }
 
     if (message.type === 'ENGINE_RESULT' && window.__chessAssistantUI) {
@@ -3047,12 +3104,16 @@
       }
 
       if (displayLines) {
-        ui.updatePVLines(displayLines);
+        ui.updatePVLines(displayLines, currentFen);
       }
 
       const depth = displayLines?.[0]?.depth;
-      const depthStr = depth != null ? `Depth ${depth}` : 'Complete';
-      ui.setStatus(`${depthStr} — ${effectiveBestMove}`, true);
+      const depthStr = depth != null ? `D${depth}` : 'Complete';
+      const settings = getSettings();
+      const eloLabel = engineElo >= 3600 ? 'Max' : String(engineElo);
+      const sanBest = formatMoveLabel(currentFen, effectiveBestMove);
+      updateEngineCenterState('ready', `${depthStr} · ${sanBest}`);
+      ui.setStatus(`${depthStr} · MPV ${settings.multiPV || 3} · ${eloLabel} — ${sanBest}`, 'active');
       soundApi.playCue('result');
     }
 
@@ -3076,7 +3137,7 @@
       if (progData.score || progData.pv) {
         const validProgMove = progData.pv && progData.pv[0] && (!lastFEN || isMoveLegalForFEN(lastFEN, progData.pv[0]));
         const meta = formatScoreMeta(progData.score);
-        const moveText = validProgMove ? progData.pv[0] : 'Calculating';
+        const moveText = validProgMove ? formatMoveLabel(lastFEN, progData.pv[0]) : 'Calculating';
         setBestMoveSummary(ui.shadowRoot, {
           evalText: meta.text,
           moveText,
@@ -3084,7 +3145,8 @@
           tone: meta.tone,
         });
       }
-      ui.setStatus(`Analyzing... depth ${progData.depth || '?'}`, true);
+      updateEngineCenterState('analyzing', `D${progData.depth || '?'}`);
+      ui.setStatus(`Analyzing D${progData.depth || '?'}/${analysisDepth}…`, 'active');
     }
 
     if (message.type === 'TOGGLE_UI' && window.__chessAssistantUI) {

@@ -24,6 +24,7 @@
       ],
       "js": [
         "src/core/namespace.js",
+        "src/core/chess-rules.js",
         "src/core/storage.js",
         "src/core/sound.js",
         "src/ui/shortcuts.js",

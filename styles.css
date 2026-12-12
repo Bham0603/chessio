@@ -814,6 +814,14 @@
   animation: ca-pulse 2s infinite;
 }
 
+.ca-status-dot.ca-paused {
+  background: var(--ca-accent-amber);
+}
+
+.ca-status-dot.ca-error {
+  background: var(--ca-accent-red);
+}
+
 @keyframes ca-pulse {
   0%, 100% {
     opacity: 1;
@@ -852,6 +860,50 @@
 
 .ca-settings-drawer.ca-open {
   display: flex;
+}
+
+.ca-drawer-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 2px;
+  border-radius: var(--ca-radius-sm);
+  background: var(--ca-bg-elevated);
+  border: 1px solid var(--ca-border-subtle);
+}
+
+.ca-drawer-tab {
+  flex: 1;
+  padding: 4px 8px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ca-text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  font-family: var(--ca-font-sans);
+  cursor: pointer;
+  transition: background var(--ca-transition), color var(--ca-transition);
+}
+
+.ca-drawer-tab.ca-active {
+  background: var(--ca-bg-hover);
+  color: var(--ca-text-primary);
+}
+
+.ca-drawer-pane {
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ca-drawer-pane.ca-active {
+  display: flex;
+}
+
+.ca-setting-note {
+  font-size: 10px;
+  line-height: 1.35;
+  color: var(--ca-text-muted);
 }
 
 .ca-setting-section {
