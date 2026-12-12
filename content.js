@@ -889,6 +889,8 @@
     return 7000 + (d - 18) * 2000;
   }
 
+  let lastAnalyzeRequest = null;
+
   function armWatchdog(fen, isRetry) {
     clearTimeout(analysisWatchdog);
     if (!isRetry) watchdogRetries = 0; // fresh search (or live progress) resets
@@ -903,9 +905,18 @@
       watchdogRetries++;
       if (ui) ui.setStatus('Engine slow — retrying…', true);
       console.warn(`[Chess Assistant] Engine silent — retry ${watchdogRetries}/${MAX_WATCHDOG_RETRIES}`);
+      const retryReq = lastAnalyzeRequest && lastAnalyzeRequest.fen === fen
+        ? lastAnalyzeRequest
+        : { depth: analysisDepth, elo: engineElo };
       chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId });
       chrome.runtime.sendMessage({
-        type: 'ANALYZE_FEN', fen, depth: analysisDepth, elo: engineElo, requestId: activeRequestId,
+        type: 'ANALYZE_FEN',
+        fen,
+        depth: retryReq.depth,
+        elo: retryReq.elo,
+        multiPV: retryReq.multiPV,
+        hashMB: retryReq.hashMB,
+        requestId: activeRequestId,
       });
       armWatchdog(fen, true); // keep watching, preserving the retry count
     }, getWatchdogTimeout());
@@ -982,10 +993,22 @@
     const settings = getSettings();
     const playerColor = detectPlayerColor();
     const boardOrientation = resolveBoardOrientation();
-    const multiPV = settings.multiPV || 3;
+    const isHumanMode = (settings.engineMode || 'engine') === 'human' && !!humanApi();
+    const hApi = humanApi();
+    const skillProfile = isHumanMode ? hApi.getSkillProfile(settings.humanSkill, settings.humanCustomRating) : null;
+    const styleProfile = isHumanMode ? hApi.getStyleProfile(settings.humanStyle) : null;
+    const multiPV = isHumanMode ? Math.max(5, settings.multiPV || 3) : (settings.multiPV || 3);
     const hashMB = settings.hashMB || 16;
     const autoAnalysis = settings.autoAnalysis !== false;
+    const effectiveDepth = isHumanMode ? Math.min(analysisDepth, skillProfile.depthCap) : analysisDepth;
+    const effectiveElo = isHumanMode ? 3600 : engineElo;
     const eloLabel = engineElo >= 3600 ? 'Max' : String(engineElo);
+    const modeLabel = isHumanMode ? `Human (${skillProfile.label} · ${styleProfile.label})` : `${eloLabel}`;
+
+    const bestLabelEl = ui.shadowRoot ? ui.shadowRoot.getElementById('ca-best-label') : null;
+    if (bestLabelEl) {
+      bestLabelEl.textContent = isHumanMode ? 'Human Move' : 'Best Move';
+    }
 
     lastEffectiveColor = playerColor;
     lastEffectiveOrientation = boardOrientation;
@@ -1000,10 +1023,11 @@
     if (myMovesOnly && !isMyTurn && !forceRun) {
       clearTimeout(analysisWatchdog);
       lastLines = null;
+      lastAnalyzeRequest = null;
       chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
       ui.updateArrows([], boardOrientation);
       ui.updatePVLines([], fen);
-      ui.setStatus(`Waiting (opponent turn) · MPV ${multiPV}`, 'idle');
+      ui.setStatus(`Waiting (opponent turn) · ${isHumanMode ? modeLabel : `MPV ${multiPV}`}`, 'idle');
       updateEngineCenterState('ready', 'Opponent turn');
       showPVMessage(ui.shadowRoot, 'Opponent to move…');
       setBestMoveSummary(ui.shadowRoot, { evalText: '—', moveText: 'Opponent turn', depthText: 'WAIT', tone: 'neutral' });
@@ -1013,29 +1037,47 @@
     if (!autoAnalysis && !forceRun) {
       clearTimeout(analysisWatchdog);
       lastLines = null;
+      lastAnalyzeRequest = null;
       chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
       ui.updateArrows([], boardOrientation);
       ui.updatePVLines([], fen);
-      ui.setStatus(`Paused (Manual) · MPV ${multiPV} · ${eloLabel}`, 'paused');
+      ui.setStatus(`Paused (Manual) · ${isHumanMode ? modeLabel : `MPV ${multiPV} · ${eloLabel}`}`, 'paused');
       updateEngineCenterState('paused');
       showPVMessage(ui.shadowRoot, 'Manual mode — click Analyze (▶)');
-      setBestMoveSummary(ui.shadowRoot, { evalText: '—', moveText: 'Paused', depthText: `D${analysisDepth}`, tone: 'neutral' });
+      setBestMoveSummary(ui.shadowRoot, { evalText: '—', moveText: 'Paused', depthText: `D${effectiveDepth}`, tone: 'neutral' });
       return;
     }
 
     lastLines = null;
     ui.updateArrows([], boardOrientation);
-    ui.setStatus(`Analyzing D${analysisDepth} · MPV ${multiPV} · ${eloLabel}`, 'active');
-    updateEngineCenterState('analyzing', `D${analysisDepth}`);
-    showPVMessage(ui.shadowRoot, 'Analyzing position...');
-    setBestMoveSummary(ui.shadowRoot, { evalText: '…', moveText: 'Calculating', depthText: `D${analysisDepth}`, tone: 'neutral' });
+    ui.setStatus(
+      isHumanMode
+        ? `Human thinking · ${skillProfile.label} (~${skillProfile.rating}) · ${styleProfile.label}`
+        : `Analyzing D${effectiveDepth} · MPV ${multiPV} · ${eloLabel}`,
+      'active'
+    );
+    updateEngineCenterState('analyzing', isHumanMode ? `Human · D${effectiveDepth}` : `D${effectiveDepth}`);
+    showPVMessage(ui.shadowRoot, isHumanMode ? 'Evaluating human candidates…' : 'Analyzing position...');
+    setBestMoveSummary(ui.shadowRoot, {
+      evalText: '…',
+      moveText: isHumanMode ? 'Thinking…' : 'Calculating',
+      depthText: `D${effectiveDepth}`,
+      tone: 'neutral',
+    });
 
     const reqId = activeRequestId;
+    lastAnalyzeRequest = {
+      fen,
+      depth: effectiveDepth,
+      elo: effectiveElo,
+      multiPV,
+      hashMB,
+    };
     chrome.runtime.sendMessage({
       type: 'ANALYZE_FEN',
       fen: fen,
-      depth: analysisDepth,
-      elo: engineElo,
+      depth: effectiveDepth,
+      elo: effectiveElo,
       multiPV,
       hashMB,
       requestId: reqId,
@@ -1165,6 +1207,10 @@
   const soundApi = ns.sound || { playCue: () => {}, showToast: () => {} };
   const shortcutsApi = ns.shortcuts || null;
 
+  function humanApi() {
+    return (window.__chessio && window.__chessio.human) || null;
+  }
+
   function getSettings() {
     return storageApi ? storageApi.get() : {
       layoutMode: 'full',
@@ -1183,6 +1229,10 @@
       hashMB: 16,
       autoAnalysis: true,
       myMovesOnly: true,
+      engineMode: 'engine',
+      humanSkill: 'intermediate',
+      humanCustomRating: 1200,
+      humanStyle: 'balanced',
       playerColor: 'auto',
       boardOrientation: 'auto',
       soundEnabled: false,
@@ -1655,6 +1705,7 @@
     bestInfo.className = 'ca-best-move-info';
     const bestLabel = document.createElement('span');
     bestLabel.className = 'ca-best-label';
+    bestLabel.id = 'ca-best-label';
     bestLabel.textContent = 'Best Move';
     const bestValue = document.createElement('span');
     bestValue.className = 'ca-best-move-value';
@@ -2247,6 +2298,28 @@
 
     const modeSec = document.createElement('div');
     modeSec.className = 'ca-setting-section';
+
+    const engineModeRow = document.createElement('div');
+    engineModeRow.className = 'ca-setting-row';
+    const engineModeLbl = document.createElement('span');
+    engineModeLbl.textContent = 'Mode';
+    const engineModePills = document.createElement('div');
+    engineModePills.className = 'ca-pill-group';
+    for (const em of [
+      { id: 'engine', label: 'Engine' },
+      { id: 'human', label: 'Human' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.settingEngineMode = em.id;
+      p.textContent = em.label;
+      engineModePills.appendChild(p);
+    }
+    engineModeRow.appendChild(engineModeLbl);
+    engineModeRow.appendChild(engineModePills);
+    modeSec.appendChild(engineModeRow);
+
     const modeRow = document.createElement('div');
     modeRow.className = 'ca-setting-row';
     const modeLbl = document.createElement('span');
@@ -2301,12 +2374,106 @@
     hashRow.appendChild(hashPills);
     modeSec.appendChild(hashRow);
 
+    const humanSec = document.createElement('div');
+    humanSec.className = 'ca-setting-section ca-human-settings ca-hidden';
+    humanSec.id = 'ca-human-settings';
+
+    const humanHeader = document.createElement('div');
+    humanHeader.className = 'ca-human-header';
+    const humanTitle = document.createElement('span');
+    humanTitle.className = 'ca-setting-title';
+    humanTitle.textContent = 'Human Mode Simulation';
+    const humanBadge = document.createElement('span');
+    humanBadge.className = 'ca-human-badge';
+    humanBadge.id = 'ca-human-rating-badge';
+    humanBadge.textContent = '~1000 (800–1200)';
+    humanHeader.appendChild(humanTitle);
+    humanHeader.appendChild(humanBadge);
+    humanSec.appendChild(humanHeader);
+
+    const skillCol = document.createElement('div');
+    skillCol.className = 'ca-setting-col';
+    const skillLbl = document.createElement('span');
+    skillLbl.textContent = 'Skill Level';
+    const skillPills = document.createElement('div');
+    skillPills.className = 'ca-pill-group';
+    for (const sk of [
+      { id: 'beginner', label: 'Beginner' },
+      { id: 'intermediate', label: 'Intermediate' },
+      { id: 'advanced', label: 'Advanced' },
+      { id: 'expert', label: 'Expert' },
+      { id: 'custom', label: 'Custom' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.settingHumanSkill = sk.id;
+      p.textContent = sk.label;
+      skillPills.appendChild(p);
+    }
+    skillCol.appendChild(skillLbl);
+    skillCol.appendChild(skillPills);
+    humanSec.appendChild(skillCol);
+
+    const customRow = document.createElement('div');
+    customRow.className = 'ca-setting-row ca-hidden';
+    customRow.id = 'ca-human-custom-row';
+    const customLbl = document.createElement('span');
+    customLbl.textContent = 'Target Rating';
+    const customSlider = document.createElement('input');
+    customSlider.type = 'range';
+    customSlider.className = 'ca-slider';
+    customSlider.id = 'ca-human-rating-slider';
+    customSlider.min = '400';
+    customSlider.max = '2400';
+    customSlider.step = '50';
+    const customVal = document.createElement('span');
+    customVal.className = 'ca-slider-val';
+    customVal.id = 'ca-human-rating-val';
+    customVal.textContent = '1200';
+    customRow.appendChild(customLbl);
+    customRow.appendChild(customSlider);
+    customRow.appendChild(customVal);
+    humanSec.appendChild(customRow);
+
+    const styleCol = document.createElement('div');
+    styleCol.className = 'ca-setting-col';
+    const styleLbl = document.createElement('span');
+    styleLbl.textContent = 'Playing Style';
+    const stylePills = document.createElement('div');
+    stylePills.className = 'ca-pill-group';
+    for (const st of [
+      { id: 'balanced', label: 'Balanced' },
+      { id: 'aggressive', label: 'Aggressive' },
+      { id: 'defensive', label: 'Defensive' },
+      { id: 'positional', label: 'Positional' },
+      { id: 'tactical', label: 'Tactical' },
+      { id: 'risky', label: 'Risky' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.settingHumanStyle = st.id;
+      p.textContent = st.label;
+      stylePills.appendChild(p);
+    }
+    styleCol.appendChild(styleLbl);
+    styleCol.appendChild(stylePills);
+    humanSec.appendChild(styleCol);
+
+    const humanSummary = document.createElement('div');
+    humanSummary.className = 'ca-human-summary';
+    humanSummary.id = 'ca-human-summary';
+    humanSec.appendChild(humanSummary);
+
     const strengthNote = document.createElement('div');
     strengthNote.className = 'ca-setting-note';
-    strengthNote.textContent = 'Elo dropdown uses Stockfish Skill Level + depth/time limits (approximate strength, not calibrated Human Mode). Eval bar shows White-positive pawns (+ White, - Black).';
+    strengthNote.id = 'ca-engine-strength-note';
+    strengthNote.textContent = 'Elo dropdown uses Stockfish Skill Level + depth/time limits (approximate strength, not calibrated Elo). Eval bar shows White-positive pawns (+ White, - Black).';
 
     enginePane.appendChild(statusSec);
     enginePane.appendChild(modeSec);
+    enginePane.appendChild(humanSec);
     enginePane.appendChild(strengthNote);
 
     // ── Pane 2: Panel Settings (Milestone 2) ──────────────────────────────
@@ -2563,6 +2730,61 @@
       el.classList.toggle('ca-active', el.dataset.settingHash === curHash);
     });
 
+    const curEngineMode = settings.engineMode === 'human' ? 'human' : 'engine';
+    shadowRoot.querySelectorAll('[data-setting-engine-mode]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingEngineMode === curEngineMode);
+    });
+    const humanSecEl = shadowRoot.getElementById('ca-human-settings');
+    if (humanSecEl) humanSecEl.classList.toggle('ca-hidden', curEngineMode !== 'human');
+    const strengthNoteEl = shadowRoot.getElementById('ca-engine-strength-note');
+    if (strengthNoteEl) strengthNoteEl.classList.toggle('ca-hidden', curEngineMode === 'human');
+
+    const eloSelectEl = shadowRoot.getElementById('ca-elo-select');
+    if (eloSelectEl) {
+      eloSelectEl.disabled = curEngineMode === 'human';
+      eloSelectEl.title = curEngineMode === 'human'
+        ? 'Strength is controlled by Human Mode in Engine Center'
+        : "Engine strength — match your opponent's Elo";
+    }
+    const bestLblEl = shadowRoot.getElementById('ca-best-label');
+    if (bestLblEl) {
+      bestLblEl.textContent = curEngineMode === 'human' ? 'Human Move' : 'Best Move';
+    }
+
+    const curHumanSkill = settings.humanSkill || 'intermediate';
+    shadowRoot.querySelectorAll('[data-setting-human-skill]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingHumanSkill === curHumanSkill);
+    });
+    const customRowEl = shadowRoot.getElementById('ca-human-custom-row');
+    if (customRowEl) customRowEl.classList.toggle('ca-hidden', curHumanSkill !== 'custom');
+
+    const curCustomRating = settings.humanCustomRating || 1200;
+    const hrSlider = shadowRoot.getElementById('ca-human-rating-slider');
+    const hrVal = shadowRoot.getElementById('ca-human-rating-val');
+    if (hrSlider) hrSlider.value = String(curCustomRating);
+    if (hrVal) hrVal.textContent = String(curCustomRating);
+
+    const curHumanStyle = settings.humanStyle || 'balanced';
+    shadowRoot.querySelectorAll('[data-setting-human-style]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingHumanStyle === curHumanStyle);
+    });
+
+    const hApi = humanApi();
+    const badgeEl = shadowRoot.getElementById('ca-human-rating-badge');
+    const summaryEl = shadowRoot.getElementById('ca-human-summary');
+    if (hApi) {
+      const skProf = hApi.getSkillProfile(curHumanSkill, curCustomRating);
+      const stProf = hApi.getStyleProfile(curHumanStyle);
+      if (badgeEl) {
+        badgeEl.textContent = curHumanSkill === 'custom'
+          ? `Custom · ~${skProf.rating}`
+          : `~${skProf.rating} (${skProf.rangeLabel})`;
+      }
+      if (summaryEl) {
+        summaryEl.textContent = `${skProf.label} · ${stProf.label}: ${skProf.summary} ${stProf.summary} Ratings are approximate simulation targets, not calibrated Elo.`;
+      }
+    }
+
     shadowRoot.querySelectorAll('[data-shortcut-action]').forEach((btn) => {
       const action = btn.dataset.shortcutAction;
       if (!btn.classList.contains('ca-recording')) {
@@ -2738,6 +2960,46 @@
     });
 
     // Engine Center settings pills
+    shadowRoot.querySelectorAll('[data-setting-engine-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextMode = btn.dataset.settingEngineMode === 'human' ? 'human' : 'engine';
+        syncAndApply({ engineMode: nextMode }, `${nextMode === 'human' ? 'Human' : 'Engine'} Mode`, true);
+        analyzeCurrentPosition(false);
+      });
+    });
+
+    shadowRoot.querySelectorAll('[data-setting-human-skill]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const skill = btn.dataset.settingHumanSkill;
+        const hApi = humanApi();
+        const label = hApi ? hApi.getSkillProfile(skill, getSettings().humanCustomRating).label : skill;
+        syncAndApply({ humanSkill: skill }, `Skill: ${label}`, true);
+        analyzeCurrentPosition(false);
+      });
+    });
+
+    const humanRatingSlider = shadowRoot.getElementById('ca-human-rating-slider');
+    if (humanRatingSlider) {
+      humanRatingSlider.addEventListener('input', (e) => {
+        syncAndApply({ humanCustomRating: parseInt(e.target.value, 10) });
+      });
+      humanRatingSlider.addEventListener('change', (e) => {
+        const val = parseInt(e.target.value, 10);
+        syncAndApply({ humanCustomRating: val }, `Human Rating: ~${val}`, true);
+        analyzeCurrentPosition(false);
+      });
+    }
+
+    shadowRoot.querySelectorAll('[data-setting-human-style]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const style = btn.dataset.settingHumanStyle;
+        const hApi = humanApi();
+        const label = hApi ? hApi.getStyleProfile(style).label : style;
+        syncAndApply({ humanStyle: style }, `Style: ${label}`, true);
+        analyzeCurrentPosition(false);
+      });
+    });
+
     shadowRoot.querySelectorAll('[data-setting-auto-analysis]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const isAuto = btn.dataset.settingAutoAnalysis === 'auto';
@@ -2849,6 +3111,7 @@
         applyVisualSettings(shadowRoot, host, container, def);
         syncSettingsDrawerUI(shadowRoot, def);
         soundApi.showToast(shadowRoot, 'Preferences reset', def.notificationsEnabled);
+        analyzeCurrentPosition(false);
       });
     }
 
@@ -3014,8 +3277,12 @@
     if (message.type === 'ENGINE_READY' && window.__chessAssistantUI) {
       const s = getSettings();
       const eloLabel = engineElo >= 3600 ? 'Max' : String(engineElo);
+      const isHumanMode = s.engineMode === 'human' && !!humanApi();
+      const readyLabel = isHumanMode
+        ? `Human Mode (${humanApi().getSkillProfile(s.humanSkill, s.humanCustomRating).label}) ready`
+        : `Engine ready · MPV ${s.multiPV || 3} · ${eloLabel}`;
       updateEngineCenterState('ready');
-      window.__chessAssistantUI.setStatus(`Engine ready · MPV ${s.multiPV || 3} · ${eloLabel}`, 'active');
+      window.__chessAssistantUI.setStatus(readyLabel, 'active');
       soundApi.playCue('ready');
       if (lastFEN && s.autoAnalysis !== false) {
         analyzeCurrentPosition(false);
@@ -3090,13 +3357,44 @@
         return;
       }
 
+      const fallbackScore = data.score || data.lines?.[0]?.score || { type: 'cp', value: 0 };
+      const fallbackDepth = data.depth || data.lines?.[0]?.depth || analysisDepth;
       const effectiveBestMove = bestMoveLegal ? data.bestMove : validLines[0].pv[0];
-      const displayLines = validLines.length > 0 ? validLines : data.lines;
+      const rawLines = validLines.length > 0
+        ? validLines
+        : [{ rank: 1, pv: [effectiveBestMove], score: fallbackScore, depth: fallbackDepth }];
+
+      const settings = getSettings();
+      const isHumanMode = (settings.engineMode || 'engine') === 'human' && !!humanApi();
+      const bestLabelEl = ui.shadowRoot ? ui.shadowRoot.getElementById('ca-best-label') : null;
+
+      let chosenMove = effectiveBestMove;
+      let displayLines = rawLines;
+      let humanMeta = null;
+
+      if (isHumanMode) {
+        const decision = humanApi().selectHumanMove(currentFen, rawLines, {
+          skill: settings.humanSkill,
+          customRating: settings.humanCustomRating,
+          style: settings.humanStyle,
+        });
+        if (decision && decision.selectedMove && (!currentFen || isMoveLegalForFEN(currentFen, decision.selectedMove))) {
+          chosenMove = decision.selectedMove;
+          displayLines = decision.lines && decision.lines.length > 0 ? decision.lines : rawLines;
+          humanMeta = decision.meta;
+        }
+      }
+
+      if (bestLabelEl) {
+        bestLabelEl.textContent = humanMeta ? 'Human Move' : 'Best Move';
+      }
 
       lastLines = displayLines || null;
 
-      if (displayLines && displayLines.length > 0 && displayLines[0].score) {
-        ui.updateEval(displayLines[0].score);
+      // Keep vertical eval bar anchored to normalized White-positive position score
+      const positionScore = rawLines?.[0]?.score || displayLines?.[0]?.score;
+      if (positionScore) {
+        ui.updateEval(positionScore);
       }
 
       if (displayLines && displayLines.length > 0) {
@@ -3107,13 +3405,17 @@
         ui.updatePVLines(displayLines, currentFen);
       }
 
-      const depth = displayLines?.[0]?.depth;
+      const depth = displayLines?.[0]?.depth ?? rawLines?.[0]?.depth;
       const depthStr = depth != null ? `D${depth}` : 'Complete';
-      const settings = getSettings();
       const eloLabel = engineElo >= 3600 ? 'Max' : String(engineElo);
-      const sanBest = formatMoveLabel(currentFen, effectiveBestMove);
-      updateEngineCenterState('ready', `${depthStr} · ${sanBest}`);
-      ui.setStatus(`${depthStr} · MPV ${settings.multiPV || 3} · ${eloLabel} — ${sanBest}`, 'active');
+      const sanBest = formatMoveLabel(currentFen, chosenMove);
+      if (humanMeta) {
+        updateEngineCenterState('ready', `${depthStr} · Human ${sanBest}`);
+        ui.setStatus(`Human (${humanMeta.skillLabel} · ${humanMeta.styleLabel}) — ${sanBest}`, 'active');
+      } else {
+        updateEngineCenterState('ready', `${depthStr} · ${sanBest}`);
+        ui.setStatus(`${depthStr} · MPV ${settings.multiPV || 3} · ${eloLabel} — ${sanBest}`, 'active');
+      }
       soundApi.playCue('result');
     }
 
@@ -3131,13 +3433,18 @@
 
       if (lastFEN) armWatchdog(lastFEN);
 
+      const settings = getSettings();
+      const isHumanMode = (settings.engineMode || 'engine') === 'human' && !!humanApi();
+
       if (progData.score) {
         ui.updateEval(progData.score);
       }
       if (progData.score || progData.pv) {
-        const validProgMove = progData.pv && progData.pv[0] && (!lastFEN || isMoveLegalForFEN(lastFEN, progData.pv[0]));
+        const validProgMove = !isHumanMode && progData.pv && progData.pv[0] && (!lastFEN || isMoveLegalForFEN(lastFEN, progData.pv[0]));
         const meta = formatScoreMeta(progData.score);
-        const moveText = validProgMove ? formatMoveLabel(lastFEN, progData.pv[0]) : 'Calculating';
+        const moveText = isHumanMode
+          ? 'Thinking…'
+          : (validProgMove ? formatMoveLabel(lastFEN, progData.pv[0]) : 'Calculating');
         setBestMoveSummary(ui.shadowRoot, {
           evalText: meta.text,
           moveText,
@@ -3145,8 +3452,13 @@
           tone: meta.tone,
         });
       }
-      updateEngineCenterState('analyzing', `D${progData.depth || '?'}`);
-      ui.setStatus(`Analyzing D${progData.depth || '?'}/${analysisDepth}…`, 'active');
+      updateEngineCenterState('analyzing', isHumanMode ? `Human · D${progData.depth || '?'}` : `D${progData.depth || '?'}`);
+      ui.setStatus(
+        isHumanMode
+          ? `Human thinking · D${progData.depth || '?'}…`
+          : `Analyzing D${progData.depth || '?'}/${analysisDepth}…`,
+        'active'
+      );
     }
 
     if (message.type === 'TOGGLE_UI' && window.__chessAssistantUI) {

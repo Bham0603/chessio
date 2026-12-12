@@ -22,6 +22,9 @@
   const VALID_THEMES = ['smoked-obsidian', 'midnight-slate', 'carbon-emerald', 'frosted-light'];
   const VALID_PLAYER_COLORS = ['auto', 'white', 'black'];
   const VALID_BOARD_ORIENTATIONS = ['auto', 'white', 'black'];
+  const VALID_ENGINE_MODES = ['engine', 'human'];
+  const VALID_HUMAN_SKILLS = ['beginner', 'intermediate', 'advanced', 'expert', 'custom'];
+  const VALID_HUMAN_STYLES = ['balanced', 'aggressive', 'defensive', 'positional', 'tactical', 'risky'];
 
   const DEFAULT_SHORTCUTS = {
     togglePanel: 'Ctrl+Shift+A',
@@ -50,6 +53,10 @@
     multiPV: 3,
     hashMB: 16,
     autoAnalysis: true,
+    engineMode: 'engine',
+    humanSkill: 'intermediate',
+    humanCustomRating: 1200,
+    humanStyle: 'balanced',
     myMovesOnly: true,
     playerColor: 'auto',
     boardOrientation: 'auto',
@@ -126,6 +133,16 @@
     out.multiPV = Math.round(clamp(migrated.multiPV, 1, 5, DEFAULTS.multiPV));
     out.hashMB = [16, 32, 64].includes(migrated.hashMB) ? migrated.hashMB : DEFAULTS.hashMB;
     out.autoAnalysis = typeof migrated.autoAnalysis === 'boolean' ? migrated.autoAnalysis : DEFAULTS.autoAnalysis;
+    if (VALID_ENGINE_MODES.includes(migrated.engineMode)) {
+      out.engineMode = migrated.engineMode;
+    }
+    if (VALID_HUMAN_SKILLS.includes(migrated.humanSkill)) {
+      out.humanSkill = migrated.humanSkill;
+    }
+    out.humanCustomRating = Math.round(clamp(migrated.humanCustomRating, 400, 2400, DEFAULTS.humanCustomRating));
+    if (VALID_HUMAN_STYLES.includes(migrated.humanStyle)) {
+      out.humanStyle = migrated.humanStyle;
+    }
     out.myMovesOnly = typeof migrated.myMovesOnly === 'boolean' ? migrated.myMovesOnly : DEFAULTS.myMovesOnly;
     if (VALID_PLAYER_COLORS.includes(migrated.playerColor)) {
       out.playerColor = migrated.playerColor;
@@ -267,6 +284,9 @@
     VALID_DOCKS,
     VALID_PLAYER_COLORS,
     VALID_BOARD_ORIENTATIONS,
+    VALID_ENGINE_MODES,
+    VALID_HUMAN_SKILLS,
+    VALID_HUMAN_STYLES,
     load,
     get,
     update,
