@@ -258,6 +258,7 @@
 
 .ca-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   padding: 7px 12px;
@@ -269,7 +270,57 @@
 .ca-toolbar-group {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+}
+
+.ca-color-switch {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 2px;
+  border: 1px solid var(--ca-border);
+  border-radius: var(--ca-radius-sm);
+  background: var(--ca-bg-elevated);
+  gap: 2px;
+}
+
+.ca-color-seg {
+  height: 18px;
+  padding: 0 5px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ca-text-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-family: var(--ca-font-sans);
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background var(--ca-transition), color var(--ca-transition);
+}
+
+.ca-color-seg:hover {
+  background: var(--ca-bg-hover);
+  color: var(--ca-text-primary);
+}
+
+.ca-color-seg.ca-active {
+  background: var(--ca-accent-green-bg);
+  color: var(--ca-accent-green);
+}
+
+.ca-color-seg[data-player-color='white'].ca-active {
+  background: rgba(248, 250, 252, 0.16);
+  color: #f8fafc;
+}
+
+.ca-color-seg[data-player-color='black'].ca-active {
+  background: rgba(15, 23, 42, 0.55);
+  color: #e2e8f0;
+  box-shadow: 0 0 0 1px var(--ca-border-bright) inset;
 }
 
 .ca-select-wrap {

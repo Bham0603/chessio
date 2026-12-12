@@ -572,34 +572,52 @@
   // ===========================================================================
 
   /**
-   * Detect which color the user is playing (for flipping the mini-board).
+   * Automatically detect the player's board color from host site DOM.
    * @returns {"white"|"black"}
    */
-  function detectPlayerColor() {
-    // Manual flip button takes precedence over auto-detection.
-    if (playerColorOverride) return playerColorOverride;
-
+  function autoDetectPlayerColor() {
     const site = detectSite();
 
     if (site === 'chesscom') {
       const boardEl = document.querySelector(CHESSCOM_CONFIG.boardSelector);
       if (boardEl) {
-        // Check the board element itself and its shadow root for the flipped class
         const searchRoot = boardEl.shadowRoot || boardEl;
-        if (CHESSCOM_CONFIG.isFlipped(boardEl) ||
-            (boardEl.shadowRoot && searchRoot.querySelector('.board.flipped'))) {
+        if (
+          CHESSCOM_CONFIG.isFlipped(boardEl) ||
+          !!boardEl.closest('.flipped') ||
+          (boardEl.shadowRoot && !!searchRoot.querySelector('.board.flipped'))
+        ) {
+          return 'black';
+        }
+        // Fallback: inspect coordinate SVG text ('1' at top-left means flipped Black view)
+        const coordText = searchRoot.querySelector('svg.coordinates text');
+        if (coordText && coordText.textContent && coordText.textContent.trim() === '1') {
           return 'black';
         }
       }
     }
 
     if (site === 'lichess') {
-      if (LICHESS_CONFIG.isFlipped()) {
+      const boardEl = document.querySelector(LICHESS_CONFIG.boardSelector);
+      const wrap = boardEl ? boardEl.closest('.cg-wrap') : null;
+      if ((wrap && wrap.classList.contains('orientation-black')) || LICHESS_CONFIG.isFlipped()) {
         return 'black';
       }
     }
 
     return 'white';
+  }
+
+  /**
+   * Resolve effective player color: manual selection ('white' | 'black')
+   * takes priority over automatic site detection ('auto').
+   * @returns {"white"|"black"}
+   */
+  function detectPlayerColor() {
+    const mode = getSettings().playerColor || 'auto';
+    if (mode === 'white' || mode === 'black') return mode;
+    if (playerColorOverride) return playerColorOverride;
+    return autoDetectPlayerColor();
   }
 
   // ===========================================================================
@@ -676,15 +694,26 @@
     return fen ? fen.split(' ')[0] : '';
   }
 
+  let lastEffectiveColor = null;
+
   /**
    * Process a newly detected position: update the UI and trigger engine analysis.
+   * Also re-evaluates if auto-detected player color changed (e.g., delayed .flipped class).
    */
   function processNewPosition(fen) {
-    // Only re-analyze if the piece placement actually changed
-    if (fenPositionPart(fen) === fenPositionPart(lastFEN)) return;
-    lastFEN = fen;
+    const curColor = detectPlayerColor();
+    const posChanged = fenPositionPart(fen) !== fenPositionPart(lastFEN);
+    const colorChanged = curColor !== lastEffectiveColor;
+    if (!posChanged && !colorChanged) return;
 
-    console.log('[Chess Assistant] New position detected:', fen);
+    lastFEN = fen;
+    lastEffectiveColor = curColor;
+
+    if (posChanged) {
+      console.log('[Chess Assistant] New position detected:', fen);
+    } else {
+      console.log('[Chess Assistant] Player orientation updated:', curColor);
+    }
     analyzeCurrentPosition();
   }
 
@@ -700,6 +729,7 @@
 
     const ui = window.__chessAssistantUI;
     const playerColor = detectPlayerColor();
+    lastEffectiveColor = playerColor;
 
     // Always reflect the live position on the mini-board.
     ui.updateBoard(fen, playerColor);
@@ -864,6 +894,7 @@
       elo: 3600,
       depth: 18,
       myMovesOnly: true,
+      playerColor: 'auto',
       soundEnabled: false,
       soundVolume: 0.35,
       notificationsEnabled: true,
@@ -1223,6 +1254,28 @@
     toolbarLeft.appendChild(eloWrap);
     toolbarLeft.appendChild(depthWrap);
 
+    const toolbarRight = document.createElement('div');
+    toolbarRight.className = 'ca-toolbar-group';
+
+    const colorSwitch = document.createElement('div');
+    colorSwitch.className = 'ca-color-switch';
+    colorSwitch.id = 'ca-color-switch';
+    colorSwitch.setAttribute('role', 'group');
+    colorSwitch.setAttribute('aria-label', 'Player color');
+    for (const opt of [
+      { id: 'auto', label: 'Auto', title: 'Auto-detect player color' },
+      { id: 'white', label: '♔', title: 'Force player color: White' },
+      { id: 'black', label: '♚', title: 'Force player color: Black' },
+    ]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ca-color-seg';
+      btn.dataset.playerColor = opt.id;
+      btn.textContent = opt.label;
+      btn.title = opt.title;
+      colorSwitch.appendChild(btn);
+    }
+
     const myMovesBtn = document.createElement('button');
     myMovesBtn.className = 'ca-btn ca-mymoves-btn ca-toggle-on';
     myMovesBtn.id = 'ca-mymoves-btn';
@@ -1234,8 +1287,11 @@
     myMovesBtn.appendChild(myMovesDot);
     myMovesBtn.appendChild(myMovesText);
 
+    toolbarRight.appendChild(colorSwitch);
+    toolbarRight.appendChild(myMovesBtn);
+
     toolbar.appendChild(toolbarLeft);
-    toolbar.appendChild(myMovesBtn);
+    toolbar.appendChild(toolbarRight);
 
     // ── Body (Mini-Board + Eval Bar) ──────────────────────────────────────
     const body = document.createElement('div');
@@ -2033,6 +2089,11 @@
     if (volSlider) volSlider.value = String(volPct);
     if (volVal) volVal.textContent = `${volPct}%`;
 
+    const activePlayerColor = settings.playerColor || 'auto';
+    shadowRoot.querySelectorAll('[data-player-color]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.playerColor === activePlayerColor);
+    });
+
     shadowRoot.querySelectorAll('[data-shortcut-action]').forEach((btn) => {
       const action = btn.dataset.shortcutAction;
       if (!btn.classList.contains('ca-recording')) {
@@ -2142,18 +2203,34 @@
       });
     }
 
-    // Flip button — override the auto-detected orientation / player side.
+    // Flip button — override the auto-detected orientation / player side and persist.
     const flipBtn = shadowRoot.getElementById('ca-flip-btn');
     const doFlip = () => {
       const current = detectPlayerColor();
-      playerColorOverride = current === 'white' ? 'black' : 'white';
-      console.log('[Chess Assistant] Board orientation set to', playerColorOverride);
+      const nextColor = current === 'white' ? 'black' : 'white';
+      playerColorOverride = null;
+      syncAndApply({ playerColor: nextColor }, `Player: ${nextColor === 'white' ? 'White ♔' : 'Black ♚'}`, true);
+      console.log('[Chess Assistant] Board orientation set to', nextColor);
       analyzeCurrentPosition();
       if (lastLines) {
-        window.__chessAssistantUI.updateArrows(lastLines, playerColorOverride);
+        window.__chessAssistantUI.updateArrows(lastLines, nextColor);
       }
     };
     if (flipBtn) flipBtn.addEventListener('click', doFlip);
+
+    // Player Color Segmented Control (Auto / White ♔ / Black ♚)
+    shadowRoot.querySelectorAll('[data-player-color]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.playerColor;
+        playerColorOverride = null;
+        const label = mode === 'auto' ? 'Auto' : mode === 'white' ? 'White ♔' : 'Black ♚';
+        syncAndApply({ playerColor: mode }, `Player: ${label}`, true);
+        analyzeCurrentPosition();
+        if (lastLines) {
+          window.__chessAssistantUI.updateArrows(lastLines, detectPlayerColor());
+        }
+      });
+    });
 
     // "My moves only" toggle — when on, suppress analysis on the opponent's turn.
     const myMovesBtn = shadowRoot.getElementById('ca-mymoves-btn');

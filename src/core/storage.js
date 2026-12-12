@@ -20,6 +20,7 @@
   const VALID_LAYOUT_MODES = ['full', 'compact'];
   const VALID_DOCKS = ['top-left', 'top-right', 'bottom-left', 'bottom-right', 'free'];
   const VALID_THEMES = ['smoked-obsidian', 'midnight-slate', 'carbon-emerald', 'frosted-light'];
+  const VALID_PLAYER_COLORS = ['auto', 'white', 'black'];
 
   const DEFAULT_SHORTCUTS = {
     togglePanel: 'Ctrl+Shift+A',
@@ -44,6 +45,7 @@
     elo: 3600,
     depth: 18,
     myMovesOnly: true,
+    playerColor: 'auto',
     soundEnabled: false,
     soundVolume: 0.35,
     notificationsEnabled: true,
@@ -115,6 +117,9 @@
     out.elo = Math.round(clamp(migrated.elo, 250, 3600, DEFAULTS.elo));
     out.depth = Math.round(clamp(migrated.depth, 10, 24, DEFAULTS.depth));
     out.myMovesOnly = typeof migrated.myMovesOnly === 'boolean' ? migrated.myMovesOnly : DEFAULTS.myMovesOnly;
+    if (VALID_PLAYER_COLORS.includes(migrated.playerColor)) {
+      out.playerColor = migrated.playerColor;
+    }
     out.soundEnabled = typeof migrated.soundEnabled === 'boolean' ? migrated.soundEnabled : DEFAULTS.soundEnabled;
     out.soundVolume = Math.round(clamp(migrated.soundVolume, 0, 1, DEFAULTS.soundVolume) * 100) / 100;
     out.notificationsEnabled = typeof migrated.notificationsEnabled === 'boolean'
@@ -247,6 +252,7 @@
     DEFAULTS: cloneDefaults(),
     VALID_THEMES,
     VALID_DOCKS,
+    VALID_PLAYER_COLORS,
     load,
     get,
     update,
