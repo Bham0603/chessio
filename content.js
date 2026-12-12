@@ -720,6 +720,7 @@
       if (pvContainer) {
         showPVMessage(ui.shadowRoot, 'Opponent to move…');
       }
+      setBestMoveSummary(ui.shadowRoot, { evalText: '—', moveText: 'Opponent turn', depthText: 'WAIT', tone: 'neutral' });
       return;
     }
 
@@ -728,6 +729,7 @@
     if (pvContainer) {
       showPVMessage(ui.shadowRoot, 'Analyzing position...');
     }
+    setBestMoveSummary(ui.shadowRoot, { evalText: '…', moveText: 'Calculating', depthText: `D${analysisDepth}`, tone: 'neutral' });
 
     // Send FEN to the background for Stockfish analysis
     chrome.runtime.sendMessage({
@@ -879,7 +881,26 @@
   }
 
   /**
-   * Build the complete UI inside the Shadow DOM root.
+   * Create a crisp inline SVG icon inside Shadow DOM safely (no innerHTML).
+   */
+  function createSvgIcon(paths, viewBox = '0 0 16 16') {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', viewBox);
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.6');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    for (const d of paths) {
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      path.setAttribute('d', d);
+      svg.appendChild(path);
+    }
+    return svg;
+  }
+
+  /**
+   * Build the complete UI inside the Shadow DOM root using safe DOM APIs.
    */
   function initializeUI(shadowRoot) {
     // ── Main Container ────────────────────────────────────────────────────
@@ -887,70 +908,168 @@
     container.className = 'chess-assistant';
     container.id = 'chess-assistant-container';
 
-    // ── Header / Title Bar ────────────────────────────────────────────────
+    // ── Header / Window Chrome ────────────────────────────────────────────
     const header = document.createElement('div');
     header.className = 'ca-header';
-    header.innerHTML = `
-      <div class="ca-header-title">
-        <span class="ca-icon">♞</span>
-        <span class="ca-title-text">Chessio</span>
-        <span class="ca-version-badge">2.0</span>
-      </div>
-      <div class="ca-header-controls">
-        <select class="ca-elo-select" id="ca-elo-select" title="Engine strength — match your opponent's Elo so the suggested moves look human, not 3600-perfect">
-          ${[
-            { v: 3600, label: 'Max' },
-            { v: 2800, label: '2800' },
-            { v: 2400, label: '2400' },
-            { v: 2000, label: '2000' },
-            { v: 1600, label: '1600' },
-            { v: 1320, label: '1320' },
-            { v: 1000, label: '~1000' },
-            { v: 800,  label: '~800' },
-            { v: 600,  label: '~600' },
-            { v: 400,  label: '~400' },
-            { v: 250,  label: '~250' },
-          ]
-            .map((o) => `<option value="${o.v}" ${o.v === 3600 ? 'selected' : ''}>♟ ${o.label}</option>`)
-            .join('')}
-        </select>
-        <select class="ca-depth-select" id="ca-depth-select" title="Analysis Depth">
-          ${[10, 12, 14, 16, 18, 20, 22, 24]
-            .map((d) => `<option value="${d}" ${d === 18 ? 'selected' : ''}>D${d}</option>`)
-            .join('')}
-        </select>
-        <button class="ca-btn ca-mymoves-btn ca-toggle-on" id="ca-mymoves-btn" title="Only show YOUR best moves (hide opponent's)">♟</button>
-        <button class="ca-btn ca-flip-btn" id="ca-flip-btn" title="Flip board / switch your side">⇅</button>
-        <button class="ca-btn ca-minimize-btn" id="ca-minimize-btn" title="Minimize">─</button>
-        <button class="ca-btn ca-close-btn" id="ca-close-btn" title="Hide (Ctrl+Shift+A)">✕</button>
-      </div>
-    `;
+
+    const headerTitle = document.createElement('div');
+    headerTitle.className = 'ca-header-title';
+
+    const brandMark = document.createElement('span');
+    brandMark.className = 'ca-brand-mark';
+    const knightSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    knightSvg.setAttribute('viewBox', '0 0 16 16');
+    knightSvg.setAttribute('fill', 'currentColor');
+    const knightPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    knightPath.setAttribute(
+      'd',
+      'M10.8 2.2c-.7-.5-1.7-.7-2.6-.4l-.9.3-.7-.7-.6 1.1C4.5 3.6 3.5 5.3 3.4 7.3l2.2.4c.2-.9.8-1.5 1.7-1.7-.2.9-.8 1.6-1.9 2.2-1.1.6-1.8 1.6-1.9 2.9H3v1.4h10v-1.4h-.6c-.2-1.9-.6-3.7-1.1-5.3.5-.7.7-1.6.4-2.5-.2-.5-.5-.9-.9-1.1ZM3 13.4V14.5h10v-1.1H3Z'
+    );
+    knightSvg.appendChild(knightPath);
+    brandMark.appendChild(knightSvg);
+
+    const titleText = document.createElement('span');
+    titleText.className = 'ca-title-text';
+    titleText.textContent = 'Chessio';
+
+    const versionBadge = document.createElement('span');
+    versionBadge.className = 'ca-version-badge';
+    versionBadge.textContent = '2.0';
+
+    headerTitle.appendChild(brandMark);
+    headerTitle.appendChild(titleText);
+    headerTitle.appendChild(versionBadge);
+
+    const headerControls = document.createElement('div');
+    headerControls.className = 'ca-header-controls';
+
+    const flipBtn = document.createElement('button');
+    flipBtn.className = 'ca-btn ca-flip-btn';
+    flipBtn.id = 'ca-flip-btn';
+    flipBtn.title = 'Flip board / switch your side';
+    flipBtn.appendChild(createSvgIcon(['M5 3v10M5 3L3 5M5 3l2 2M11 13V3M11 13l-2-2M11 13l2-2']));
+
+    const minimizeBtn = document.createElement('button');
+    minimizeBtn.className = 'ca-btn ca-minimize-btn';
+    minimizeBtn.id = 'ca-minimize-btn';
+    minimizeBtn.title = 'Minimize';
+    minimizeBtn.appendChild(createSvgIcon(['M3.5 8h9']));
+
+    const closeBtn = document.createElement('button');
+    closeBtn.className = 'ca-btn ca-close-btn';
+    closeBtn.id = 'ca-close-btn';
+    closeBtn.title = 'Hide (Ctrl+Shift+A)';
+    closeBtn.appendChild(createSvgIcon(['M4 4l8 8M12 4l-8 8']));
+
+    headerControls.appendChild(flipBtn);
+    headerControls.appendChild(minimizeBtn);
+    headerControls.appendChild(closeBtn);
+
+    header.appendChild(headerTitle);
+    header.appendChild(headerControls);
+
+    // ── Secondary Analysis Control Strip ──────────────────────────────────
+    const toolbar = document.createElement('div');
+    toolbar.className = 'ca-toolbar';
+    toolbar.id = 'ca-toolbar';
+
+    const toolbarLeft = document.createElement('div');
+    toolbarLeft.className = 'ca-toolbar-group';
+
+    const eloWrap = document.createElement('label');
+    eloWrap.className = 'ca-select-wrap';
+    eloWrap.title = "Engine strength — match your opponent's Elo so suggested moves look human";
+    const eloLabel = document.createElement('span');
+    eloLabel.className = 'ca-select-label';
+    eloLabel.textContent = 'Elo';
+    const eloSelect = document.createElement('select');
+    eloSelect.className = 'ca-elo-select';
+    eloSelect.id = 'ca-elo-select';
+    const eloOptions = [
+      { v: 3600, label: 'Max' },
+      { v: 2800, label: '2800' },
+      { v: 2400, label: '2400' },
+      { v: 2000, label: '2000' },
+      { v: 1600, label: '1600' },
+      { v: 1320, label: '1320' },
+      { v: 1000, label: '~1000' },
+      { v: 800, label: '~800' },
+      { v: 600, label: '~600' },
+      { v: 400, label: '~400' },
+      { v: 250, label: '~250' },
+    ];
+    for (const o of eloOptions) {
+      const opt = document.createElement('option');
+      opt.value = String(o.v);
+      opt.textContent = o.label;
+      if (o.v === 3600) opt.selected = true;
+      eloSelect.appendChild(opt);
+    }
+    eloWrap.appendChild(eloLabel);
+    eloWrap.appendChild(eloSelect);
+
+    const depthWrap = document.createElement('label');
+    depthWrap.className = 'ca-select-wrap';
+    depthWrap.title = 'Analysis Depth';
+    const depthLabel = document.createElement('span');
+    depthLabel.className = 'ca-select-label';
+    depthLabel.textContent = 'Depth';
+    const depthSelect = document.createElement('select');
+    depthSelect.className = 'ca-depth-select';
+    depthSelect.id = 'ca-depth-select';
+    for (const d of [10, 12, 14, 16, 18, 20, 22, 24]) {
+      const opt = document.createElement('option');
+      opt.value = String(d);
+      opt.textContent = `D${d}`;
+      if (d === 18) opt.selected = true;
+      depthSelect.appendChild(opt);
+    }
+    depthWrap.appendChild(depthLabel);
+    depthWrap.appendChild(depthSelect);
+
+    toolbarLeft.appendChild(eloWrap);
+    toolbarLeft.appendChild(depthWrap);
+
+    const myMovesBtn = document.createElement('button');
+    myMovesBtn.className = 'ca-btn ca-mymoves-btn ca-toggle-on';
+    myMovesBtn.id = 'ca-mymoves-btn';
+    myMovesBtn.title = "Only show YOUR best moves (hide opponent's)";
+    const myMovesDot = document.createElement('span');
+    myMovesDot.className = 'ca-mymoves-dot';
+    const myMovesText = document.createElement('span');
+    myMovesText.textContent = 'My Turn';
+    myMovesBtn.appendChild(myMovesDot);
+    myMovesBtn.appendChild(myMovesText);
+
+    toolbar.appendChild(toolbarLeft);
+    toolbar.appendChild(myMovesBtn);
 
     // ── Body (Mini-Board + Eval Bar) ──────────────────────────────────────
     const body = document.createElement('div');
     body.className = 'ca-body';
     body.id = 'ca-body';
 
-    // Evaluation Bar (left side)
     const evalBar = document.createElement('div');
     evalBar.className = 'ca-eval-bar';
     evalBar.id = 'ca-eval-bar';
-    evalBar.innerHTML = `
-      <div class="ca-eval-fill" id="ca-eval-fill"></div>
-      <div class="ca-eval-label" id="ca-eval-label">0.0</div>
-    `;
+    const evalFill = document.createElement('div');
+    evalFill.className = 'ca-eval-fill';
+    evalFill.id = 'ca-eval-fill';
+    const evalLabel = document.createElement('div');
+    evalLabel.className = 'ca-eval-label ca-eval-bottom';
+    evalLabel.id = 'ca-eval-label';
+    evalLabel.textContent = '0.0';
+    evalBar.appendChild(evalFill);
+    evalBar.appendChild(evalLabel);
 
-    // Mini-Board Container
     const boardContainer = document.createElement('div');
     boardContainer.className = 'ca-board-container';
     boardContainer.id = 'ca-board-container';
 
-    // The 8x8 board grid
     const boardGrid = document.createElement('div');
     boardGrid.className = 'ca-board';
     boardGrid.id = 'ca-board';
 
-    // Create 64 squares
     for (let row = 0; row < 8; row++) {
       for (let col = 0; col < 8; col++) {
         const square = document.createElement('div');
@@ -962,7 +1081,6 @@
       }
     }
 
-    // SVG overlay for arrows (defs are created fresh by updateArrows each call)
     const arrowSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     arrowSvg.setAttribute('class', 'ca-arrows');
     arrowSvg.setAttribute('id', 'ca-arrows');
@@ -972,26 +1090,75 @@
     boardContainer.appendChild(boardGrid);
     boardContainer.appendChild(arrowSvg);
 
-
     body.appendChild(evalBar);
     body.appendChild(boardContainer);
 
-    // ── Footer (PV lines info) ────────────────────────────────────────────
+    // ── Footer (Best Move + PV lines + Status) ────────────────────────────
     const footer = document.createElement('div');
     footer.className = 'ca-footer';
     footer.id = 'ca-footer';
-    footer.innerHTML = `
-      <div class="ca-pv-lines" id="ca-pv-lines">
-        <div class="ca-pv-line ca-pv-loading">Waiting for position...</div>
-      </div>
-      <div class="ca-status" id="ca-status">
-        <span class="ca-status-dot"></span>
-        <span class="ca-status-text">Initializing engine...</span>
-      </div>
-    `;
+
+    const bestCard = document.createElement('div');
+    bestCard.className = 'ca-best-move-card';
+    bestCard.id = 'ca-best-move-card';
+
+    const bestLeft = document.createElement('div');
+    bestLeft.className = 'ca-best-move-left';
+
+    const bestEval = document.createElement('span');
+    bestEval.className = 'ca-best-eval-badge';
+    bestEval.id = 'ca-best-eval';
+    bestEval.textContent = '0.0';
+
+    const bestInfo = document.createElement('div');
+    bestInfo.className = 'ca-best-move-info';
+    const bestLabel = document.createElement('span');
+    bestLabel.className = 'ca-best-label';
+    bestLabel.textContent = 'Best Move';
+    const bestValue = document.createElement('span');
+    bestValue.className = 'ca-best-move-value';
+    bestValue.id = 'ca-best-move-value';
+    bestValue.textContent = 'Waiting…';
+    bestInfo.appendChild(bestLabel);
+    bestInfo.appendChild(bestValue);
+
+    bestLeft.appendChild(bestEval);
+    bestLeft.appendChild(bestInfo);
+
+    const bestDepth = document.createElement('span');
+    bestDepth.className = 'ca-best-depth-pill';
+    bestDepth.id = 'ca-best-depth';
+    bestDepth.textContent = 'D18';
+
+    bestCard.appendChild(bestLeft);
+    bestCard.appendChild(bestDepth);
+
+    const pvLinesEl = document.createElement('div');
+    pvLinesEl.className = 'ca-pv-lines';
+    pvLinesEl.id = 'ca-pv-lines';
+    const pvInitMsg = document.createElement('div');
+    pvInitMsg.className = 'ca-pv-line ca-pv-loading';
+    pvInitMsg.textContent = 'Waiting for position...';
+    pvLinesEl.appendChild(pvInitMsg);
+
+    const statusBar = document.createElement('div');
+    statusBar.className = 'ca-status';
+    statusBar.id = 'ca-status';
+    const statusDot = document.createElement('span');
+    statusDot.className = 'ca-status-dot';
+    const statusText = document.createElement('span');
+    statusText.className = 'ca-status-text';
+    statusText.textContent = 'Initializing engine...';
+    statusBar.appendChild(statusDot);
+    statusBar.appendChild(statusText);
+
+    footer.appendChild(bestCard);
+    footer.appendChild(pvLinesEl);
+    footer.appendChild(statusBar);
 
     // ── Assemble ──────────────────────────────────────────────────────────
     container.appendChild(header);
+    container.appendChild(toolbar);
     container.appendChild(body);
     container.appendChild(footer);
     shadowRoot.appendChild(container);
@@ -1080,6 +1247,18 @@
         if (piece) {
           square.classList.add(piece === piece.toUpperCase() ? 'ca-white-piece' : 'ca-black-piece');
         }
+
+        // Edge coordinate labels (updated automatically when flipped)
+        if (displayCol === 0) {
+          square.dataset.rankLabel = String(8 - row);
+        } else {
+          delete square.dataset.rankLabel;
+        }
+        if (displayRow === 7) {
+          square.dataset.fileLabel = String.fromCharCode(97 + col);
+        } else {
+          delete square.dataset.fileLabel;
+        }
       }
     }
   }
@@ -1123,13 +1302,12 @@
     fill.style.height = `${percentage}%`;
     label.textContent = displayText;
 
-    // Color the label based on who's ahead
-    if (percentage > 55) {
-      label.style.color = '#ffffff';
-    } else if (percentage < 45) {
-      label.style.color = '#1a1a2e';
+    // Position the score label inside the dominant region for high legibility
+    label.classList.remove('ca-eval-top', 'ca-eval-bottom');
+    if (percentage >= 50) {
+      label.classList.add('ca-eval-bottom');
     } else {
-      label.style.color = '#94a3b8';
+      label.classList.add('ca-eval-top');
     }
   }
 
@@ -1138,18 +1316,18 @@
     if (!svg) return;
 
     // Clear all existing arrows
-    svg.innerHTML = '';
+    svg.replaceChildren();
 
     if (!lines || lines.length === 0) return;
 
     const squareSize = 280 / 8; // 35px per square
     const isFlipped  = playerColor === 'black';
 
-    // Arrow visual styles for top 3 lines
+    // Arrow visual styles for top 3 lines (smoked-glass palette)
     const arrowStyles = [
-      { color: '#22c55e', shaft: 5.5, headSize: 13, opacity: 0.95 }, // #1 best — green
-      { color: '#eab308', shaft: 3.5, headSize: 10, opacity: 0.80 }, // #2      — yellow
-      { color: '#f97316', shaft: 2.5, headSize:  8, opacity: 0.65 }, // #3      — orange
+      { color: '#4ade80', shaft: 5.5, headSize: 13, opacity: 0.94 }, // #1 best
+      { color: '#eab308', shaft: 3.5, headSize: 10, opacity: 0.80 }, // #2
+      { color: '#fb923c', shaft: 2.5, headSize:  8, opacity: 0.65 }, // #3
     ];
 
     /**
@@ -1186,6 +1364,17 @@
       const shaftX2 = bx + ux * (hs * 0.3); // slight overlap for clean join
       const shaftY2 = by + uy * (hs * 0.3);
 
+      // Draw dark halo behind shaft + arrowhead for contrast on light/dark squares
+      const haloShaft = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+      haloShaft.setAttribute('x1', x1.toFixed(2));
+      haloShaft.setAttribute('y1', y1.toFixed(2));
+      haloShaft.setAttribute('x2', shaftX2.toFixed(2));
+      haloShaft.setAttribute('y2', shaftY2.toFixed(2));
+      haloShaft.setAttribute('stroke', 'rgba(14, 15, 19, 0.55)');
+      haloShaft.setAttribute('stroke-width', (style.shaft + 2).toFixed(1));
+      haloShaft.setAttribute('stroke-linecap', 'round');
+      svg.appendChild(haloShaft);
+
       // Draw shaft
       const shaft = document.createElementNS('http://www.w3.org/2000/svg', 'line');
       shaft.setAttribute('x1', x1.toFixed(2));
@@ -1209,7 +1398,9 @@
       head.setAttribute('points',        pts);
       head.setAttribute('fill',          style.color);
       head.setAttribute('fill-opacity',  style.opacity);
-      head.setAttribute('stroke',        'none');
+      head.setAttribute('stroke',        'rgba(14, 15, 19, 0.45)');
+      head.setAttribute('stroke-width',  '0.9');
+      head.setAttribute('stroke-linejoin', 'round');
       svg.appendChild(head);
     }
 
@@ -1245,6 +1436,42 @@
   }
 
   /**
+   * Format a score object into display text and tone ('pos' | 'neg' | 'neutral').
+   */
+  function formatScoreMeta(score) {
+    if (!score) return { text: '0.0', tone: 'neutral' };
+    if (score.type === 'mate') {
+      return {
+        text: `M${Math.abs(score.value)}`,
+        tone: score.value > 0 ? 'pos' : 'neg',
+      };
+    }
+    const pawns = score.value / 100;
+    const text = (pawns >= 0 ? '+' : '') + pawns.toFixed(1);
+    let tone = 'neutral';
+    if (score.value > 30) tone = 'pos';
+    else if (score.value < -30) tone = 'neg';
+    return { text, tone };
+  }
+
+  /**
+   * Update the Best Move hero card in the footer.
+   */
+  function setBestMoveSummary(shadowRoot, { evalText, moveText, depthText, tone }) {
+    const evalEl = shadowRoot.getElementById('ca-best-eval');
+    const moveEl = shadowRoot.getElementById('ca-best-move-value');
+    const depthEl = shadowRoot.getElementById('ca-best-depth');
+    if (evalEl) {
+      evalEl.textContent = evalText;
+      evalEl.classList.remove('ca-score-pos', 'ca-score-neg');
+      if (tone === 'pos') evalEl.classList.add('ca-score-pos');
+      else if (tone === 'neg') evalEl.classList.add('ca-score-neg');
+    }
+    if (moveEl) moveEl.textContent = moveText;
+    if (depthEl && depthText !== undefined) depthEl.textContent = depthText;
+  }
+
+  /**
    * Show a single status/placeholder message inside #ca-pv-lines safely.
    */
   function showPVMessage(shadowRoot, text) {
@@ -1264,26 +1491,32 @@
     const pvContainer = shadowRoot.getElementById('ca-pv-lines');
     if (!pvContainer) return;
 
-    const rankColors = ['#4ade80', '#eab308', '#f97316'];
+    const rankColors = ['#4ade80', '#eab308', '#fb923c'];
 
     pvContainer.textContent = '';
+
+    if (lines && lines.length > 0) {
+      const top = lines[0];
+      const topMeta = formatScoreMeta(top.score);
+      const topMove = (top.pv && top.pv[0]) ? top.pv[0] : '—';
+      const topDepth = top.depth != null ? `D${top.depth}` : `D${analysisDepth}`;
+      setBestMoveSummary(shadowRoot, {
+        evalText: topMeta.text,
+        moveText: topMove,
+        depthText: topDepth,
+        tone: topMeta.tone,
+      });
+    }
 
     for (let i = 0; i < Math.min(lines.length, 3); i++) {
       const line = lines[i];
       const pvEl = document.createElement('div');
       pvEl.className = 'ca-pv-line';
 
-      let scoreText;
+      const scoreMeta = formatScoreMeta(line.score);
       let scoreClass = 'ca-pv-score';
-      if (line.score.type === 'mate') {
-        scoreText = `M${Math.abs(line.score.value)}`;
-        scoreClass += line.score.value > 0 ? ' ca-score-pos' : ' ca-score-neg';
-      } else {
-        const pawns = line.score.value / 100;
-        scoreText = (pawns >= 0 ? '+' : '') + pawns.toFixed(1);
-        if (line.score.value > 30) scoreClass += ' ca-score-pos';
-        else if (line.score.value < -30) scoreClass += ' ca-score-neg';
-      }
+      if (scoreMeta.tone === 'pos') scoreClass += ' ca-score-pos';
+      else if (scoreMeta.tone === 'neg') scoreClass += ' ca-score-neg';
 
       const movesText = (line.pv || []).slice(0, 5).join(' ');
 
@@ -1294,7 +1527,7 @@
 
       const scoreSpan = document.createElement('span');
       scoreSpan.className = scoreClass;
-      scoreSpan.textContent = scoreText;
+      scoreSpan.textContent = scoreMeta.text;
 
       const movesSpan = document.createElement('span');
       movesSpan.className = 'ca-pv-moves';
@@ -1343,17 +1576,22 @@
   // ===========================================================================
 
   function setupUIEventListeners(shadowRoot, container) {
-    // Minimize button — collapse/expand the body
+    // Minimize button — collapse/expand toolbar, body, and footer
     const minimizeBtn = shadowRoot.getElementById('ca-minimize-btn');
     if (minimizeBtn) {
       minimizeBtn.addEventListener('click', () => {
+        const toolbar = shadowRoot.getElementById('ca-toolbar');
         const body = shadowRoot.getElementById('ca-body');
         const footer = shadowRoot.getElementById('ca-footer');
         const isMinimized = body.style.display === 'none';
 
+        if (toolbar) toolbar.style.display = isMinimized ? '' : 'none';
         body.style.display = isMinimized ? '' : 'none';
         footer.style.display = isMinimized ? '' : 'none';
-        minimizeBtn.textContent = isMinimized ? '─' : '□';
+        minimizeBtn.replaceChildren(
+          createSvgIcon(isMinimized ? ['M3.5 8h9'] : ['M4 4h8v8H4z'])
+        );
+        minimizeBtn.title = isMinimized ? 'Minimize' : 'Expand';
       });
     }
 
@@ -1437,8 +1675,8 @@
       let dragOffsetY = 0;
 
       headerEl.addEventListener('mousedown', (e) => {
-        // Don't drag when clicking buttons/selects
-        if (e.target.tagName === 'BUTTON' || e.target.tagName === 'SELECT') return;
+        // Don't drag when clicking buttons/selects (including child SVG icons)
+        if (e.target.closest('button, select')) return;
 
         isDragging = true;
         const host = document.getElementById('chess-assistant-host');
@@ -1501,6 +1739,12 @@
 
         ui.setStatus(statusText, false);
         showPVMessage(ui.shadowRoot, statusText);
+        setBestMoveSummary(ui.shadowRoot, {
+          evalText: isCheckmate ? '#' : '½',
+          moveText: isCheckmate ? 'Checkmate' : 'No legal moves',
+          depthText: 'END',
+          tone: 'neutral',
+        });
         return;
       }
 
@@ -1540,6 +1784,16 @@
 
       if (progData.score) {
         ui.updateEval(progData.score);
+      }
+      if (progData.score || progData.pv) {
+        const meta = formatScoreMeta(progData.score);
+        const moveText = (progData.pv && progData.pv[0]) ? progData.pv[0] : 'Calculating';
+        setBestMoveSummary(ui.shadowRoot, {
+          evalText: meta.text,
+          moveText,
+          depthText: progData.depth ? `D${progData.depth}` : `D${analysisDepth}`,
+          tone: meta.tone,
+        });
       }
       ui.setStatus(`Analyzing... depth ${progData.depth || '?'}`, true);
     }
