@@ -499,6 +499,22 @@
       if (areaName !== 'local' || !changes[STORAGE_KEY]) return;
       const incoming = validateSettings(changes[STORAGE_KEY].newValue);
       if (consumeSelfSnapshot(incoming)) return;
+      const oldRaw = changes[STORAGE_KEY].oldValue && typeof changes[STORAGE_KEY].oldValue === 'object'
+        ? validateSettings(changes[STORAGE_KEY].oldValue)
+        : null;
+      if (
+        (currentSettings.playerColor === 'white' || currentSettings.playerColor === 'black') &&
+        incoming.playerColor === 'auto'
+      ) {
+        const changedFromOld = oldRaw
+          ? diffChangedKeys(oldRaw, incoming)
+          : diffChangedKeys(currentSettings, incoming);
+        const isExclusiveAutoReset =
+          changedFromOld.length === 1 && changedFromOld[0] === 'playerColor';
+        if (!isExclusiveAutoReset) {
+          incoming.playerColor = currentSettings.playerColor;
+        }
+      }
       if (JSON.stringify(incoming) === JSON.stringify(currentSettings)) return;
       const changedKeys = diffChangedKeys(currentSettings, incoming);
       currentSettings = incoming;

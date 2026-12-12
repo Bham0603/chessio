@@ -66,7 +66,12 @@
     // How to detect if the board is flipped (Black's perspective)
     // Chess.com adds a "flipped" class to the board element
     isFlipped: (boardEl) => {
-      return boardEl.classList.contains('flipped');
+      return !!(
+        boardEl &&
+        ((boardEl.classList && boardEl.classList.contains('flipped')) ||
+          (typeof boardEl.hasAttribute === 'function' && boardEl.hasAttribute('flipped')) ||
+          (typeof boardEl.getAttribute === 'function' && boardEl.getAttribute('data-flipped') === 'true'))
+      );
     },
   };
 
@@ -1067,7 +1072,7 @@
 
     if (site === 'lichess') {
       const boardEl = document.querySelector(LICHESS_CONFIG.boardSelector);
-      const wrap = boardEl ? boardEl.closest('.cg-wrap') : null;
+      const wrap = boardEl ? boardEl.closest('.cg-wrap, .orientation-black') : null;
       if ((wrap && wrap.classList.contains('orientation-black')) || LICHESS_CONFIG.isFlipped()) {
         return 'black';
       }
@@ -1086,11 +1091,16 @@
     if (site === 'chesscom') {
       // Check bottom player component color indicators if present on Chess.com
       const bottomPlayer = document.querySelector(
-        '.board-layout-bottom .clock-component, .player-bottom .clock-component'
+        '.board-layout-bottom .clock-component, .player-bottom .clock-component, .clock-bottom, .board-layout-bottom [data-color]'
       );
       if (bottomPlayer) {
-        if (bottomPlayer.classList.contains('clock-black')) return 'black';
-        if (bottomPlayer.classList.contains('clock-white')) return 'white';
+        const dc = typeof bottomPlayer.getAttribute === 'function' ? bottomPlayer.getAttribute('data-color') : '';
+        if ((bottomPlayer.classList && bottomPlayer.classList.contains('clock-black')) || dc === 'black') {
+          return 'black';
+        }
+        if ((bottomPlayer.classList && bottomPlayer.classList.contains('clock-white')) || dc === 'white') {
+          return 'white';
+        }
       }
     }
     return autoDetectBoardOrientation();
@@ -1397,6 +1407,10 @@
     lastEffectiveColor = curPlayerColor;
     lastEffectiveOrientation = curOrientation;
 
+    if (colorChanged && window.__chessAssistantUI && window.__chessAssistantUI.shadowRoot) {
+      syncSettingsDrawerUI(window.__chessAssistantUI.shadowRoot, getSettings());
+    }
+
     if (posChanged) {
       syncLiveGameHistory(fen, prevLiveFen);
       console.log('[Chessio] New position detected:', fen);
@@ -1504,7 +1518,10 @@
       ui.updateArrows([], boardOrientation);
       ui.updatePVLines([], fen);
       refreshSuggestionView(ui.shadowRoot, fen);
-      ui.setStatus(`Waiting (opponent turn) · ${isHumanMode ? modeLabel : `MPV ${multiPV}`}`, 'idle');
+      ui.setStatus(
+        `Waiting (${sideToMove === 'white' ? 'White' : 'Black'} turn · You: ${playerColor === 'white' ? 'White' : 'Black'}) · ${isHumanMode ? modeLabel : `MPV ${multiPV}`}`,
+        'idle'
+      );
       updateEngineCenterState('ready', 'Opponent turn');
       showPVMessage(ui.shadowRoot, 'Opponent to move…');
       setBestMoveSummary(ui.shadowRoot, { evalText: '—', moveText: 'Opponent turn', depthText: 'WAIT', tone: 'neutral' });
@@ -1690,7 +1707,11 @@
         (m) =>
           m.type === 'childList' ||
           (m.type === 'attributes' &&
-            (m.attributeName === 'class' || m.attributeName === 'style' || m.attributeName === 'transform'))
+            (m.attributeName === 'class' ||
+              m.attributeName === 'style' ||
+              m.attributeName === 'transform' ||
+              m.attributeName === 'flipped' ||
+              m.attributeName === 'data-flipped'))
       );
       if (hasRelevantChange) onBoardChange();
     };
@@ -1699,7 +1720,7 @@
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['class', 'style', 'transform'],
+      attributeFilter: ['class', 'style', 'transform', 'flipped', 'data-flipped'],
     };
 
     boardObserver = new MutationObserver(observerCallback);
@@ -5777,9 +5798,26 @@
     });
 
     const activePlayerColor = settings.playerColor || 'auto';
+    const resolvedPlayerColor = detectPlayerColor();
+    const colorSwitchEl = shadowRoot.getElementById('ca-color-switch');
+    if (colorSwitchEl) {
+      colorSwitchEl.dataset.selectedMode = activePlayerColor;
+      colorSwitchEl.dataset.resolvedColor = resolvedPlayerColor;
+    }
     shadowRoot.querySelectorAll('[data-player-color]').forEach((el) => {
       el.classList.toggle('ca-active', el.dataset.playerColor === activePlayerColor);
+      if (el.dataset.playerColor === 'auto') {
+        el.title = activePlayerColor === 'auto'
+          ? `Auto-detect player color (detected: ${resolvedPlayerColor === 'black' ? 'Black ♚' : 'White ♔'})`
+          : 'Auto-detect player color';
+      }
     });
+    const myMovesBtnEl = shadowRoot.getElementById('ca-mymoves-btn');
+    if (myMovesBtnEl) {
+      myMovesBtnEl.title = settings.myMovesOnly
+        ? `Only show ${resolvedPlayerColor === 'black' ? 'Black' : 'White'}'s best moves (hide opponent's)`
+        : 'Showing best move for whoever is to move';
+    }
 
     const autoMode = settings.autoAnalysis !== false ? 'auto' : 'manual';
     shadowRoot.querySelectorAll('[data-setting-auto-analysis]').forEach((el) => {
@@ -6068,8 +6106,17 @@
     shadowRoot.querySelectorAll('[data-player-color]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const mode = btn.dataset.playerColor;
-        const label = mode === 'auto' ? 'Auto' : mode === 'white' ? 'White ♔' : 'Black ♚';
+        const resolved = mode === 'auto' ? autoDetectPlayerColor() : mode;
+        const label = mode === 'auto'
+          ? `Auto (${resolved === 'black' ? 'Black ♚' : 'White ♔'})`
+          : (mode === 'white' ? 'White ♔' : 'Black ♚');
         syncAndApply({ playerColor: mode }, `Player: ${label}`, true);
+        lastEffectiveColor = resolved;
+        if (!getActiveAnalysisFEN() && !getSettings().puzzleMode) {
+          const curFen = extractFEN();
+          if (curFen) lastFEN = curFen;
+        }
+        refreshBoardForCurrentContext(shadowRoot);
         analyzeCurrentPosition();
       });
     });
@@ -6081,8 +6128,9 @@
         myMovesOnly = !myMovesOnly;
         updateSettings({ myMovesOnly }, true);
         myMovesBtn.classList.toggle('ca-toggle-on', myMovesOnly);
+        const curPlayer = detectPlayerColor();
         myMovesBtn.title = myMovesOnly
-          ? "Only show YOUR best moves (hide opponent's)"
+          ? `Only show ${curPlayer === 'black' ? 'Black' : 'White'}'s best moves (hide opponent's)`
           : 'Showing best move for whoever is to move';
         console.log('[Chess Assistant] My-moves-only:', myMovesOnly);
         analyzeCurrentPosition();
@@ -7186,6 +7234,10 @@
         );
         if (needsAnalysisRefresh) {
           refreshAnalysisPanel(shadowRoot);
+        }
+        if (!changed || changed.includes('playerColor') || changed.includes('myMovesOnly')) {
+          lastEffectiveColor = detectPlayerColor();
+          analyzeCurrentPosition(false);
         }
       });
     }
