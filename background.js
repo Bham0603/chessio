@@ -197,6 +197,7 @@ chrome.action.onClicked.addListener(async (tab) => {
       files: [
         'src/core/namespace.js',
         'src/core/chess-rules.js',
+        'src/engine/human-mode.js',
         'src/core/storage.js',
         'src/core/sound.js',
         'src/ui/shortcuts.js',
