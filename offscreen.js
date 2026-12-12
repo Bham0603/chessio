@@ -368,6 +368,7 @@ function handleEngineOutput(line) {
           depth: (result.lines[0] && result.lines[0].depth) || 0,
         });
       }
+      if (result.lines.length > maxLines) result.lines.length = maxLines;
       result.lines.forEach((l, i) => { l.rank = i + 1; });
     }
 

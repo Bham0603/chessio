@@ -25,6 +25,19 @@
   const VALID_ENGINE_MODES = ['engine', 'human'];
   const VALID_HUMAN_SKILLS = ['beginner', 'intermediate', 'advanced', 'expert', 'custom'];
   const VALID_HUMAN_STYLES = ['balanced', 'aggressive', 'defensive', 'positional', 'tactical', 'risky'];
+  const VALID_BLIND_PRESETS = ['hide_all', 'hide_opponent', 'hide_own'];
+  const VALID_PUZZLE_DIFFS = ['all', 'beginner', 'intermediate', 'advanced'];
+  const VALID_PUZZLE_THEMES = [
+    'all',
+    'mate_in_n',
+    'mate_in_1',
+    'mate_in_2',
+    'mate_in_3',
+    'fork',
+    'pin',
+    'skewer',
+    'discovered_attack',
+  ];
 
   const DEFAULT_SHORTCUTS = {
     togglePanel: 'Ctrl+Shift+A',
@@ -67,6 +80,21 @@
       tactics: true,
       attacked: true,
     },
+    blindMode: false,
+    blindPreset: 'hide_all',
+    blindHideCoords: false,
+    blindHideArrows: false,
+    puzzleMode: false,
+    puzzleDifficulty: 'all',
+    puzzleTheme: 'all',
+    puzzleStats: {
+      solved: 0,
+      failed: 0,
+      streak: 0,
+      bestStreak: 0,
+      solvedIds: [],
+      recent: [],
+    },
     myMovesOnly: true,
     playerColor: 'auto',
     boardOrientation: 'auto',
@@ -88,6 +116,11 @@
       ...DEFAULTS,
       position: { ...DEFAULTS.position },
       threatOverlays: { ...DEFAULTS.threatOverlays },
+      puzzleStats: {
+        ...DEFAULTS.puzzleStats,
+        solvedIds: [],
+        recent: [],
+      },
       shortcuts: { ...DEFAULT_SHORTCUTS },
     };
   }
@@ -164,6 +197,44 @@
           out.threatOverlays[k] = migrated.threatOverlays[k];
         }
       }
+    }
+    out.blindMode = typeof migrated.blindMode === 'boolean' ? migrated.blindMode : DEFAULTS.blindMode;
+    if (VALID_BLIND_PRESETS.includes(migrated.blindPreset)) {
+      out.blindPreset = migrated.blindPreset;
+    }
+    out.blindHideCoords = typeof migrated.blindHideCoords === 'boolean' ? migrated.blindHideCoords : DEFAULTS.blindHideCoords;
+    out.blindHideArrows = typeof migrated.blindHideArrows === 'boolean' ? migrated.blindHideArrows : DEFAULTS.blindHideArrows;
+    out.puzzleMode = typeof migrated.puzzleMode === 'boolean' ? migrated.puzzleMode : DEFAULTS.puzzleMode;
+    if (VALID_PUZZLE_DIFFS.includes(migrated.puzzleDifficulty)) {
+      out.puzzleDifficulty = migrated.puzzleDifficulty;
+    }
+    if (VALID_PUZZLE_THEMES.includes(migrated.puzzleTheme)) {
+      out.puzzleTheme = migrated.puzzleTheme;
+    }
+    if (migrated.puzzleStats && typeof migrated.puzzleStats === 'object') {
+      const ps = migrated.puzzleStats;
+      out.puzzleStats = {
+        solved: Math.max(0, Math.round(clamp(ps.solved, 0, 1000000, 0))),
+        failed: Math.max(0, Math.round(clamp(ps.failed, 0, 1000000, 0))),
+        streak: Math.max(0, Math.round(clamp(ps.streak, 0, 1000000, 0))),
+        bestStreak: Math.max(0, Math.round(clamp(ps.bestStreak, 0, 1000000, 0))),
+        solvedIds: Array.isArray(ps.solvedIds)
+          ? ps.solvedIds.filter((x) => typeof x === 'string' && x.length <= 64).slice(-100)
+          : [],
+        recent: Array.isArray(ps.recent)
+          ? ps.recent
+              .filter((r) => r && typeof r === 'object' && typeof r.id === 'string')
+              .slice(0, 25)
+              .map((r) => ({
+                id: String(r.id).slice(0, 64),
+                title: String(r.title || '').slice(0, 64),
+                theme: String(r.theme || '').slice(0, 32),
+                difficulty: String(r.difficulty || '').slice(0, 24),
+                solved: !!r.solved,
+                ts: typeof r.ts === 'number' && Number.isFinite(r.ts) ? r.ts : 0,
+              }))
+          : [],
+      };
     }
     out.myMovesOnly = typeof migrated.myMovesOnly === 'boolean' ? migrated.myMovesOnly : DEFAULTS.myMovesOnly;
     if (VALID_PLAYER_COLORS.includes(migrated.playerColor)) {
@@ -257,6 +328,22 @@
       threatOverlays: partial.threatOverlays
         ? { ...currentSettings.threatOverlays, ...partial.threatOverlays }
         : { ...currentSettings.threatOverlays },
+      puzzleStats: partial.puzzleStats
+        ? {
+            ...currentSettings.puzzleStats,
+            ...partial.puzzleStats,
+            solvedIds: Array.isArray(partial.puzzleStats.solvedIds)
+              ? partial.puzzleStats.solvedIds.slice(-100)
+              : (currentSettings.puzzleStats.solvedIds || []).slice(),
+            recent: Array.isArray(partial.puzzleStats.recent)
+              ? partial.puzzleStats.recent.slice(0, 25)
+              : (currentSettings.puzzleStats.recent || []).slice(),
+          }
+        : {
+            ...currentSettings.puzzleStats,
+            solvedIds: (currentSettings.puzzleStats.solvedIds || []).slice(),
+            recent: (currentSettings.puzzleStats.recent || []).slice(),
+          },
       shortcuts: partial.shortcuts
         ? { ...currentSettings.shortcuts, ...partial.shortcuts }
         : { ...currentSettings.shortcuts },
@@ -283,6 +370,11 @@
       ...currentSettings,
       position: { ...currentSettings.position },
       threatOverlays: { ...currentSettings.threatOverlays },
+      puzzleStats: {
+        ...currentSettings.puzzleStats,
+        solvedIds: (currentSettings.puzzleStats.solvedIds || []).slice(),
+        recent: (currentSettings.puzzleStats.recent || []).slice(),
+      },
       shortcuts: { ...currentSettings.shortcuts },
     };
   }
@@ -313,6 +405,9 @@
     VALID_ENGINE_MODES,
     VALID_HUMAN_SKILLS,
     VALID_HUMAN_STYLES,
+    VALID_BLIND_PRESETS,
+    VALID_PUZZLE_DIFFS,
+    VALID_PUZZLE_THEMES,
     load,
     get,
     update,

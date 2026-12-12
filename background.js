@@ -200,6 +200,8 @@ chrome.action.onClicked.addListener(async (tab) => {
         'src/engine/human-mode.js',
         'src/engine/threat-detection.js',
         'src/engine/suggestion-mode.js',
+        'src/training/blind-mode.js',
+        'src/training/puzzles.js',
         'src/core/storage.js',
         'src/core/sound.js',
         'src/ui/shortcuts.js',

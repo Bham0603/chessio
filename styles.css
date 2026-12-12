@@ -1393,3 +1393,123 @@
   flex-wrap: wrap;
   gap: 4px;
 }
+
+/* ── Milestone 6: Blind Mode & Puzzle Training ──────────────────────────────── */
+
+.ca-assist-pill.ca-active-blind {
+  background: rgba(167, 139, 250, 0.16);
+  border-color: rgba(167, 139, 250, 0.42);
+  color: #c4b5fd;
+}
+
+.ca-assist-pill.ca-active-puzzle {
+  background: var(--ca-accent-amber-bg);
+  border-color: var(--ca-accent-amber-border);
+  color: var(--ca-accent-amber);
+}
+
+.chess-assistant[data-theme='frosted-light'] .ca-assist-pill.ca-active-blind {
+  color: #5b21b6;
+}
+
+.ca-board.ca-blind-hide-coords .ca-square[data-rank-label]::before,
+.ca-board.ca-blind-hide-coords .ca-square[data-file-label]::after {
+  display: none;
+}
+
+.ca-square.ca-sq-puzzle-selected {
+  box-shadow: inset 0 0 0 2.5px var(--ca-accent-amber);
+  background-image: linear-gradient(rgba(251, 191, 36, 0.24), rgba(251, 191, 36, 0.24));
+}
+
+.ca-square.ca-sq-blind-correct {
+  box-shadow: inset 0 0 0 2.5px var(--ca-accent-green);
+  background-image: linear-gradient(rgba(74, 222, 128, 0.28), rgba(74, 222, 128, 0.28));
+}
+
+.ca-square.ca-sq-blind-miss {
+  box-shadow: inset 0 0 0 2.5px var(--ca-accent-red);
+  background-image: linear-gradient(rgba(248, 113, 113, 0.28), rgba(248, 113, 113, 0.28));
+}
+
+.ca-board.ca-board-interactive .ca-square {
+  cursor: pointer;
+}
+
+.ca-blind-panel,
+.ca-puzzle-panel {
+  margin-bottom: 7px;
+  padding: 7px 8px;
+  border-radius: var(--ca-radius-md);
+  background: var(--ca-bg-elevated);
+  border: 1px solid var(--ca-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ca-training-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.ca-training-meta {
+  font-family: var(--ca-font-mono);
+  font-size: 9.5px;
+  color: var(--ca-text-muted);
+}
+
+.ca-puzzle-form {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ca-text-input {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--ca-border);
+  background: var(--ca-bg-toolbar);
+  color: var(--ca-text-primary);
+  font-family: var(--ca-font-mono);
+  font-size: 10.5px;
+  outline: none;
+}
+
+.ca-text-input:focus {
+  border-color: var(--ca-border-bright);
+}
+
+.ca-puzzle-custom-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  border-radius: var(--ca-radius-sm);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--ca-border-subtle);
+}
+
+.ca-training-feedback {
+  font-size: 10.5px;
+  line-height: 1.35;
+  padding: 4px 7px;
+  border-radius: var(--ca-radius-sm);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--ca-border-subtle);
+  color: var(--ca-text-primary);
+}
+
+.ca-training-feedback.ca-ok {
+  border-color: var(--ca-accent-green-border);
+  background: var(--ca-accent-green-bg);
+}
+
+.ca-training-feedback.ca-err {
+  border-color: var(--ca-accent-red-border);
+  background: var(--ca-accent-red-bg);
+}

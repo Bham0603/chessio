@@ -931,6 +931,17 @@
   let selectedSuggestionIdx = 0;
   let selectedThreatId = null;
   let currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
+  let blindDrill = null;
+  let blindLastResult = null;
+  let blindStats = { total: 0, correct: 0, streak: 0 };
+  let blindPeekTimer = null;
+  let blindPeekUntil = 0;
+  let puzzleCatalogIdx = 0;
+  let puzzleSession = null;
+  let puzzleSelectedSq = null;
+  let puzzleCustomOpen = false;
+  let puzzleCustomPendingReqId = null;
+  let puzzlePendingCandidateMove = null;
   let activeRequestId = 0;
   let engineState = 'initializing';
   let observedBoardEl = null;
@@ -987,11 +998,16 @@
       selectedThreatId = null;
       currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
       console.log('[Chessio] New position detected:', fen);
+      if (getSettings().puzzleMode && puzzleSession) {
+        return; // Keep active puzzle board undisturbed while recording latest live FEN
+      }
       analyzeCurrentPosition(false);
     } else if (colorChanged) {
       console.log('[Chessio] Auto player color updated:', curPlayerColor);
+      if (getSettings().puzzleMode && puzzleSession) return;
       analyzeCurrentPosition(false);
     } else if (orientChanged && window.__chessAssistantUI) {
+      if (getSettings().puzzleMode && puzzleSession) return;
       window.__chessAssistantUI.updateBoard(fen, curOrientation);
       const orientLines = getArrowsLinesForView();
       if (orientLines) {
@@ -1006,6 +1022,9 @@
 
     const ui = window.__chessAssistantUI;
     const settings = getSettings();
+    if (settings.puzzleMode && puzzleSession && !forceRun) {
+      return;
+    }
     const playerColor = detectPlayerColor();
     const boardOrientation = resolveBoardOrientation();
     const isHumanMode = (settings.engineMode || 'engine') === 'human' && !!humanApi();
@@ -1025,7 +1044,7 @@
 
     const bestLabelEl = ui.shadowRoot ? ui.shadowRoot.getElementById('ca-best-label') : null;
     if (bestLabelEl) {
-      bestLabelEl.textContent = isHumanMode ? 'Human Move' : 'Best Move';
+      bestLabelEl.textContent = getSettings().puzzleMode ? 'Puzzle' : (isHumanMode ? 'Human Move' : 'Best Move');
     }
 
     lastEffectiveColor = playerColor;
@@ -1245,6 +1264,14 @@
     return (window.__chessio && window.__chessio.suggestions) || null;
   }
 
+  function blindApi() {
+    return (window.__chessio && window.__chessio.blind) || null;
+  }
+
+  function puzzlesApi() {
+    return (window.__chessio && window.__chessio.puzzles) || null;
+  }
+
   function getSettings() {
     return storageApi ? storageApi.get() : {
       layoutMode: 'full',
@@ -1272,6 +1299,14 @@
       suggestionQuizMode: false,
       threatDetection: false,
       threatOverlays: { checksAndMates: true, hanging: true, tactics: true, attacked: true },
+      blindMode: false,
+      blindPreset: 'hide_all',
+      blindHideCoords: false,
+      blindHideArrows: false,
+      puzzleMode: false,
+      puzzleDifficulty: 'all',
+      puzzleTheme: 'all',
+      puzzleStats: { solved: 0, failed: 0, streak: 0, bestStreak: 0, solvedIds: [], recent: [] },
       playerColor: 'auto',
       boardOrientation: 'auto',
       soundEnabled: false,
@@ -1701,7 +1736,29 @@
 
     assistLeft.appendChild(suggestToggleBtn);
     assistLeft.appendChild(threatsToggleBtn);
+
+    const assistRight = document.createElement('div');
+    assistRight.className = 'ca-toolbar-group';
+
+    const blindToggleBtn = document.createElement('button');
+    blindToggleBtn.type = 'button';
+    blindToggleBtn.className = 'ca-assist-pill';
+    blindToggleBtn.id = 'ca-blind-toggle-btn';
+    blindToggleBtn.title = 'Toggle Blind Mode (mask pieces & run visualization/coordinate drills)';
+    blindToggleBtn.textContent = 'Blind';
+
+    const puzzleToggleBtn = document.createElement('button');
+    puzzleToggleBtn.type = 'button';
+    puzzleToggleBtn.className = 'ca-assist-pill';
+    puzzleToggleBtn.id = 'ca-puzzle-toggle-btn';
+    puzzleToggleBtn.title = 'Toggle Puzzle & Tactical Training Mode';
+    puzzleToggleBtn.textContent = 'Puzzles';
+
+    assistRight.appendChild(blindToggleBtn);
+    assistRight.appendChild(puzzleToggleBtn);
+
     assistBar.appendChild(assistLeft);
+    assistBar.appendChild(assistRight);
 
     toolbar.appendChild(toolbarLeft);
     toolbar.appendChild(toolbarRight);
@@ -1842,10 +1899,20 @@
     threatPanel.className = 'ca-threat-panel ca-hidden';
     threatPanel.id = 'ca-threat-panel';
 
+    const blindPanel = document.createElement('div');
+    blindPanel.className = 'ca-blind-panel ca-hidden';
+    blindPanel.id = 'ca-blind-panel';
+
+    const puzzlePanel = document.createElement('div');
+    puzzlePanel.className = 'ca-puzzle-panel ca-hidden';
+    puzzlePanel.id = 'ca-puzzle-panel';
+
     footer.appendChild(bestCard);
     footer.appendChild(pvLinesEl);
     footer.appendChild(suggestPanel);
     footer.appendChild(threatPanel);
+    footer.appendChild(blindPanel);
+    footer.appendChild(puzzlePanel);
     footer.appendChild(statusBar);
 
     const settingsDrawer = buildSettingsDrawer();
@@ -1886,6 +1953,8 @@
 
     // ── Wire up event listeners ───────────────────────────────────────────
     setupUIEventListeners(shadowRoot, container);
+    if (initialSettings.blindMode) refreshBlindModeView(shadowRoot);
+    if (initialSettings.puzzleMode) startOrRefreshPuzzleMode(shadowRoot, false);
 
     // ── Expose UI API for content script ──────────────────────────────────
     window.__chessAssistantUI = {
@@ -1924,6 +1993,19 @@
   function updateMiniBoard(shadowRoot, fen, playerColor) {
     const boardEl = shadowRoot.getElementById('ca-board');
     if (!boardEl) return;
+
+    const settings = getSettings();
+    const bApi = blindApi();
+    const resolvedPlayer = detectPlayerColor();
+    const isPeeking = blindPeekUntil > Date.now();
+    const hideCoords = !!(bApi && settings.blindMode && settings.blindHideCoords && !isPeeking);
+    boardEl.classList.toggle('ca-blind-hide-coords', hideCoords);
+
+    const interactive = !!(
+      (settings.puzzleMode && puzzleSession && puzzleSession.status !== 'solved') ||
+      (settings.blindMode && blindDrill && blindDrill.subKind !== 'identify_square')
+    );
+    boardEl.classList.toggle('ca-board-interactive', interactive);
 
     // Parse FEN position part (before the space)
     const positionPart = fen.split(' ')[0];
@@ -1964,12 +2046,15 @@
         square.dataset.sq = sqName;
 
         const piece = rankData[col] || null;
-        square.textContent = piece ? (PIECE_UNICODE[piece] || '') : '';
+        const hidePiece = !!(piece && bApi && settings.blindMode && !isPeeking && bApi.shouldHidePiece(piece, settings, resolvedPlayer));
+        square.textContent = (piece && !hidePiece) ? (PIECE_UNICODE[piece] || '') : '';
         square.className = `ca-square ${
           (displayRow + displayCol) % 2 === 0 ? 'ca-light' : 'ca-dark'
         }`;
-        if (piece) {
+        if (piece && !hidePiece) {
           square.classList.add(piece === piece.toUpperCase() ? 'ca-white-piece' : 'ca-black-piece');
+        } else if (hidePiece) {
+          square.classList.add('ca-blind-masked');
         }
 
         // Edge coordinate labels (updated automatically when flipped)
@@ -2046,6 +2131,11 @@
 
     // Clear all existing arrows
     svg.replaceChildren();
+
+    const settings = getSettings();
+    if (settings.blindMode && settings.blindHideArrows && !(blindPeekUntil > Date.now())) {
+      return;
+    }
 
     if (!lines || lines.length === 0) return;
 
@@ -2357,7 +2447,10 @@
         'ca-sq-threat-critical',
         'ca-sq-threat-high',
         'ca-sq-threat-medium',
-        'ca-sq-threat-low'
+        'ca-sq-threat-low',
+        'ca-sq-puzzle-selected',
+        'ca-sq-blind-correct',
+        'ca-sq-blind-miss'
       );
       sqEl.title = '';
       const oldPip = sqEl.querySelector('.ca-threat-pip');
@@ -2415,6 +2508,22 @@
         const pip = document.createElement('span');
         pip.className = `ca-threat-pip ca-sev-${t.severity || 'medium'}`;
         sqEl.appendChild(pip);
+      }
+    }
+
+    // 3) Milestone 6: Puzzle source square selection & Blind Drill feedback highlight
+    if (settings.puzzleMode && puzzleSelectedSq) {
+      const pEl = boardEl.querySelector(`[data-sq="${puzzleSelectedSq}"]`);
+      if (pEl) pEl.classList.add('ca-sq-puzzle-selected');
+    }
+    if (settings.blindMode && blindLastResult) {
+      if (blindLastResult.targetSq) {
+        const tEl = boardEl.querySelector(`[data-sq="${blindLastResult.targetSq}"]`);
+        if (tEl) tEl.classList.add('ca-sq-blind-correct');
+      }
+      if (!blindLastResult.correct && blindLastResult.clickedSq) {
+        const mEl = boardEl.querySelector(`[data-sq="${blindLastResult.clickedSq}"]`);
+        if (mEl) mEl.classList.add('ca-sq-blind-miss');
       }
     }
   }
@@ -2689,6 +2798,434 @@
     applyBoardHighlights(shadowRoot);
   }
 
+  // ===========================================================================
+  // MILESTONE 6 — Blind Mode & Puzzle Training UI Rendering
+  // ===========================================================================
+
+  function puzzleBoardOrient() {
+    const orient = getSettings().boardOrientation || 'auto';
+    if (orient === 'white' || orient === 'black') return orient;
+    return puzzleSession ? puzzleSession.startTurn : resolveBoardOrientation();
+  }
+
+  function getActiveTrainingFen() {
+    if (getSettings().puzzleMode && puzzleSession) {
+      return puzzleSession.currentFen;
+    }
+    return lastFEN || lastAnalyzedFEN || (chessApi() ? chessApi().START_FEN : null);
+  }
+
+  function refreshBoardForCurrentContext(shadowRoot) {
+    if (!shadowRoot) return;
+    const settings = getSettings();
+    if (settings.puzzleMode && puzzleSession) {
+      updateMiniBoard(shadowRoot, puzzleSession.currentFen, puzzleBoardOrient());
+      updateArrows(shadowRoot, [], puzzleBoardOrient());
+    } else if (lastFEN || lastAnalyzedFEN) {
+      const f = lastFEN || lastAnalyzedFEN;
+      const orient = resolveBoardOrientation();
+      updateMiniBoard(shadowRoot, f, orient);
+      updateArrows(shadowRoot, getArrowsLinesForView() || [], orient);
+    }
+  }
+
+  function triggerBlindPeek(shadowRoot, durationMs = 2000) {
+    clearTimeout(blindPeekTimer);
+    blindPeekUntil = Date.now() + durationMs;
+    refreshBoardForCurrentContext(shadowRoot);
+    blindPeekTimer = setTimeout(() => {
+      blindPeekUntil = 0;
+      refreshBoardForCurrentContext(shadowRoot);
+    }, durationMs);
+  }
+
+  function startBlindDrill(shadowRoot, kind) {
+    const bApi = blindApi();
+    if (!bApi || !shadowRoot) return;
+    blindLastResult = null;
+    if (kind === 'coordinate') {
+      blindDrill = bApi.generateCoordinateDrill();
+    } else if (kind === 'recall') {
+      blindDrill = bApi.generateRecallDrill(getActiveTrainingFen());
+    } else if (kind === 'visualize') {
+      blindDrill = bApi.generateVisualizationDrill(getActiveTrainingFen(), 2);
+    } else {
+      blindDrill = null;
+    }
+    refreshBoardForCurrentContext(shadowRoot);
+    refreshBlindModeView(shadowRoot);
+  }
+
+  function refreshBlindModeView(shadowRoot) {
+    if (!shadowRoot) return;
+    const settings = getSettings();
+    const panel = shadowRoot.getElementById('ca-blind-panel');
+    const bApi = blindApi();
+
+    if (!settings.blindMode || !bApi) {
+      blindDrill = null;
+      blindLastResult = null;
+      if (panel) {
+        panel.classList.add('ca-hidden');
+        panel.textContent = '';
+      }
+      refreshBoardForCurrentContext(shadowRoot);
+      return;
+    }
+
+    if (!panel) {
+      refreshBoardForCurrentContext(shadowRoot);
+      return;
+    }
+
+    panel.classList.remove('ca-hidden');
+    panel.textContent = '';
+
+    const sub = document.createElement('div');
+    sub.className = 'ca-panel-subhead';
+    const titleSpan = document.createElement('span');
+    const pct = blindStats.total > 0 ? `${Math.round((blindStats.correct / blindStats.total) * 100)}%` : '—';
+    titleSpan.textContent = `Blindfold · ${blindStats.correct}/${blindStats.total} (${pct})`;
+
+    const rightBtns = document.createElement('div');
+    rightBtns.className = 'ca-training-actions';
+    const peekBtn = document.createElement('button');
+    peekBtn.type = 'button';
+    peekBtn.className = 'ca-mini-action';
+    peekBtn.id = 'ca-blind-peek-btn';
+    peekBtn.textContent = 'Peek 2s';
+    rightBtns.appendChild(peekBtn);
+    sub.appendChild(titleSpan);
+    sub.appendChild(rightBtns);
+    panel.appendChild(sub);
+
+    const drillBar = document.createElement('div');
+    drillBar.className = 'ca-training-actions';
+    for (const d of [
+      { id: 'free', label: 'Free' },
+      { id: 'coordinate', label: 'Coords' },
+      { id: 'recall', label: 'Recall' },
+      { id: 'visualize', label: 'Visualize' },
+    ]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      const isCur = (d.id === 'free' && !blindDrill) || (blindDrill && blindDrill.kind === d.id);
+      btn.className = `ca-mini-action${isCur ? ' ca-active' : ''}`;
+      btn.dataset.blindDrillKind = d.id;
+      btn.textContent = d.label;
+      drillBar.appendChild(btn);
+    }
+    panel.appendChild(drillBar);
+
+    if (blindDrill) {
+      const promptEl = document.createElement('div');
+      promptEl.className = 'ca-explain-text';
+      promptEl.textContent = blindDrill.prompt;
+      panel.appendChild(promptEl);
+
+      if (blindDrill.subKind === 'identify_square' && Array.isArray(blindDrill.choices)) {
+        const optWrap = document.createElement('div');
+        optWrap.className = 'ca-quiz-options';
+        for (const ch of blindDrill.choices) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'ca-mini-action';
+          btn.dataset.blindChoice = ch;
+          btn.textContent = ch;
+          optWrap.appendChild(btn);
+        }
+        panel.appendChild(optWrap);
+      }
+
+      if (blindLastResult) {
+        const fb = document.createElement('div');
+        fb.className = `ca-training-feedback ${blindLastResult.correct ? 'ca-ok' : 'ca-err'}`;
+        fb.textContent = blindLastResult.feedback;
+        panel.appendChild(fb);
+
+        const nextRow = document.createElement('div');
+        nextRow.className = 'ca-training-actions';
+        const nextBtn = document.createElement('button');
+        nextBtn.type = 'button';
+        nextBtn.className = 'ca-mini-action ca-active';
+        nextBtn.id = 'ca-blind-next-drill';
+        nextBtn.textContent = 'Next Drill';
+        nextRow.appendChild(nextBtn);
+        panel.appendChild(nextRow);
+      }
+    } else {
+      const note = document.createElement('div');
+      note.className = 'ca-training-meta';
+      note.textContent = `Mask: ${settings.blindPreset.replace('_', ' ')}${settings.blindHideCoords ? ' · Coords hidden' : ''}. Pick a drill above or play blindfold.`;
+      panel.appendChild(note);
+    }
+
+    refreshBoardForCurrentContext(shadowRoot);
+  }
+
+  function startOrRefreshPuzzleMode(shadowRoot, advanceNext = false) {
+    if (!shadowRoot) return;
+    const settings = getSettings();
+    const pApi = puzzlesApi();
+
+    if (!settings.puzzleMode || !pApi) {
+      puzzleSession = null;
+      puzzleSelectedSq = null;
+      puzzleCustomOpen = false;
+      puzzleCustomPendingReqId = null;
+      puzzlePendingCandidateMove = null;
+      const panel = shadowRoot.getElementById('ca-puzzle-panel');
+      if (panel) {
+        panel.classList.add('ca-hidden');
+        panel.textContent = '';
+      }
+      const bestLabelEl = shadowRoot.getElementById('ca-best-label');
+      if (bestLabelEl) {
+        bestLabelEl.textContent = settings.engineMode === 'human' ? 'Human Move' : 'Best Move';
+      }
+      if (lastFEN) {
+        analyzeCurrentPosition(false);
+      }
+      return;
+    }
+
+    let pool = pApi.filterCatalog(settings.puzzleDifficulty, settings.puzzleTheme);
+    if (pool.length === 0) pool = pApi.CATALOG;
+
+    if (!puzzleSession || advanceNext) {
+      const solvedIds = (settings.puzzleStats && settings.puzzleStats.solvedIds) || [];
+      const currentInPool = puzzleSession && !puzzleSession.isCustom && pool.some((p) => p.id === puzzleSession.id);
+      if (advanceNext && currentInPool) {
+        const start = (puzzleCatalogIdx + 1) % pool.length;
+        let nextIdx = start;
+        for (let offset = 0; offset < pool.length; offset++) {
+          const idx = (start + offset) % pool.length;
+          if (!solvedIds.includes(pool[idx].id)) {
+            nextIdx = idx;
+            break;
+          }
+        }
+        puzzleCatalogIdx = nextIdx;
+      } else {
+        const firstUnsolved = pool.findIndex((p) => !solvedIds.includes(p.id));
+        puzzleCatalogIdx = firstUnsolved >= 0 ? firstUnsolved : 0;
+      }
+
+      const chosen = pool[puzzleCatalogIdx] || pool[0];
+      puzzleSession = pApi.createSession(chosen);
+      puzzleSelectedSq = null;
+      puzzleCustomPendingReqId = null;
+      puzzlePendingCandidateMove = null;
+    }
+
+    // Stop host search so it doesn't clutter puzzle state
+    clearTimeout(analysisWatchdog);
+    activeRequestId++;
+    chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
+
+    const bestLabelEl = shadowRoot.getElementById('ca-best-label');
+    if (bestLabelEl) bestLabelEl.textContent = 'Puzzle';
+    setBestMoveSummary(shadowRoot, {
+      evalText: puzzleSession.startTurn === 'white' ? '♔' : '♚',
+      moveText: puzzleSession.title,
+      depthText: (pApi.THEMES[puzzleSession.theme] || puzzleSession.theme).slice(0, 10),
+      tone: 'neutral',
+    });
+    updateArrows(shadowRoot, [], puzzleBoardOrient());
+    updateMiniBoard(shadowRoot, puzzleSession.currentFen, puzzleBoardOrient());
+    setStatus(shadowRoot, `Puzzle: ${puzzleSession.title} (${puzzleSession.startTurn} to move)`, 'active');
+    if (settings.threatDetection) refreshThreatDetection(shadowRoot, puzzleSession.currentFen);
+    refreshPuzzlePanel(shadowRoot);
+  }
+
+  function handlePuzzleMoveAttempt(shadowRoot, moveText) {
+    const pApi = puzzlesApi();
+    if (!shadowRoot || !pApi || !puzzleSession || !moveText) return;
+
+    const settings = getSettings();
+    // For open custom FEN without predefined solution or cached engine move, ask Stockfish first!
+    if (puzzleSession.isCustom && (!puzzleSession.solution || puzzleSession.solution.length === 0) && !puzzleSession.customEngineBestMove) {
+      const checkRes = chessApi() ? chessApi().makeMove(puzzleSession.currentFen, moveText) : null;
+      if (!checkRes && !/^[a-h][1-8][a-h][1-8]$/i.test(moveText.trim())) {
+        puzzleSession = { ...puzzleSession, lastFeedback: `Illegal move "${moveText}".` };
+        refreshPuzzlePanel(shadowRoot);
+        return;
+      }
+      puzzlePendingCandidateMove = moveText;
+      activeRequestId++;
+      puzzleCustomPendingReqId = activeRequestId;
+      puzzleSession = { ...puzzleSession, lastFeedback: `Checking "${moveText}" with Stockfish…` };
+      refreshPuzzlePanel(shadowRoot);
+      chrome.runtime.sendMessage({
+        type: 'ANALYZE_FEN',
+        fen: puzzleSession.currentFen,
+        depth: 14,
+        elo: 3600,
+        multiPV: 1,
+        hashMB: 16,
+        requestId: puzzleCustomPendingReqId,
+      }).catch(() => {});
+      return;
+    }
+
+    const res = pApi.submitMove(puzzleSession, moveText, {
+      engineBestMove: puzzleSession.customEngineBestMove || null,
+    });
+    puzzleSession = res.session;
+    puzzleSelectedSq = null;
+
+    if (res.solved) {
+      const nextStats = pApi.applyResultToStats(settings.puzzleStats, puzzleSession, true);
+      updateSettings({ puzzleStats: nextStats }, true);
+      syncSettingsDrawerUI(shadowRoot, getSettings());
+      soundApi.playCue('result');
+    } else if (res.wrongMove && !puzzleSession._recordedFail) {
+      puzzleSession._recordedFail = true;
+      const nextStats = pApi.applyResultToStats(settings.puzzleStats, puzzleSession, false);
+      updateSettings({ puzzleStats: nextStats }, true);
+      syncSettingsDrawerUI(shadowRoot, getSettings());
+    }
+
+    updateMiniBoard(shadowRoot, puzzleSession.currentFen, puzzleBoardOrient());
+    if (getSettings().threatDetection) refreshThreatDetection(shadowRoot, puzzleSession.currentFen);
+    refreshPuzzlePanel(shadowRoot);
+  }
+
+  function refreshPuzzlePanel(shadowRoot) {
+    if (!shadowRoot) return;
+    const settings = getSettings();
+    const panel = shadowRoot.getElementById('ca-puzzle-panel');
+    const pApi = puzzlesApi();
+
+    if (!settings.puzzleMode || !pApi || !puzzleSession) {
+      if (panel) {
+        panel.classList.add('ca-hidden');
+        panel.textContent = '';
+      }
+      return;
+    }
+
+    panel.classList.remove('ca-hidden');
+    panel.textContent = '';
+
+    const sub = document.createElement('div');
+    sub.className = 'ca-panel-subhead';
+    const themeTitle = pApi.THEMES[puzzleSession.theme] || puzzleSession.theme || 'Custom';
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = `${themeTitle} · ${puzzleSession.difficulty}`;
+
+    const topActions = document.createElement('div');
+    topActions.className = 'ca-training-actions';
+    for (const b of [
+      { id: 'ca-puzzle-from-board', text: 'From Board', title: 'Load current live game board into Puzzle Trainer' },
+      { id: 'ca-puzzle-custom-btn', text: 'Custom', active: puzzleCustomOpen, title: 'Load any custom FEN puzzle' },
+      { id: 'ca-puzzle-next-btn', text: 'Next', title: 'Load next puzzle matching filters' },
+    ]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `ca-mini-action${b.active ? ' ca-active' : ''}`;
+      btn.id = b.id;
+      btn.title = b.title;
+      btn.textContent = b.text;
+      topActions.appendChild(btn);
+    }
+    sub.appendChild(titleSpan);
+    sub.appendChild(topActions);
+    panel.appendChild(sub);
+
+    if (puzzleCustomOpen) {
+      const cBox = document.createElement('div');
+      cBox.className = 'ca-puzzle-custom-box';
+      const fenIn = document.createElement('input');
+      fenIn.type = 'text';
+      fenIn.className = 'ca-text-input';
+      fenIn.id = 'ca-puzzle-fen-input';
+      fenIn.placeholder = 'Paste FEN string...';
+      fenIn.value = puzzleSession.isCustom ? puzzleSession.fen : '';
+
+      const solIn = document.createElement('input');
+      solIn.type = 'text';
+      solIn.className = 'ca-text-input';
+      solIn.id = 'ca-puzzle-sol-input';
+      solIn.placeholder = 'Optional solution (e.g. Rd8# or empty to verify w/ engine)';
+
+      const loadRow = document.createElement('div');
+      loadRow.className = 'ca-training-actions';
+      const loadBtn = document.createElement('button');
+      loadBtn.type = 'button';
+      loadBtn.className = 'ca-mini-action ca-active';
+      loadBtn.id = 'ca-puzzle-load-fen-btn';
+      loadBtn.textContent = 'Load FEN';
+      loadRow.appendChild(loadBtn);
+
+      cBox.appendChild(fenIn);
+      cBox.appendChild(solIn);
+      cBox.appendChild(loadRow);
+      panel.appendChild(cBox);
+    }
+
+    const fbClass = puzzleSession.status === 'solved'
+      ? ' ca-ok'
+      : puzzleSession.status === 'failed'
+        ? ' ca-err'
+        : '';
+    const fb = document.createElement('div');
+    fb.className = `ca-training-feedback${fbClass}`;
+    fb.id = 'ca-puzzle-feedback';
+    fb.textContent = puzzleSession.lastFeedback;
+    panel.appendChild(fb);
+
+    // Move form (works in BOTH Full and Compact Mode!) + control actions
+    const form = document.createElement('form');
+    form.className = 'ca-puzzle-form';
+    form.id = 'ca-puzzle-form';
+    const moveIn = document.createElement('input');
+    moveIn.type = 'text';
+    moveIn.className = 'ca-text-input';
+    moveIn.id = 'ca-puzzle-move-input';
+    moveIn.placeholder = puzzleSession.status === 'solved' ? 'Solved! Click Next' : 'Click board squares or type SAN (e.g. Rd8#)';
+    moveIn.disabled = puzzleSession.status === 'solved';
+
+    const playBtn = document.createElement('button');
+    playBtn.type = 'submit';
+    playBtn.className = 'ca-mini-action ca-active';
+    playBtn.id = 'ca-puzzle-play-btn';
+    playBtn.textContent = 'Play';
+    playBtn.disabled = puzzleSession.status === 'solved';
+
+    form.appendChild(moveIn);
+    form.appendChild(playBtn);
+    panel.appendChild(form);
+
+    const ctlRow = document.createElement('div');
+    ctlRow.className = 'ca-panel-subhead';
+    const ctlBtns = document.createElement('div');
+    ctlBtns.className = 'ca-training-actions';
+    for (const c of [
+      { id: 'ca-puzzle-hint-btn', text: 'Hint' },
+      { id: 'ca-puzzle-sol-btn', text: 'Solution' },
+      { id: 'ca-puzzle-reset-btn', text: 'Retry' },
+    ]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ca-mini-action';
+      btn.id = c.id;
+      btn.textContent = c.text;
+      ctlBtns.appendChild(btn);
+    }
+    const stats = settings.puzzleStats || { solved: 0, streak: 0, bestStreak: 0 };
+    const statSpan = document.createElement('span');
+    statSpan.className = 'ca-training-meta';
+    statSpan.id = 'ca-puzzle-stats-bar';
+    statSpan.textContent = `Solved ${stats.solved || 0} · Streak ${stats.streak || 0} (Best ${stats.bestStreak || 0})`;
+
+    ctlRow.appendChild(ctlBtns);
+    ctlRow.appendChild(statSpan);
+    panel.appendChild(ctlRow);
+
+    applyBoardHighlights(shadowRoot);
+  }
+
   /**
    * Update the status indicator.
    * stateOrActive: boolean | 'active' | 'idle' | 'paused' | 'error'
@@ -2736,13 +3273,14 @@
     drawer.className = 'ca-settings-drawer';
     drawer.id = 'ca-settings-drawer';
 
-    // Tab Switcher: Engine Center | Suggest & Threats | Appearance & Panel
+    // Tab Switcher: Engine | Suggest | Blind & Puzzles | Panel
     const tabs = document.createElement('div');
     tabs.className = 'ca-drawer-tabs';
     for (const t of [
-      { id: 'engine', label: 'Engine Center' },
-      { id: 'assist', label: 'Suggest & Threats' },
-      { id: 'panel', label: 'Appearance' },
+      { id: 'engine', label: 'Engine' },
+      { id: 'assist', label: 'Suggest' },
+      { id: 'train', label: 'Train' },
+      { id: 'panel', label: 'Panel' },
     ]) {
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -3273,8 +3811,161 @@
     assistPane.appendChild(thrSec);
     assistPane.appendChild(assistNote);
 
+    // ── Pane 3: Blind Mode & Puzzle Training (Milestone 6) ────────────────
+    const trainPane = document.createElement('div');
+    trainPane.className = 'ca-drawer-pane';
+    trainPane.dataset.drawerPane = 'train';
+
+    const blindSec = document.createElement('div');
+    blindSec.className = 'ca-setting-section';
+    const blindTitle = document.createElement('div');
+    blindTitle.className = 'ca-setting-title';
+    blindTitle.textContent = 'Blind Mode Training';
+    blindSec.appendChild(blindTitle);
+
+    const blindToggleRow = document.createElement('div');
+    blindToggleRow.className = 'ca-setting-row';
+    const blindToggleLbl = document.createElement('span');
+    blindToggleLbl.textContent = 'Blindfold Mask';
+    const blindDrawerToggle = document.createElement('button');
+    blindDrawerToggle.type = 'button';
+    blindDrawerToggle.className = 'ca-pill';
+    blindDrawerToggle.id = 'ca-train-blind-toggle';
+    blindDrawerToggle.textContent = 'Off';
+    blindToggleRow.appendChild(blindToggleLbl);
+    blindToggleRow.appendChild(blindDrawerToggle);
+
+    const blindPresetCol = document.createElement('div');
+    blindPresetCol.className = 'ca-setting-col';
+    const blindPresetLbl = document.createElement('span');
+    blindPresetLbl.textContent = 'Hide Pieces';
+    const blindPresetPills = document.createElement('div');
+    blindPresetPills.className = 'ca-pill-group';
+    for (const bp of [
+      { id: 'hide_all', label: 'Hide All' },
+      { id: 'hide_opponent', label: 'Hide Opponent' },
+      { id: 'hide_own', label: 'Hide Own' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.blindPreset = bp.id;
+      p.textContent = bp.label;
+      blindPresetPills.appendChild(p);
+    }
+    blindPresetCol.appendChild(blindPresetLbl);
+    blindPresetCol.appendChild(blindPresetPills);
+
+    const blindExtraRow = document.createElement('div');
+    blindExtraRow.className = 'ca-setting-row';
+    const blindExtraPills = document.createElement('div');
+    blindExtraPills.className = 'ca-pill-group';
+    const hideCoordsBtn = document.createElement('button');
+    hideCoordsBtn.type = 'button';
+    hideCoordsBtn.className = 'ca-pill';
+    hideCoordsBtn.id = 'ca-train-blind-coords';
+    hideCoordsBtn.textContent = 'Hide Coords';
+    const hideArrowsBtn = document.createElement('button');
+    hideArrowsBtn.type = 'button';
+    hideArrowsBtn.className = 'ca-pill';
+    hideArrowsBtn.id = 'ca-train-blind-arrows';
+    hideArrowsBtn.textContent = 'Hide Arrows';
+    blindExtraPills.appendChild(hideCoordsBtn);
+    blindExtraPills.appendChild(hideArrowsBtn);
+    blindExtraRow.appendChild(blindExtraPills);
+
+    blindSec.appendChild(blindToggleRow);
+    blindSec.appendChild(blindPresetCol);
+    blindSec.appendChild(blindExtraRow);
+
+    const puzSec = document.createElement('div');
+    puzSec.className = 'ca-setting-section';
+    const puzTitle = document.createElement('div');
+    puzTitle.className = 'ca-setting-title';
+    puzTitle.textContent = 'Puzzle Trainer';
+    puzSec.appendChild(puzTitle);
+
+    const puzRow = document.createElement('div');
+    puzRow.className = 'ca-setting-row';
+    const puzLbl = document.createElement('span');
+    puzLbl.textContent = 'Puzzle Mode';
+    const puzDrawerToggle = document.createElement('button');
+    puzDrawerToggle.type = 'button';
+    puzDrawerToggle.className = 'ca-pill';
+    puzDrawerToggle.id = 'ca-train-puzzle-toggle';
+    puzDrawerToggle.textContent = 'Off';
+    puzRow.appendChild(puzLbl);
+    puzRow.appendChild(puzDrawerToggle);
+    puzSec.appendChild(puzRow);
+
+    const diffCol = document.createElement('div');
+    diffCol.className = 'ca-setting-col';
+    const diffLbl = document.createElement('span');
+    diffLbl.textContent = 'Difficulty';
+    const diffPills = document.createElement('div');
+    diffPills.className = 'ca-pill-group';
+    for (const d of [
+      { id: 'all', label: 'All' },
+      { id: 'beginner', label: 'Beginner' },
+      { id: 'intermediate', label: 'Interm.' },
+      { id: 'advanced', label: 'Advanced' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.puzzleDiff = d.id;
+      p.textContent = d.label;
+      diffPills.appendChild(p);
+    }
+    diffCol.appendChild(diffLbl);
+    diffCol.appendChild(diffPills);
+    puzSec.appendChild(diffCol);
+
+    const themeCol = document.createElement('div');
+    themeCol.className = 'ca-setting-col';
+    const themePuzLbl = document.createElement('span');
+    themePuzLbl.textContent = 'Theme';
+    const themePuzPills = document.createElement('div');
+    themePuzPills.className = 'ca-pill-group';
+    for (const pt of [
+      { id: 'all', label: 'All' },
+      { id: 'mate_in_n', label: 'Mate in N' },
+      { id: 'fork', label: 'Fork' },
+      { id: 'pin', label: 'Pin' },
+      { id: 'skewer', label: 'Skewer' },
+      { id: 'discovered_attack', label: 'Discovered' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.puzzleTheme = pt.id;
+      p.textContent = pt.label;
+      themePuzPills.appendChild(p);
+    }
+    themeCol.appendChild(themePuzLbl);
+    themeCol.appendChild(themePuzPills);
+    puzSec.appendChild(themeCol);
+
+    const statsRow = document.createElement('div');
+    statsRow.className = 'ca-setting-row';
+    const statsLabel = document.createElement('span');
+    statsLabel.id = 'ca-train-puzzle-stats';
+    statsLabel.textContent = 'Solved: 0 · Failed: 0 · Best streak: 0';
+    const resetStatsBtn = document.createElement('button');
+    resetStatsBtn.type = 'button';
+    resetStatsBtn.className = 'ca-pill';
+    resetStatsBtn.id = 'ca-train-reset-stats';
+    resetStatsBtn.textContent = 'Clear Stats';
+    statsRow.appendChild(statsLabel);
+    statsRow.appendChild(resetStatsBtn);
+    puzSec.appendChild(statsRow);
+
+    trainPane.appendChild(blindSec);
+    trainPane.appendChild(puzSec);
+
     drawer.appendChild(enginePane);
     drawer.appendChild(assistPane);
+    drawer.appendChild(trainPane);
     drawer.appendChild(panelPane);
     return drawer;
   }
@@ -3346,7 +4037,7 @@
     }
     const bestLblEl = shadowRoot.getElementById('ca-best-label');
     if (bestLblEl) {
-      bestLblEl.textContent = curEngineMode === 'human' ? 'Human Move' : 'Best Move';
+      bestLblEl.textContent = settings.puzzleMode ? 'Puzzle' : (curEngineMode === 'human' ? 'Human Move' : 'Best Move');
     }
 
     const curHumanSkill = settings.humanSkill || 'intermediate';
@@ -3419,6 +4110,45 @@
     shadowRoot.querySelectorAll('[data-threat-overlay]').forEach((btn) => {
       btn.classList.toggle('ca-active', ov[btn.dataset.threatOverlay] !== false);
     });
+
+    // Milestone 6: Blind Mode & Puzzle Training controls
+    const blindToolbarBtn = shadowRoot.getElementById('ca-blind-toggle-btn');
+    if (blindToolbarBtn) blindToolbarBtn.classList.toggle('ca-active-blind', !!settings.blindMode);
+    const puzzleToolbarBtn = shadowRoot.getElementById('ca-puzzle-toggle-btn');
+    if (puzzleToolbarBtn) puzzleToolbarBtn.classList.toggle('ca-active-puzzle', !!settings.puzzleMode);
+
+    const trBlindBtn = shadowRoot.getElementById('ca-train-blind-toggle');
+    if (trBlindBtn) {
+      trBlindBtn.classList.toggle('ca-active', !!settings.blindMode);
+      trBlindBtn.textContent = settings.blindMode ? 'Enabled' : 'Off';
+    }
+    const curBlindPreset = settings.blindPreset || 'hide_all';
+    shadowRoot.querySelectorAll('[data-blind-preset]').forEach((btn) => {
+      btn.classList.toggle('ca-active', btn.dataset.blindPreset === curBlindPreset);
+    });
+    const trBlindCoords = shadowRoot.getElementById('ca-train-blind-coords');
+    if (trBlindCoords) trBlindCoords.classList.toggle('ca-active', !!settings.blindHideCoords);
+    const trBlindArrows = shadowRoot.getElementById('ca-train-blind-arrows');
+    if (trBlindArrows) trBlindArrows.classList.toggle('ca-active', !!settings.blindHideArrows);
+
+    const trPuzBtn = shadowRoot.getElementById('ca-train-puzzle-toggle');
+    if (trPuzBtn) {
+      trPuzBtn.classList.toggle('ca-active', !!settings.puzzleMode);
+      trPuzBtn.textContent = settings.puzzleMode ? 'Active' : 'Off';
+    }
+    const curDiff = settings.puzzleDifficulty || 'all';
+    shadowRoot.querySelectorAll('[data-puzzle-diff]').forEach((btn) => {
+      btn.classList.toggle('ca-active', btn.dataset.puzzleDiff === curDiff);
+    });
+    const curTheme = settings.puzzleTheme || 'all';
+    shadowRoot.querySelectorAll('[data-puzzle-theme]').forEach((btn) => {
+      btn.classList.toggle('ca-active', btn.dataset.puzzleTheme === curTheme);
+    });
+    const puzStatsEl = shadowRoot.getElementById('ca-train-puzzle-stats');
+    if (puzStatsEl) {
+      const ps = settings.puzzleStats || { solved: 0, failed: 0, bestStreak: 0 };
+      puzStatsEl.textContent = `Solved: ${ps.solved || 0} · Failed: ${ps.failed || 0} · Best: ${ps.bestStreak || 0}`;
+    }
   }
 
   // ===========================================================================
@@ -3520,10 +4250,12 @@
       const currentOrient = resolveBoardOrientation();
       const nextOrient = currentOrient === 'white' ? 'black' : 'white';
       syncAndApply({ boardOrientation: nextOrient }, `Board view: ${nextOrient === 'white' ? 'White bottom' : 'Black bottom'}`, true);
-      if (lastFEN) {
+      if (getSettings().puzzleMode && puzzleSession) {
+        window.__chessAssistantUI.updateBoard(puzzleSession.currentFen, nextOrient);
+      } else if (lastFEN) {
         window.__chessAssistantUI.updateBoard(lastFEN, nextOrient);
         if (lastLines) {
-          window.__chessAssistantUI.updateArrows(lastLines, nextOrient);
+          window.__chessAssistantUI.updateArrows(getArrowsLinesForView(), nextOrient);
         }
       }
     };
@@ -3751,16 +4483,278 @@
     if (miniBoardEl) {
       miniBoardEl.addEventListener('click', (e) => {
         const settings = getSettings();
-        if (!settings.threatDetection || !currentThreatReport) return;
         const sqEl = e.target.closest ? e.target.closest('.ca-square') : null;
         const sq = sqEl && sqEl.dataset ? sqEl.dataset.sq : null;
         if (!sq) return;
+
+        // Priority 1: Blind Mode interactive drill square selection
+        if (settings.blindMode && blindDrill && blindDrill.subKind !== 'identify_square' && blindApi()) {
+          let evalRes = null;
+          if (blindDrill.kind === 'coordinate') evalRes = blindApi().evaluateCoordinateClick(blindDrill, sq);
+          else if (blindDrill.kind === 'recall') evalRes = blindApi().evaluateRecallAnswer(blindDrill, sq);
+          else if (blindDrill.kind === 'visualize') evalRes = blindApi().evaluateVisualizationClick(blindDrill, sq);
+          if (evalRes) {
+            blindStats.total++;
+            if (evalRes.correct) {
+              blindStats.correct++;
+              blindStats.streak++;
+            } else {
+              blindStats.streak = 0;
+            }
+            blindLastResult = evalRes;
+            refreshBlindModeView(shadowRoot);
+          }
+          return;
+        }
+
+        // Priority 2: Puzzle Mode interactive click-to-move
+        if (settings.puzzleMode && puzzleSession && puzzleSession.status !== 'solved' && chessApi()) {
+          const cState = chessApi().parseFEN(puzzleSession.currentFen);
+          const col = sq.charCodeAt(0) - 97;
+          const row = 8 - parseInt(sq[1], 10);
+          const pieceOnSq = cState && row >= 0 && row < 8 && col >= 0 && col < 8 ? cState.board[row][col] : null;
+          const ownPiece = !!(pieceOnSq && ((cState.turn === 'w' && pieceOnSq === pieceOnSq.toUpperCase()) || (cState.turn === 'b' && pieceOnSq === pieceOnSq.toLowerCase())));
+
+          if (!puzzleSelectedSq) {
+            if (ownPiece) {
+              puzzleSelectedSq = sq;
+              applyBoardHighlights(shadowRoot);
+            }
+            return;
+          }
+          if (puzzleSelectedSq === sq) {
+            puzzleSelectedSq = null;
+            applyBoardHighlights(shadowRoot);
+            return;
+          }
+          const attempt = puzzleSelectedSq + sq;
+          const isValidTry = chessApi().generateLegalMoves(cState).some((m) => m.uci.startsWith(attempt));
+          if (!isValidTry && ownPiece) {
+            puzzleSelectedSq = sq;
+            applyBoardHighlights(shadowRoot);
+            return;
+          }
+          puzzleSelectedSq = null;
+          handlePuzzleMoveAttempt(shadowRoot, attempt);
+          return;
+        }
+
+        // Priority 3: Threat square inspection
+        if (!settings.threatDetection || !currentThreatReport) return;
         const hit = getVisibleThreats(currentThreatReport, settings).find(
           (t) => t.targetSquare === sq || (Array.isArray(t.squares) && t.squares.includes(sq))
         );
         if (hit) {
           selectedThreatId = selectedThreatId === hit.id ? null : hit.id;
           refreshThreatDetection(shadowRoot, lastFEN || lastAnalyzedFEN);
+        }
+      });
+    }
+
+    // Milestone 6: Blind Mode & Puzzle Training Event Listeners
+    const handleToggleBlindMode = () => {
+      const nextVal = !getSettings().blindMode;
+      blindLastResult = null;
+      blindPeekUntil = 0;
+      const next = syncAndApply({ blindMode: nextVal }, nextVal ? 'Blind Mode enabled' : 'Blind Mode off', true);
+      soundApi.playCue('toggle', next);
+      refreshBlindModeView(shadowRoot);
+    };
+
+    const handleTogglePuzzleMode = () => {
+      const nextVal = !getSettings().puzzleMode;
+      const next = syncAndApply({ puzzleMode: nextVal }, nextVal ? 'Puzzle Mode active' : 'Puzzle Mode off', true);
+      soundApi.playCue('toggle', next);
+      startOrRefreshPuzzleMode(shadowRoot, false);
+    };
+
+    const blindBtnEl = shadowRoot.getElementById('ca-blind-toggle-btn');
+    if (blindBtnEl) blindBtnEl.addEventListener('click', handleToggleBlindMode);
+    const trBlindBtnEl = shadowRoot.getElementById('ca-train-blind-toggle');
+    if (trBlindBtnEl) trBlindBtnEl.addEventListener('click', handleToggleBlindMode);
+
+    const puzBtnEl = shadowRoot.getElementById('ca-puzzle-toggle-btn');
+    if (puzBtnEl) puzBtnEl.addEventListener('click', handleTogglePuzzleMode);
+    const trPuzBtnEl = shadowRoot.getElementById('ca-train-puzzle-toggle');
+    if (trPuzBtnEl) trPuzBtnEl.addEventListener('click', handleTogglePuzzleMode);
+
+    shadowRoot.querySelectorAll('[data-blind-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        syncAndApply({ blindPreset: btn.dataset.blindPreset }, null, true);
+        refreshBlindModeView(shadowRoot);
+      });
+    });
+
+    const trBlindCoordsBtn = shadowRoot.getElementById('ca-train-blind-coords');
+    if (trBlindCoordsBtn) {
+      trBlindCoordsBtn.addEventListener('click', () => {
+        syncAndApply({ blindHideCoords: !getSettings().blindHideCoords }, null, true);
+        refreshBlindModeView(shadowRoot);
+      });
+    }
+
+    const trBlindArrowsBtn = shadowRoot.getElementById('ca-train-blind-arrows');
+    if (trBlindArrowsBtn) {
+      trBlindArrowsBtn.addEventListener('click', () => {
+        syncAndApply({ blindHideArrows: !getSettings().blindHideArrows }, null, true);
+        refreshBlindModeView(shadowRoot);
+      });
+    }
+
+    const blindPanelEl = shadowRoot.getElementById('ca-blind-panel');
+    if (blindPanelEl) {
+      blindPanelEl.addEventListener('click', (e) => {
+        const peekHit = e.target.closest ? e.target.closest('#ca-blind-peek-btn') : null;
+        if (peekHit) {
+          triggerBlindPeek(shadowRoot, 2000);
+          return;
+        }
+        const kindBtn = e.target.closest ? e.target.closest('[data-blind-drill-kind]') : null;
+        if (kindBtn) {
+          startBlindDrill(shadowRoot, kindBtn.dataset.blindDrillKind);
+          return;
+        }
+        const choiceBtn = e.target.closest ? e.target.closest('[data-blind-choice]') : null;
+        if (choiceBtn && blindDrill && blindApi()) {
+          const evalRes = blindApi().evaluateRecallAnswer(blindDrill, choiceBtn.dataset.blindChoice);
+          if (evalRes) {
+            blindStats.total++;
+            if (evalRes.correct) { blindStats.correct++; blindStats.streak++; }
+            else { blindStats.streak = 0; }
+            blindLastResult = evalRes;
+            refreshBlindModeView(shadowRoot);
+          }
+          return;
+        }
+        const nextHit = e.target.closest ? e.target.closest('#ca-blind-next-drill') : null;
+        if (nextHit && blindDrill) {
+          startBlindDrill(shadowRoot, blindDrill.kind);
+        }
+      });
+    }
+
+    shadowRoot.querySelectorAll('[data-puzzle-diff]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        syncAndApply({ puzzleDifficulty: btn.dataset.puzzleDiff }, null, true);
+        if (getSettings().puzzleMode) startOrRefreshPuzzleMode(shadowRoot, true);
+      });
+    });
+
+    shadowRoot.querySelectorAll('[data-puzzle-theme]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        syncAndApply({ puzzleTheme: btn.dataset.puzzleTheme }, null, true);
+        if (getSettings().puzzleMode) startOrRefreshPuzzleMode(shadowRoot, true);
+      });
+    });
+
+    const resetPuzStatsBtn = shadowRoot.getElementById('ca-train-reset-stats');
+    if (resetPuzStatsBtn) {
+      resetPuzStatsBtn.addEventListener('click', () => {
+        syncAndApply({ puzzleStats: { solved: 0, failed: 0, streak: 0, bestStreak: 0, solvedIds: [], recent: [] } }, 'Puzzle stats cleared', true);
+        if (getSettings().puzzleMode) refreshPuzzlePanel(shadowRoot);
+      });
+    }
+
+    const puzPanelEl = shadowRoot.getElementById('ca-puzzle-panel');
+    if (puzPanelEl) {
+      puzPanelEl.addEventListener('submit', (e) => {
+        if (e.target && e.target.id === 'ca-puzzle-form') {
+          e.preventDefault();
+          const inp = shadowRoot.getElementById('ca-puzzle-move-input');
+          if (inp && inp.value.trim()) {
+            const val = inp.value.trim();
+            inp.value = '';
+            handlePuzzleMoveAttempt(shadowRoot, val);
+          }
+        }
+      });
+
+      puzPanelEl.addEventListener('click', (e) => {
+        const nextHit = e.target.closest ? e.target.closest('#ca-puzzle-next-btn') : null;
+        if (nextHit) {
+          startOrRefreshPuzzleMode(shadowRoot, true);
+          return;
+        }
+        const fromBoardHit = e.target.closest ? e.target.closest('#ca-puzzle-from-board') : null;
+        if (fromBoardHit && puzzlesApi()) {
+          const liveFen = lastFEN || extractFEN();
+          if (liveFen) {
+            const custom = puzzlesApi().createSession(liveFen, { title: 'Live Board Puzzle' });
+            if (custom) {
+              puzzleSession = custom;
+              puzzleSelectedSq = null;
+              puzzleCustomOpen = false;
+              updateMiniBoard(shadowRoot, puzzleSession.currentFen, puzzleBoardOrient());
+              refreshPuzzlePanel(shadowRoot);
+            }
+          }
+          return;
+        }
+        const customToggleHit = e.target.closest ? e.target.closest('#ca-puzzle-custom-btn') : null;
+        if (customToggleHit) {
+          puzzleCustomOpen = !puzzleCustomOpen;
+          refreshPuzzlePanel(shadowRoot);
+          return;
+        }
+        const loadFenHit = e.target.closest ? e.target.closest('#ca-puzzle-load-fen-btn') : null;
+        if (loadFenHit && puzzlesApi()) {
+          const fenVal = shadowRoot.getElementById('ca-puzzle-fen-input')?.value?.trim();
+          const solVal = shadowRoot.getElementById('ca-puzzle-sol-input')?.value?.trim() || '';
+          const created = puzzlesApi().createSession(fenVal, { solutionInput: solVal });
+          if (created) {
+            puzzleSession = created;
+            puzzleSelectedSq = null;
+            puzzleCustomOpen = false;
+            updateMiniBoard(shadowRoot, puzzleSession.currentFen, puzzleBoardOrient());
+            refreshPuzzlePanel(shadowRoot);
+          } else {
+            const fb = shadowRoot.getElementById('ca-puzzle-feedback');
+            if (fb) fb.textContent = 'Invalid FEN string — please check piece placement and turn.';
+          }
+          return;
+        }
+        const hintHit = e.target.closest ? e.target.closest('#ca-puzzle-hint-btn') : null;
+        if (hintHit && puzzleSession) {
+          puzzleSession = { ...puzzleSession, usedHint: true, lastFeedback: `Hint: ${puzzleSession.hint}` };
+          refreshPuzzlePanel(shadowRoot);
+          return;
+        }
+        const solHit = e.target.closest ? e.target.closest('#ca-puzzle-sol-btn') : null;
+        if (solHit && puzzleSession) {
+          if (Array.isArray(puzzleSession.solution) && puzzleSession.solution.length > 0 && chessApi()) {
+            const sans = chessApi().pvToSAN(puzzleSession.fen, puzzleSession.solution);
+            puzzleSession = { ...puzzleSession, lastFeedback: `Solution: ${sans.join(' → ')}. ${puzzleSession.explanation || ''}` };
+            refreshPuzzlePanel(shadowRoot);
+          } else if (puzzleSession.isCustom) {
+            activeRequestId++;
+            puzzleCustomPendingReqId = activeRequestId;
+            puzzlePendingCandidateMove = null;
+            puzzleSession = { ...puzzleSession, lastFeedback: 'Asking Stockfish for the best move…' };
+            refreshPuzzlePanel(shadowRoot);
+            chrome.runtime.sendMessage({
+              type: 'ANALYZE_FEN',
+              fen: puzzleSession.currentFen,
+              depth: 14,
+              elo: 3600,
+              multiPV: 1,
+              hashMB: 16,
+              requestId: puzzleCustomPendingReqId,
+            }).catch(() => {});
+          }
+          return;
+        }
+        const resetHit = e.target.closest ? e.target.closest('#ca-puzzle-reset-btn') : null;
+        if (resetHit && puzzleSession && puzzlesApi()) {
+          const origCat = !puzzleSession.isCustom
+            ? puzzlesApi().CATALOG.find((p) => p.id === puzzleSession.id)
+            : null;
+          puzzleSession = puzzlesApi().createSession(origCat || puzzleSession.fen, {
+            title: puzzleSession.title,
+            solutionInput: (puzzleSession.solution || []).join(' '),
+          });
+          puzzleSelectedSq = null;
+          updateMiniBoard(shadowRoot, puzzleSession.currentFen, puzzleBoardOrient());
+          refreshPuzzlePanel(shadowRoot);
         }
       });
     }
@@ -3878,6 +4872,14 @@
         selectedSuggestionIdx = 0;
         selectedThreatId = null;
         currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
+        blindDrill = null;
+        blindLastResult = null;
+        blindPeekUntil = 0;
+        puzzleSession = null;
+        puzzleSelectedSq = null;
+        puzzleCustomOpen = false;
+        refreshBlindModeView(shadowRoot);
+        startOrRefreshPuzzleMode(shadowRoot, false);
         refreshThreatDetection(shadowRoot, lastFEN);
         refreshSuggestionView(shadowRoot, lastFEN);
         soundApi.showToast(shadowRoot, 'Preferences reset', def.notificationsEnabled);
@@ -4054,7 +5056,7 @@
       updateEngineCenterState('ready');
       window.__chessAssistantUI.setStatus(readyLabel, 'active');
       soundApi.playCue('ready');
-      if (lastFEN && s.autoAnalysis !== false) {
+      if (lastFEN && s.autoAnalysis !== false && !(s.puzzleMode && puzzleSession)) {
         analyzeCurrentPosition(false);
       }
     }
@@ -4070,6 +5072,25 @@
       const data = message.data;
       if (!data) {
         console.warn('[Chess Assistant] ENGINE_RESULT received but data is missing');
+        return;
+      }
+
+      // Handle Stockfish evaluation triggered specifically for an open Custom FEN puzzle
+      if (puzzleCustomPendingReqId != null && data.requestId === puzzleCustomPendingReqId && getSettings().puzzleMode && puzzleSession) {
+        const pUi = window.__chessAssistantUI;
+        puzzleCustomPendingReqId = null;
+        if (data.fen && fenPositionKey(data.fen) !== fenPositionKey(puzzleSession.currentFen)) return;
+        const engineBest = data.bestMove && data.bestMove !== '(none)' ? data.bestMove : null;
+        puzzleSession.customEngineBestMove = engineBest;
+        if (puzzlePendingCandidateMove && engineBest && puzzlesApi()) {
+          const tryMove = puzzlePendingCandidateMove;
+          puzzlePendingCandidateMove = null;
+          handlePuzzleMoveAttempt(pUi.shadowRoot, tryMove);
+        } else if (engineBest) {
+          const san = formatMoveLabel(puzzleSession.currentFen, engineBest);
+          puzzleSession = { ...puzzleSession, lastFeedback: `Engine choice: ${san}. Play it on the board or click Next!` };
+          refreshPuzzlePanel(pUi.shadowRoot);
+        }
         return;
       }
 
@@ -4204,6 +5225,7 @@
       const ui = window.__chessAssistantUI;
       const progData = message.data;
       if (!progData) return;
+      if (getSettings().puzzleMode && puzzleSession) return;
 
       if (progData.requestId != null && progData.requestId !== activeRequestId) return;
       if (progData.fen && lastFEN && fenPositionKey(progData.fen) !== fenPositionKey(lastFEN)) return;
