@@ -924,6 +924,13 @@
 
   let myMovesOnly = true;
   let lastLines = null;
+  let lastRawLines = null;
+  let lastAnalyzedFEN = null;
+  let currentThreatReport = null;
+  let currentSuggestions = null;
+  let selectedSuggestionIdx = 0;
+  let selectedThreatId = null;
+  let currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
   let activeRequestId = 0;
   let engineState = 'initializing';
   let observedBoardEl = null;
@@ -972,6 +979,13 @@
 
     if (posChanged) {
       lastLines = null;
+      lastRawLines = null;
+      lastAnalyzedFEN = null;
+      currentThreatReport = null;
+      currentSuggestions = null;
+      selectedSuggestionIdx = 0;
+      selectedThreatId = null;
+      currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
       console.log('[Chessio] New position detected:', fen);
       analyzeCurrentPosition(false);
     } else if (colorChanged) {
@@ -979,8 +993,9 @@
       analyzeCurrentPosition(false);
     } else if (orientChanged && window.__chessAssistantUI) {
       window.__chessAssistantUI.updateBoard(fen, curOrientation);
-      if (lastLines) {
-        window.__chessAssistantUI.updateArrows(lastLines, curOrientation);
+      const orientLines = getArrowsLinesForView();
+      if (orientLines) {
+        window.__chessAssistantUI.updateArrows(orientLines, curOrientation);
       }
     }
   }
@@ -997,7 +1012,10 @@
     const hApi = humanApi();
     const skillProfile = isHumanMode ? hApi.getSkillProfile(settings.humanSkill, settings.humanCustomRating) : null;
     const styleProfile = isHumanMode ? hApi.getStyleProfile(settings.humanStyle) : null;
-    const multiPV = isHumanMode ? Math.max(5, settings.multiPV || 3) : (settings.multiPV || 3);
+    const baseMultiPV = settings.multiPV || 3;
+    const multiPV = isHumanMode
+      ? Math.max(5, baseMultiPV)
+      : (settings.suggestionMode ? Math.max(3, baseMultiPV) : baseMultiPV);
     const hashMB = settings.hashMB || 16;
     const autoAnalysis = settings.autoAnalysis !== false;
     const effectiveDepth = isHumanMode ? Math.min(analysisDepth, skillProfile.depthCap) : analysisDepth;
@@ -1014,6 +1032,8 @@
     lastEffectiveOrientation = boardOrientation;
 
     ui.updateBoard(fen, boardOrientation);
+    refreshThreatDetection(ui.shadowRoot, fen);
+    refreshSuggestionView(ui.shadowRoot, fen);
 
     const sideToMove = fen.split(' ')[1] === 'b' ? 'black' : 'white';
     const isMyTurn = sideToMove === playerColor;
@@ -1023,10 +1043,13 @@
     if (myMovesOnly && !isMyTurn && !forceRun) {
       clearTimeout(analysisWatchdog);
       lastLines = null;
+      lastRawLines = null;
+      currentSuggestions = null;
       lastAnalyzeRequest = null;
       chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
       ui.updateArrows([], boardOrientation);
       ui.updatePVLines([], fen);
+      refreshSuggestionView(ui.shadowRoot, fen);
       ui.setStatus(`Waiting (opponent turn) · ${isHumanMode ? modeLabel : `MPV ${multiPV}`}`, 'idle');
       updateEngineCenterState('ready', 'Opponent turn');
       showPVMessage(ui.shadowRoot, 'Opponent to move…');
@@ -1037,10 +1060,13 @@
     if (!autoAnalysis && !forceRun) {
       clearTimeout(analysisWatchdog);
       lastLines = null;
+      lastRawLines = null;
+      currentSuggestions = null;
       lastAnalyzeRequest = null;
       chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
       ui.updateArrows([], boardOrientation);
       ui.updatePVLines([], fen);
+      refreshSuggestionView(ui.shadowRoot, fen);
       ui.setStatus(`Paused (Manual) · ${isHumanMode ? modeLabel : `MPV ${multiPV} · ${eloLabel}`}`, 'paused');
       updateEngineCenterState('paused');
       showPVMessage(ui.shadowRoot, 'Manual mode — click Analyze (▶)');
@@ -1211,6 +1237,14 @@
     return (window.__chessio && window.__chessio.human) || null;
   }
 
+  function threatsApi() {
+    return (window.__chessio && window.__chessio.threats) || null;
+  }
+
+  function suggestionsApi() {
+    return (window.__chessio && window.__chessio.suggestions) || null;
+  }
+
   function getSettings() {
     return storageApi ? storageApi.get() : {
       layoutMode: 'full',
@@ -1233,6 +1267,11 @@
       humanSkill: 'intermediate',
       humanCustomRating: 1200,
       humanStyle: 'balanced',
+      suggestionMode: false,
+      showExplanations: true,
+      suggestionQuizMode: false,
+      threatDetection: false,
+      threatOverlays: { checksAndMates: true, hanging: true, tactics: true, attacked: true },
       playerColor: 'auto',
       boardOrientation: 'auto',
       soundEnabled: false,
@@ -1632,8 +1671,41 @@
     toolbarRight.appendChild(colorSwitch);
     toolbarRight.appendChild(myMovesBtn);
 
+    const assistBar = document.createElement('div');
+    assistBar.className = 'ca-assist-bar';
+    assistBar.id = 'ca-assist-bar';
+
+    const assistLeft = document.createElement('div');
+    assistLeft.className = 'ca-toolbar-group';
+
+    const suggestToggleBtn = document.createElement('button');
+    suggestToggleBtn.type = 'button';
+    suggestToggleBtn.className = 'ca-assist-pill';
+    suggestToggleBtn.id = 'ca-suggest-toggle-btn';
+    suggestToggleBtn.title = 'Toggle Suggestion Mode (explore candidate moves & explanations)';
+    suggestToggleBtn.textContent = 'Suggest';
+
+    const threatsToggleBtn = document.createElement('button');
+    threatsToggleBtn.type = 'button';
+    threatsToggleBtn.className = 'ca-assist-pill';
+    threatsToggleBtn.id = 'ca-threats-toggle-btn';
+    threatsToggleBtn.title = 'Toggle Threat Detection (highlight hanging, attacked, and tactical squares)';
+    const threatsBtnLabel = document.createElement('span');
+    threatsBtnLabel.textContent = 'Threats';
+    const threatsCountBadge = document.createElement('span');
+    threatsCountBadge.className = 'ca-assist-count ca-hidden';
+    threatsCountBadge.id = 'ca-threats-count';
+    threatsCountBadge.textContent = '0';
+    threatsToggleBtn.appendChild(threatsBtnLabel);
+    threatsToggleBtn.appendChild(threatsCountBadge);
+
+    assistLeft.appendChild(suggestToggleBtn);
+    assistLeft.appendChild(threatsToggleBtn);
+    assistBar.appendChild(assistLeft);
+
     toolbar.appendChild(toolbarLeft);
     toolbar.appendChild(toolbarRight);
+    toolbar.appendChild(assistBar);
 
     // ── Body (Mini-Board + Eval Bar) ──────────────────────────────────────
     const body = document.createElement('div');
@@ -1762,8 +1834,18 @@
     statusBar.appendChild(statusDot);
     statusBar.appendChild(statusText);
 
+    const suggestPanel = document.createElement('div');
+    suggestPanel.className = 'ca-suggest-panel ca-hidden';
+    suggestPanel.id = 'ca-suggest-panel';
+
+    const threatPanel = document.createElement('div');
+    threatPanel.className = 'ca-threat-panel ca-hidden';
+    threatPanel.id = 'ca-threat-panel';
+
     footer.appendChild(bestCard);
     footer.appendChild(pvLinesEl);
+    footer.appendChild(suggestPanel);
+    footer.appendChild(threatPanel);
     footer.appendChild(statusBar);
 
     const settingsDrawer = buildSettingsDrawer();
@@ -1878,6 +1960,9 @@
         const square = squares[squareIdx];
         if (!square) continue;
 
+        const sqName = String.fromCharCode(97 + col) + String(8 - row);
+        square.dataset.sq = sqName;
+
         const piece = rankData[col] || null;
         square.textContent = piece ? (PIECE_UNICODE[piece] || '') : '';
         square.className = `ca-square ${
@@ -1900,6 +1985,8 @@
         }
       }
     }
+
+    applyBoardHighlights(shadowRoot);
   }
 
   /**
@@ -2145,8 +2232,25 @@
 
     const rankColors = ['#4ade80', '#eab308', '#fb923c', '#60a5fa', '#c084fc'];
     const api = chessApi();
+    const settings = getSettings();
+    const isSuggest = !!settings.suggestionMode && currentSuggestions && Array.isArray(currentSuggestions.candidates);
+    const quizLocked = isSuggest && !!settings.suggestionQuizMode && !currentQuizState.revealed;
 
     pvContainer.textContent = '';
+
+    if (quizLocked) {
+      setBestMoveSummary(shadowRoot, {
+        evalText: '?',
+        moveText: 'Quiz: Pick Best',
+        depthText: lines?.[0]?.depth != null ? `D${lines[0].depth}` : `D${analysisDepth}`,
+        tone: 'neutral',
+      });
+      const qMsg = document.createElement('div');
+      qMsg.className = 'ca-pv-line ca-pv-loading';
+      qMsg.textContent = 'Quiz active — pick the strongest candidate below';
+      pvContainer.appendChild(qMsg);
+      return;
+    }
 
     if (lines && lines.length > 0) {
       const top = lines[0];
@@ -2167,6 +2271,11 @@
       const line = lines[i];
       const pvEl = document.createElement('div');
       pvEl.className = 'ca-pv-line';
+      if (isSuggest) {
+        pvEl.classList.add('ca-pv-selectable');
+        pvEl.dataset.candidateIdx = String(i);
+        if (i === selectedSuggestionIdx) pvEl.classList.add('ca-pv-selected');
+      }
 
       const scoreMeta = formatScoreMeta(line.score);
       let scoreClass = 'ca-pv-score';
@@ -2192,8 +2301,392 @@
       pvEl.appendChild(rankSpan);
       pvEl.appendChild(scoreSpan);
       pvEl.appendChild(movesSpan);
+
+      if (isSuggest && currentSuggestions.candidates[i]) {
+        const cand = currentSuggestions.candidates[i];
+        const tag = document.createElement('span');
+        tag.className = 'ca-pv-tag';
+        if (cand.tone === 'best') tag.classList.add('ca-tag-best');
+        else if (cand.tone === 'warn') tag.classList.add('ca-tag-warn');
+        else if (cand.tone === 'blunder') tag.classList.add('ca-tag-blunder');
+        tag.textContent = cand.tag;
+        pvEl.appendChild(tag);
+      }
+
       pvContainer.appendChild(pvEl);
     }
+  }
+
+  // ===========================================================================
+  // MILESTONE 5 — Suggestion Mode & Threat Detection Rendering
+  // ===========================================================================
+
+  function getVisibleThreats(report, settings) {
+    if (!report || !Array.isArray(report.threats)) return [];
+    const ov = (settings && settings.threatOverlays) || {
+      checksAndMates: true,
+      hanging: true,
+      tactics: true,
+      attacked: true,
+    };
+    return report.threats.filter((t) => {
+      if (!t || t.validated === false) return false;
+      if (t.type === 'check' || t.type === 'checkmate' || t.type === 'mate_threat') {
+        return ov.checksAndMates !== false;
+      }
+      if (t.type === 'hanging_piece') {
+        return ov.hanging !== false;
+      }
+      if (t.type === 'attacked_piece') {
+        return ov.attacked !== false;
+      }
+      return ov.tactics !== false;
+    });
+  }
+
+  function applyBoardHighlights(shadowRoot) {
+    const boardEl = shadowRoot ? shadowRoot.getElementById('ca-board') : null;
+    if (!boardEl) return;
+
+    const settings = getSettings();
+    const squares = boardEl.querySelectorAll('.ca-square');
+    squares.forEach((sqEl) => {
+      sqEl.classList.remove(
+        'ca-sq-cand-from',
+        'ca-sq-cand-to',
+        'ca-sq-threat-critical',
+        'ca-sq-threat-high',
+        'ca-sq-threat-medium',
+        'ca-sq-threat-low'
+      );
+      sqEl.title = '';
+      const oldPip = sqEl.querySelector('.ca-threat-pip');
+      if (oldPip) oldPip.remove();
+    });
+
+    // 1) Candidate highlight in Suggestion Mode
+    const quizLocked = !!settings.suggestionQuizMode && !currentQuizState.revealed;
+    if (settings.suggestionMode && !quizLocked && currentSuggestions && currentSuggestions.candidates.length > 0) {
+      const idx = Math.min(selectedSuggestionIdx, currentSuggestions.candidates.length - 1);
+      const uci = currentSuggestions.candidates[idx]?.uci;
+      if (uci && uci.length >= 4) {
+        const fromSq = uci.slice(0, 2);
+        const toSq = uci.slice(2, 4);
+        const fromEl = boardEl.querySelector(`[data-sq="${fromSq}"]`);
+        const toEl = boardEl.querySelector(`[data-sq="${toSq}"]`);
+        if (fromEl) fromEl.classList.add('ca-sq-cand-from');
+        if (toEl) toEl.classList.add('ca-sq-cand-to');
+      }
+    }
+
+    // 2) Threat Detection square highlights & tooltips
+    if (settings.threatDetection && currentThreatReport && currentThreatReport.valid) {
+      const sevOrder = { critical: 4, high: 3, medium: 2, low: 1 };
+      const visibleThreats = getVisibleThreats(currentThreatReport, settings);
+      const perSquare = {};
+
+      const markSq = (sqName, t) => {
+        if (!sqName) return;
+        const prev = perSquare[sqName];
+        if (!prev || (sevOrder[t.severity] || 0) > (sevOrder[prev.severity] || 0)) {
+          perSquare[sqName] = t;
+        }
+      };
+
+      for (const t of visibleThreats) {
+        if (t.id === selectedThreatId && Array.isArray(t.squares)) {
+          for (const s of t.squares) markSq(s, t);
+        } else {
+          markSq(t.targetSquare, t);
+          if (t.type === 'fork' || t.type === 'pin' || t.type === 'skewer' || t.type === 'discovered_attack') {
+            if (Array.isArray(t.squares)) {
+              for (const s of t.squares) markSq(s, t);
+            }
+          }
+        }
+      }
+
+      for (const sqName of Object.keys(perSquare)) {
+        const t = perSquare[sqName];
+        const sqEl = boardEl.querySelector(`[data-sq="${sqName}"]`);
+        if (!sqEl) continue;
+        sqEl.classList.add(`ca-sq-threat-${t.severity || 'medium'}`);
+        sqEl.title = `${t.categoryLabel}: ${t.explanation}`;
+        const pip = document.createElement('span');
+        pip.className = `ca-threat-pip ca-sev-${t.severity || 'medium'}`;
+        sqEl.appendChild(pip);
+      }
+    }
+  }
+
+  function refreshThreatDetection(shadowRoot, fen = (lastFEN || lastAnalyzedFEN)) {
+    if (!shadowRoot) return;
+    const settings = getSettings();
+    const panel = shadowRoot.getElementById('ca-threat-panel');
+    const countEl = shadowRoot.getElementById('ca-threats-count');
+    const tApi = threatsApi();
+
+    if (!settings.threatDetection || !tApi || !fen) {
+      currentThreatReport = null;
+      selectedThreatId = null;
+      if (panel) {
+        panel.classList.add('ca-hidden');
+        panel.textContent = '';
+      }
+      if (countEl) countEl.classList.add('ca-hidden');
+      applyBoardHighlights(shadowRoot);
+      return;
+    }
+
+    currentThreatReport = tApi.analyzePosition(fen);
+    const visibleThreats = getVisibleThreats(currentThreatReport, settings);
+
+    if (countEl) {
+      countEl.textContent = String(visibleThreats.length);
+      countEl.classList.toggle('ca-hidden', visibleThreats.length === 0);
+    }
+
+    if (!panel) {
+      applyBoardHighlights(shadowRoot);
+      return;
+    }
+
+    panel.classList.remove('ca-hidden');
+    panel.textContent = '';
+
+    const sub = document.createElement('div');
+    sub.className = 'ca-panel-subhead';
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = currentThreatReport.inCheck ? 'Threat Radar (In Check)' : 'Threat Detection';
+
+    const countsWrap = document.createElement('div');
+    countsWrap.className = 'ca-threat-counts';
+    for (const [sev, label] of [
+      ['critical', 'C'],
+      ['high', 'H'],
+      ['medium', 'M'],
+      ['low', 'L'],
+    ]) {
+      const n = visibleThreats.filter((t) => t.severity === sev).length;
+      if (n > 0) {
+        const chip = document.createElement('span');
+        chip.className = `ca-sev-chip ca-sev-${sev}`;
+        chip.textContent = `${n}${label}`;
+        countsWrap.appendChild(chip);
+      }
+    }
+    sub.appendChild(titleSpan);
+    sub.appendChild(countsWrap);
+    panel.appendChild(sub);
+
+    const listEl = document.createElement('div');
+    listEl.className = 'ca-threat-list';
+
+    if (visibleThreats.length === 0) {
+      const emptyMsg = document.createElement('div');
+      emptyMsg.className = 'ca-explain-text';
+      emptyMsg.textContent = currentThreatReport.terminal
+        ? (currentThreatReport.checkmate ? 'Checkmate — game over.' : 'Stalemate — no legal moves.')
+        : 'No active threats matching current overlay filters.';
+      listEl.appendChild(emptyMsg);
+    } else {
+      for (const t of visibleThreats.slice(0, 6)) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ca-threat-item';
+        btn.dataset.threatId = t.id;
+        if (t.id === selectedThreatId) btn.classList.add('ca-selected');
+
+        const badge = document.createElement('span');
+        badge.className = `ca-sev-chip ca-sev-${t.severity}`;
+        badge.textContent = t.severity.slice(0, 4).toUpperCase();
+
+        const desc = document.createElement('span');
+        desc.className = 'ca-threat-desc';
+        desc.textContent = `${t.categoryLabel}: ${t.explanation}`;
+
+        btn.appendChild(badge);
+        btn.appendChild(desc);
+        listEl.appendChild(btn);
+      }
+    }
+
+    panel.appendChild(listEl);
+    applyBoardHighlights(shadowRoot);
+  }
+
+  function getArrowsLinesForView() {
+    const settings = getSettings();
+    if (!lastLines || lastLines.length === 0) return lastLines;
+    if (!settings.suggestionMode) return lastLines;
+    if (settings.suggestionQuizMode && !currentQuizState.revealed) return [];
+    if (!currentSuggestions || !currentSuggestions.candidates || currentSuggestions.candidates.length === 0) {
+      return lastLines;
+    }
+
+    const idx = Math.min(selectedSuggestionIdx, currentSuggestions.candidates.length - 1);
+    const chosen = currentSuggestions.candidates[idx];
+    if (!chosen || idx === 0) return lastLines;
+
+    // Emphasize user-selected alternative candidate + optional reply preview
+    const altLine = {
+      rank: 1,
+      score: chosen.score,
+      pv: chosen.pvUci,
+      depth: chosen.depth,
+    };
+    const best = currentSuggestions.candidates[0];
+    const bestLine = best ? { rank: 2, score: best.score, pv: best.pvUci, depth: best.depth } : null;
+    return bestLine && best.uci !== chosen.uci ? [altLine, bestLine] : [altLine];
+  }
+
+  function buildQuizOrder(fen, candidates) {
+    if (!candidates || candidates.length === 0) return [];
+    const pool = candidates.slice(0, Math.min(4, candidates.length)).map((c) => c.uci);
+    // Deterministic rotate/shuffle based on FEN characters so #1 isn't always first button
+    let seed = 0;
+    for (let i = 0; i < fen.length; i++) seed = (seed * 31 + fen.charCodeAt(i)) >>> 0;
+    for (let i = pool.length - 1; i > 0; i--) {
+      seed = (1664525 * seed + 1013904223) >>> 0;
+      const j = seed % (i + 1);
+      const tmp = pool[i];
+      pool[i] = pool[j];
+      pool[j] = tmp;
+    }
+    return pool;
+  }
+
+  function refreshSuggestionView(shadowRoot, fen = (lastFEN || lastAnalyzedFEN)) {
+    if (!shadowRoot) return;
+    const settings = getSettings();
+    const panel = shadowRoot.getElementById('ca-suggest-panel');
+    const sApi = suggestionsApi();
+
+    if (!settings.suggestionMode || !sApi || !fen) {
+      currentSuggestions = null;
+      if (panel) {
+        panel.classList.add('ca-hidden');
+        panel.textContent = '';
+      }
+      if (lastLines && lastLines.length > 0) {
+        updatePVLines(shadowRoot, lastLines, fen);
+        updateArrows(shadowRoot, lastLines, resolveBoardOrientation());
+      }
+      applyBoardHighlights(shadowRoot);
+      return;
+    }
+
+    const sourceLines = (settings.engineMode === 'human' && lastRawLines && lastRawLines.length > 0)
+      ? lastRawLines
+      : (lastRawLines || lastLines);
+
+    if (!sourceLines || sourceLines.length === 0) {
+      currentSuggestions = null;
+      if (panel) {
+        panel.classList.remove('ca-hidden');
+        panel.textContent = '';
+        const note = document.createElement('div');
+        note.className = 'ca-explain-text';
+        note.textContent = 'Suggestion Mode ready — run analysis to inspect candidate lines & explanations.';
+        panel.appendChild(note);
+      }
+      applyBoardHighlights(shadowRoot);
+      return;
+    }
+
+    currentSuggestions = sApi.buildSuggestions(fen, sourceLines, { maxCandidates: 5 });
+    if (!currentSuggestions || !currentSuggestions.valid || currentSuggestions.candidates.length === 0) {
+      if (panel) {
+        panel.classList.add('ca-hidden');
+        panel.textContent = '';
+      }
+      applyBoardHighlights(shadowRoot);
+      return;
+    }
+
+    if (selectedSuggestionIdx >= currentSuggestions.candidates.length) {
+      selectedSuggestionIdx = 0;
+    }
+
+    // Re-render PV lines using Suggestion metadata (or Quiz lock)
+    const displayLinesForPV = settings.engineMode === 'human'
+      ? currentSuggestions.candidates.map((c) => ({ rank: c.rank, score: c.score, pv: c.pvUci, depth: c.depth }))
+      : lastLines;
+    updatePVLines(shadowRoot, displayLinesForPV, fen);
+    updateArrows(shadowRoot, getArrowsLinesForView(), resolveBoardOrientation());
+
+    if (panel) {
+      panel.classList.remove('ca-hidden');
+      panel.textContent = '';
+
+      const sub = document.createElement('div');
+      sub.className = 'ca-panel-subhead';
+
+      const selectedCand = currentSuggestions.candidates[selectedSuggestionIdx];
+      const titleSpan = document.createElement('span');
+      const isQuizLocked = !!settings.suggestionQuizMode && !currentQuizState.revealed;
+      titleSpan.textContent = isQuizLocked
+        ? 'Practice · Find Best Move'
+        : `#${selectedCand.rank} ${selectedCand.san} (${selectedCand.evalText} · ${selectedCand.deltaText})`;
+
+      const quizBtn = document.createElement('button');
+      quizBtn.type = 'button';
+      quizBtn.className = `ca-mini-action${settings.suggestionQuizMode ? ' ca-active' : ''}`;
+      quizBtn.id = 'ca-quiz-toggle-btn';
+      quizBtn.textContent = settings.suggestionQuizMode ? 'Quiz: On' : 'Quiz';
+      quizBtn.title = 'Practice identifying the best candidate before revealing';
+
+      sub.appendChild(titleSpan);
+      sub.appendChild(quizBtn);
+      panel.appendChild(sub);
+
+      if (isQuizLocked) {
+        if (currentQuizState.shuffledUcis.length === 0) {
+          currentQuizState.shuffledUcis = buildQuizOrder(fen, currentSuggestions.candidates);
+        }
+        const optWrap = document.createElement('div');
+        optWrap.className = 'ca-quiz-options';
+        for (const uci of currentQuizState.shuffledUcis) {
+          const cand = currentSuggestions.candidates.find((c) => c.uci === uci);
+          if (!cand) continue;
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'ca-mini-action';
+          btn.dataset.quizGuessUci = cand.uci;
+          btn.textContent = cand.san;
+          optWrap.appendChild(btn);
+        }
+        const revBtn = document.createElement('button');
+        revBtn.type = 'button';
+        revBtn.className = 'ca-mini-action';
+        revBtn.id = 'ca-quiz-reveal-btn';
+        revBtn.textContent = 'Reveal';
+        optWrap.appendChild(revBtn);
+        panel.appendChild(optWrap);
+      } else {
+        if (currentQuizState.guessResult) {
+          const qBox = document.createElement('div');
+          qBox.className = 'ca-quiz-feedback';
+          qBox.textContent = `${currentQuizState.guessResult.verdict} ${currentQuizState.guessResult.feedback}`;
+          panel.appendChild(qBox);
+        }
+        if (settings.showExplanations !== false && selectedCand.explanation) {
+          const rText = document.createElement('div');
+          rText.className = 'ca-explain-text';
+          rText.textContent = selectedCand.explanation.reasons.join(' ') || selectedCand.explanation.summary;
+          panel.appendChild(rText);
+
+          if (selectedCand.explanation.weaknesses && selectedCand.explanation.weaknesses.length > 0) {
+            const wText = document.createElement('div');
+            wText.className = 'ca-explain-weakness';
+            wText.textContent = selectedCand.explanation.weaknesses.join(' ');
+            panel.appendChild(wText);
+          }
+        }
+      }
+    }
+
+    applyBoardHighlights(shadowRoot);
   }
 
   /**
@@ -2243,12 +2736,13 @@
     drawer.className = 'ca-settings-drawer';
     drawer.id = 'ca-settings-drawer';
 
-    // Tab Switcher: Engine Center | Panel Settings
+    // Tab Switcher: Engine Center | Suggest & Threats | Appearance & Panel
     const tabs = document.createElement('div');
     tabs.className = 'ca-drawer-tabs';
     for (const t of [
       { id: 'engine', label: 'Engine Center' },
-      { id: 'panel', label: 'Appearance & Panel' },
+      { id: 'assist', label: 'Suggest & Threats' },
+      { id: 'panel', label: 'Appearance' },
     ]) {
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -2676,7 +3170,111 @@
     panelPane.appendChild(keySec);
     panelPane.appendChild(resetRow);
 
+    // ── Pane 2: Suggestion Mode & Threat Detection (Milestone 5) ────────────
+    const assistPane = document.createElement('div');
+    assistPane.className = 'ca-drawer-pane';
+    assistPane.dataset.drawerPane = 'assist';
+
+    const sugSec = document.createElement('div');
+    sugSec.className = 'ca-setting-section';
+    const sugTitle = document.createElement('div');
+    sugTitle.className = 'ca-setting-title';
+    sugTitle.textContent = 'Suggestion Mode';
+    sugSec.appendChild(sugTitle);
+
+    const sugRow = document.createElement('div');
+    sugRow.className = 'ca-setting-row';
+    const sugLbl = document.createElement('span');
+    sugLbl.textContent = 'Candidate Explorer';
+    const sugBtn = document.createElement('button');
+    sugBtn.type = 'button';
+    sugBtn.className = 'ca-pill';
+    sugBtn.id = 'ca-assist-suggest-toggle';
+    sugBtn.textContent = 'Off';
+    sugRow.appendChild(sugLbl);
+    sugRow.appendChild(sugBtn);
+
+    const expRow = document.createElement('div');
+    expRow.className = 'ca-setting-row';
+    const expLbl = document.createElement('span');
+    expLbl.textContent = 'Move Explanations';
+    const expBtn = document.createElement('button');
+    expBtn.type = 'button';
+    expBtn.className = 'ca-pill';
+    expBtn.id = 'ca-assist-explain-toggle';
+    expBtn.textContent = 'Shown';
+    expRow.appendChild(expLbl);
+    expRow.appendChild(expBtn);
+
+    const quizRow = document.createElement('div');
+    quizRow.className = 'ca-setting-row';
+    const quizLbl = document.createElement('span');
+    quizLbl.textContent = 'Practice Quiz Mode';
+    const quizDrawerBtn = document.createElement('button');
+    quizDrawerBtn.type = 'button';
+    quizDrawerBtn.className = 'ca-pill';
+    quizDrawerBtn.id = 'ca-assist-quiz-toggle';
+    quizDrawerBtn.textContent = 'Off';
+    quizRow.appendChild(quizLbl);
+    quizRow.appendChild(quizDrawerBtn);
+
+    sugSec.appendChild(sugRow);
+    sugSec.appendChild(expRow);
+    sugSec.appendChild(quizRow);
+
+    const thrSec = document.createElement('div');
+    thrSec.className = 'ca-setting-section';
+    const thrTitle = document.createElement('div');
+    thrTitle.className = 'ca-setting-title';
+    thrTitle.textContent = 'Threat Detection';
+    thrSec.appendChild(thrTitle);
+
+    const thrRow = document.createElement('div');
+    thrRow.className = 'ca-setting-row';
+    const thrLbl = document.createElement('span');
+    thrLbl.textContent = 'Board & Tactical Radar';
+    const thrBtn = document.createElement('button');
+    thrBtn.type = 'button';
+    thrBtn.className = 'ca-pill';
+    thrBtn.id = 'ca-assist-threats-toggle';
+    thrBtn.textContent = 'Off';
+    thrRow.appendChild(thrLbl);
+    thrRow.appendChild(thrBtn);
+    thrSec.appendChild(thrRow);
+
+    const ovCol = document.createElement('div');
+    ovCol.className = 'ca-setting-col';
+    const ovLbl = document.createElement('span');
+    ovLbl.textContent = 'Visible Threat Overlays';
+    const ovPills = document.createElement('div');
+    ovPills.className = 'ca-overlay-toggles';
+    for (const ov of [
+      { id: 'checksAndMates', label: 'Checks / Mates' },
+      { id: 'hanging', label: 'Hanging Pieces' },
+      { id: 'tactics', label: 'Forks / Pins / Skewers' },
+      { id: 'attacked', label: 'Attacked / Defended' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.threatOverlay = ov.id;
+      p.textContent = ov.label;
+      ovPills.appendChild(p);
+    }
+    ovCol.appendChild(ovLbl);
+    ovCol.appendChild(ovPills);
+    thrSec.appendChild(ovCol);
+
+    const assistNote = document.createElement('div');
+    assistNote.className = 'ca-setting-note';
+    assistNote.textContent = 'Click highlighted squares or PV lines to inspect threats and alternative variations. Runs 100% locally.';
+
+    assistPane.appendChild(sugSec);
+    assistPane.appendChild(thrSec);
+    assistPane.appendChild(assistNote);
+
     drawer.appendChild(enginePane);
+    drawer.appendChild(assistPane);
     drawer.appendChild(panelPane);
     return drawer;
   }
@@ -2790,6 +3388,36 @@
       if (!btn.classList.contains('ca-recording')) {
         btn.textContent = (settings.shortcuts && settings.shortcuts[action]) || '—';
       }
+    });
+
+    const sugToolbarBtn = shadowRoot.getElementById('ca-suggest-toggle-btn');
+    if (sugToolbarBtn) sugToolbarBtn.classList.toggle('ca-active-suggest', !!settings.suggestionMode);
+    const thrToolbarBtn = shadowRoot.getElementById('ca-threats-toggle-btn');
+    if (thrToolbarBtn) thrToolbarBtn.classList.toggle('ca-active-threats', !!settings.threatDetection);
+
+    const aSugBtn = shadowRoot.getElementById('ca-assist-suggest-toggle');
+    if (aSugBtn) {
+      aSugBtn.classList.toggle('ca-active', !!settings.suggestionMode);
+      aSugBtn.textContent = settings.suggestionMode ? 'Enabled' : 'Off';
+    }
+    const aExpBtn = shadowRoot.getElementById('ca-assist-explain-toggle');
+    if (aExpBtn) {
+      aExpBtn.classList.toggle('ca-active', settings.showExplanations !== false);
+      aExpBtn.textContent = settings.showExplanations !== false ? 'Shown' : 'Hidden';
+    }
+    const aQuizBtn = shadowRoot.getElementById('ca-assist-quiz-toggle');
+    if (aQuizBtn) {
+      aQuizBtn.classList.toggle('ca-active', !!settings.suggestionQuizMode);
+      aQuizBtn.textContent = settings.suggestionQuizMode ? 'Enabled' : 'Off';
+    }
+    const aThrBtn = shadowRoot.getElementById('ca-assist-threats-toggle');
+    if (aThrBtn) {
+      aThrBtn.classList.toggle('ca-active', !!settings.threatDetection);
+      aThrBtn.textContent = settings.threatDetection ? 'Enabled' : 'Off';
+    }
+    const ov = settings.threatOverlays || { checksAndMates: true, hanging: true, tactics: true, attacked: true };
+    shadowRoot.querySelectorAll('[data-threat-overlay]').forEach((btn) => {
+      btn.classList.toggle('ca-active', ov[btn.dataset.threatOverlay] !== false);
     });
   }
 
@@ -3000,6 +3628,143 @@
       });
     });
 
+    // Milestone 5: Suggestion Mode & Threat Detection event listeners
+    const handleToggleSuggestionMode = () => {
+      const cur = getSettings();
+      const nextVal = !cur.suggestionMode;
+      selectedSuggestionIdx = 0;
+      currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
+      const next = syncAndApply({ suggestionMode: nextVal }, nextVal ? 'Suggestion Mode on' : 'Suggestion Mode off', true);
+      soundApi.playCue('toggle', next);
+
+      const activeFen = lastFEN || lastAnalyzedFEN;
+      const srcLines = (next.engineMode === 'human' && lastRawLines) ? lastRawLines : (lastRawLines || lastLines);
+      if (nextVal && activeFen && (!srcLines || srcLines.length < 2) && next.autoAnalysis !== false) {
+        if (lastFEN) analyzeCurrentPosition(false);
+        else refreshSuggestionView(shadowRoot, activeFen);
+      } else {
+        refreshSuggestionView(shadowRoot, activeFen);
+      }
+    };
+
+    const handleToggleThreatDetection = () => {
+      const cur = getSettings();
+      const nextVal = !cur.threatDetection;
+      selectedThreatId = null;
+      const next = syncAndApply({ threatDetection: nextVal }, nextVal ? 'Threat Detection on' : 'Threat Detection off', true);
+      soundApi.playCue('toggle', next);
+      refreshThreatDetection(shadowRoot, lastFEN || lastAnalyzedFEN);
+    };
+
+    const sugBtnEl = shadowRoot.getElementById('ca-suggest-toggle-btn');
+    if (sugBtnEl) sugBtnEl.addEventListener('click', handleToggleSuggestionMode);
+    const aSugToggle = shadowRoot.getElementById('ca-assist-suggest-toggle');
+    if (aSugToggle) aSugToggle.addEventListener('click', handleToggleSuggestionMode);
+
+    const thrBtnEl = shadowRoot.getElementById('ca-threats-toggle-btn');
+    if (thrBtnEl) thrBtnEl.addEventListener('click', handleToggleThreatDetection);
+    const aThrToggle = shadowRoot.getElementById('ca-assist-threats-toggle');
+    if (aThrToggle) aThrToggle.addEventListener('click', handleToggleThreatDetection);
+
+    const aExpToggle = shadowRoot.getElementById('ca-assist-explain-toggle');
+    if (aExpToggle) {
+      aExpToggle.addEventListener('click', () => {
+        const nextVal = !(getSettings().showExplanations !== false);
+        syncAndApply({ showExplanations: nextVal }, nextVal ? 'Explanations shown' : 'Explanations hidden', true);
+        refreshSuggestionView(shadowRoot, lastFEN || lastAnalyzedFEN);
+      });
+    }
+
+    const toggleQuizMode = () => {
+      const nextVal = !getSettings().suggestionQuizMode;
+      currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
+      syncAndApply({ suggestionQuizMode: nextVal }, nextVal ? 'Practice Quiz enabled' : 'Practice Quiz off', true);
+      refreshSuggestionView(shadowRoot, lastFEN || lastAnalyzedFEN);
+    };
+    const aQuizToggle = shadowRoot.getElementById('ca-assist-quiz-toggle');
+    if (aQuizToggle) aQuizToggle.addEventListener('click', toggleQuizMode);
+
+    shadowRoot.querySelectorAll('[data-threat-overlay]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.threatOverlay;
+        const curOv = { ...(getSettings().threatOverlays || { checksAndMates: true, hanging: true, tactics: true, attacked: true }) };
+        curOv[key] = curOv[key] === false;
+        syncAndApply({ threatOverlays: curOv }, null, true);
+        refreshThreatDetection(shadowRoot, lastFEN || lastAnalyzedFEN);
+      });
+    });
+
+    // Delegated clicks inside #ca-pv-lines, #ca-suggest-panel, #ca-threat-panel, and #ca-board
+    const pvContainerEl = shadowRoot.getElementById('ca-pv-lines');
+    if (pvContainerEl) {
+      pvContainerEl.addEventListener('click', (e) => {
+        const row = e.target.closest ? e.target.closest('[data-candidate-idx]') : null;
+        if (!row) return;
+        const idx = parseInt(row.dataset.candidateIdx, 10);
+        if (!Number.isNaN(idx)) {
+          selectedSuggestionIdx = idx;
+          refreshSuggestionView(shadowRoot, lastFEN || lastAnalyzedFEN);
+        }
+      });
+    }
+
+    const sugPanelEl = shadowRoot.getElementById('ca-suggest-panel');
+    if (sugPanelEl) {
+      sugPanelEl.addEventListener('click', (e) => {
+        const activeFen = lastFEN || lastAnalyzedFEN;
+        const quizToggleHit = e.target.closest ? e.target.closest('#ca-quiz-toggle-btn') : null;
+        if (quizToggleHit) {
+          toggleQuizMode();
+          return;
+        }
+        const revealHit = e.target.closest ? e.target.closest('#ca-quiz-reveal-btn') : null;
+        if (revealHit) {
+          currentQuizState.revealed = true;
+          currentQuizState.guessResult = null;
+          refreshSuggestionView(shadowRoot, activeFen);
+          return;
+        }
+        const guessBtn = e.target.closest ? e.target.closest('[data-quiz-guess-uci]') : null;
+        if (guessBtn && suggestionsApi() && currentSuggestions) {
+          currentQuizState.revealed = true;
+          currentQuizState.guessResult = suggestionsApi().evaluateQuizGuess(currentSuggestions, guessBtn.dataset.quizGuessUci);
+          if (currentQuizState.guessResult && currentQuizState.guessResult.matchedRank) {
+            selectedSuggestionIdx = currentQuizState.guessResult.matchedRank - 1;
+          }
+          refreshSuggestionView(shadowRoot, activeFen);
+        }
+      });
+    }
+
+    const thrPanelEl = shadowRoot.getElementById('ca-threat-panel');
+    if (thrPanelEl) {
+      thrPanelEl.addEventListener('click', (e) => {
+        const item = e.target.closest ? e.target.closest('[data-threat-id]') : null;
+        if (!item) return;
+        const id = item.dataset.threatId;
+        selectedThreatId = selectedThreatId === id ? null : id;
+        refreshThreatDetection(shadowRoot, lastFEN || lastAnalyzedFEN);
+      });
+    }
+
+    const miniBoardEl = shadowRoot.getElementById('ca-board');
+    if (miniBoardEl) {
+      miniBoardEl.addEventListener('click', (e) => {
+        const settings = getSettings();
+        if (!settings.threatDetection || !currentThreatReport) return;
+        const sqEl = e.target.closest ? e.target.closest('.ca-square') : null;
+        const sq = sqEl && sqEl.dataset ? sqEl.dataset.sq : null;
+        if (!sq) return;
+        const hit = getVisibleThreats(currentThreatReport, settings).find(
+          (t) => t.targetSquare === sq || (Array.isArray(t.squares) && t.squares.includes(sq))
+        );
+        if (hit) {
+          selectedThreatId = selectedThreatId === hit.id ? null : hit.id;
+          refreshThreatDetection(shadowRoot, lastFEN || lastAnalyzedFEN);
+        }
+      });
+    }
+
     shadowRoot.querySelectorAll('[data-setting-auto-analysis]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const isAuto = btn.dataset.settingAutoAnalysis === 'auto';
@@ -3110,6 +3875,11 @@
         myMovesBtn.classList.toggle('ca-toggle-on', myMovesOnly);
         applyVisualSettings(shadowRoot, host, container, def);
         syncSettingsDrawerUI(shadowRoot, def);
+        selectedSuggestionIdx = 0;
+        selectedThreatId = null;
+        currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
+        refreshThreatDetection(shadowRoot, lastFEN);
+        refreshSuggestionView(shadowRoot, lastFEN);
         soundApi.showToast(shadowRoot, 'Preferences reset', def.notificationsEnabled);
         analyzeCurrentPosition(false);
       });
@@ -3329,7 +4099,11 @@
       // ── Handle terminal positions (checkmate / stalemate) ──────────────
       if (!data.bestMove || data.bestMove === '(none)') {
         lastLines = null;
+        lastRawLines = null;
+        currentSuggestions = null;
         ui.updateArrows([], boardOrientation);
+        refreshThreatDetection(ui.shadowRoot, currentFen);
+        refreshSuggestionView(ui.shadowRoot, currentFen);
 
         const lastScore = data.lines?.[0]?.score;
         const isCheckmate = lastScore && lastScore.type === 'mate' && lastScore.value === 0;
@@ -3389,6 +4163,8 @@
         bestLabelEl.textContent = humanMeta ? 'Human Move' : 'Best Move';
       }
 
+      lastAnalyzedFEN = currentFen || null;
+      lastRawLines = rawLines;
       lastLines = displayLines || null;
 
       // Keep vertical eval bar anchored to normalized White-positive position score
@@ -3397,13 +4173,18 @@
         ui.updateEval(positionScore);
       }
 
-      if (displayLines && displayLines.length > 0) {
-        ui.updateArrows(displayLines, boardOrientation);
+      if (suggestionsApi()) {
+        refreshSuggestionView(ui.shadowRoot, currentFen);
+      } else {
+        if (displayLines && displayLines.length > 0) {
+          ui.updateArrows(displayLines, boardOrientation);
+        }
+        if (displayLines) {
+          ui.updatePVLines(displayLines, currentFen);
+        }
       }
 
-      if (displayLines) {
-        ui.updatePVLines(displayLines, currentFen);
-      }
+      refreshThreatDetection(ui.shadowRoot, currentFen);
 
       const depth = displayLines?.[0]?.depth ?? rawLines?.[0]?.depth;
       const depthStr = depth != null ? `D${depth}` : 'Complete';
@@ -3435,21 +4216,22 @@
 
       const settings = getSettings();
       const isHumanMode = (settings.engineMode || 'engine') === 'human' && !!humanApi();
+      const quizLocked = !!settings.suggestionMode && !!settings.suggestionQuizMode && !currentQuizState.revealed;
 
-      if (progData.score) {
+      if (progData.score && !quizLocked) {
         ui.updateEval(progData.score);
       }
       if (progData.score || progData.pv) {
-        const validProgMove = !isHumanMode && progData.pv && progData.pv[0] && (!lastFEN || isMoveLegalForFEN(lastFEN, progData.pv[0]));
+        const validProgMove = !isHumanMode && !quizLocked && progData.pv && progData.pv[0] && (!lastFEN || isMoveLegalForFEN(lastFEN, progData.pv[0]));
         const meta = formatScoreMeta(progData.score);
-        const moveText = isHumanMode
-          ? 'Thinking…'
-          : (validProgMove ? formatMoveLabel(lastFEN, progData.pv[0]) : 'Calculating');
+        const moveText = quizLocked
+          ? 'Quiz: Pick Best'
+          : (isHumanMode ? 'Thinking…' : (validProgMove ? formatMoveLabel(lastFEN, progData.pv[0]) : 'Calculating'));
         setBestMoveSummary(ui.shadowRoot, {
-          evalText: meta.text,
+          evalText: quizLocked ? '?' : meta.text,
           moveText,
           depthText: progData.depth ? `D${progData.depth}` : `D${analysisDepth}`,
-          tone: meta.tone,
+          tone: quizLocked ? 'neutral' : meta.tone,
         });
       }
       updateEngineCenterState('analyzing', isHumanMode ? `Human · D${progData.depth || '?'}` : `D${progData.depth || '?'}`);

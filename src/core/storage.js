@@ -57,6 +57,16 @@
     humanSkill: 'intermediate',
     humanCustomRating: 1200,
     humanStyle: 'balanced',
+    suggestionMode: false,
+    showExplanations: true,
+    suggestionQuizMode: false,
+    threatDetection: false,
+    threatOverlays: {
+      checksAndMates: true,
+      hanging: true,
+      tactics: true,
+      attacked: true,
+    },
     myMovesOnly: true,
     playerColor: 'auto',
     boardOrientation: 'auto',
@@ -77,6 +87,7 @@
     return {
       ...DEFAULTS,
       position: { ...DEFAULTS.position },
+      threatOverlays: { ...DEFAULTS.threatOverlays },
       shortcuts: { ...DEFAULT_SHORTCUTS },
     };
   }
@@ -142,6 +153,17 @@
     out.humanCustomRating = Math.round(clamp(migrated.humanCustomRating, 400, 2400, DEFAULTS.humanCustomRating));
     if (VALID_HUMAN_STYLES.includes(migrated.humanStyle)) {
       out.humanStyle = migrated.humanStyle;
+    }
+    out.suggestionMode = typeof migrated.suggestionMode === 'boolean' ? migrated.suggestionMode : DEFAULTS.suggestionMode;
+    out.showExplanations = typeof migrated.showExplanations === 'boolean' ? migrated.showExplanations : DEFAULTS.showExplanations;
+    out.suggestionQuizMode = typeof migrated.suggestionQuizMode === 'boolean' ? migrated.suggestionQuizMode : DEFAULTS.suggestionQuizMode;
+    out.threatDetection = typeof migrated.threatDetection === 'boolean' ? migrated.threatDetection : DEFAULTS.threatDetection;
+    if (migrated.threatOverlays && typeof migrated.threatOverlays === 'object') {
+      for (const k of Object.keys(DEFAULTS.threatOverlays)) {
+        if (typeof migrated.threatOverlays[k] === 'boolean') {
+          out.threatOverlays[k] = migrated.threatOverlays[k];
+        }
+      }
     }
     out.myMovesOnly = typeof migrated.myMovesOnly === 'boolean' ? migrated.myMovesOnly : DEFAULTS.myMovesOnly;
     if (VALID_PLAYER_COLORS.includes(migrated.playerColor)) {
@@ -232,6 +254,9 @@
       position: partial.position
         ? { ...currentSettings.position, ...partial.position }
         : { ...currentSettings.position },
+      threatOverlays: partial.threatOverlays
+        ? { ...currentSettings.threatOverlays, ...partial.threatOverlays }
+        : { ...currentSettings.threatOverlays },
       shortcuts: partial.shortcuts
         ? { ...currentSettings.shortcuts, ...partial.shortcuts }
         : { ...currentSettings.shortcuts },
@@ -257,6 +282,7 @@
     return {
       ...currentSettings,
       position: { ...currentSettings.position },
+      threatOverlays: { ...currentSettings.threatOverlays },
       shortcuts: { ...currentSettings.shortcuts },
     };
   }

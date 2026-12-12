@@ -873,15 +873,16 @@
 
 .ca-drawer-tab {
   flex: 1;
-  padding: 4px 8px;
+  padding: 4px 5px;
   border: none;
   border-radius: 4px;
   background: transparent;
   color: var(--ca-text-secondary);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
   font-family: var(--ca-font-sans);
   cursor: pointer;
+  white-space: nowrap;
   transition: background var(--ca-transition), color var(--ca-transition);
 }
 
@@ -1118,4 +1119,277 @@
 
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.28);
+}
+
+/* ── Milestone 5: Suggestion Mode & Threat Detection ────────────────────────── */
+
+.ca-assist-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  padding-top: 2px;
+}
+
+.ca-assist-pill {
+  height: 21px;
+  padding: 0 7px;
+  border-radius: var(--ca-radius-sm);
+  border: 1px solid var(--ca-border);
+  background: var(--ca-bg-elevated);
+  color: var(--ca-text-secondary);
+  font-size: 10px;
+  font-weight: 600;
+  font-family: var(--ca-font-sans);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: background var(--ca-transition), border-color var(--ca-transition), color var(--ca-transition);
+}
+
+.ca-assist-pill:hover {
+  background: var(--ca-bg-hover);
+  color: var(--ca-text-primary);
+}
+
+.ca-assist-pill.ca-active-suggest {
+  background: var(--ca-accent-green-bg);
+  border-color: var(--ca-accent-green-border);
+  color: var(--ca-accent-green);
+}
+
+.ca-assist-pill.ca-active-threats {
+  background: var(--ca-accent-red-bg);
+  border-color: var(--ca-accent-red-border);
+  color: var(--ca-accent-red);
+}
+
+.ca-assist-count {
+  font-family: var(--ca-font-mono);
+  font-size: 9px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+/* Selectable PV Lines in Suggestion Mode */
+.ca-pv-line.ca-pv-selectable {
+  cursor: pointer;
+}
+
+.ca-pv-line.ca-pv-selected {
+  background: rgba(74, 222, 128, 0.12);
+  border-color: var(--ca-accent-green-border);
+}
+
+.ca-pv-tag {
+  font-family: var(--ca-font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--ca-text-secondary);
+  flex-shrink: 0;
+}
+
+.ca-pv-tag.ca-tag-best {
+  color: var(--ca-accent-green);
+  background: var(--ca-accent-green-bg);
+}
+
+.ca-pv-tag.ca-tag-warn {
+  color: var(--ca-accent-amber);
+  background: var(--ca-accent-amber-bg);
+}
+
+.ca-pv-tag.ca-tag-blunder {
+  color: var(--ca-accent-red);
+  background: var(--ca-accent-red-bg);
+}
+
+/* Mini-Board Square Highlights (Candidate Move + Threat Severity) */
+.ca-square.ca-sq-cand-from {
+  box-shadow: inset 0 0 0 2px rgba(74, 222, 128, 0.55);
+  background-image: linear-gradient(rgba(74, 222, 128, 0.14), rgba(74, 222, 128, 0.14));
+}
+
+.ca-square.ca-sq-cand-to {
+  box-shadow: inset 0 0 0 2px rgba(74, 222, 128, 0.92);
+  background-image: linear-gradient(rgba(74, 222, 128, 0.24), rgba(74, 222, 128, 0.24));
+}
+
+.ca-square.ca-sq-threat-critical {
+  box-shadow: inset 0 0 0 2.5px #ef4444;
+  background-image: linear-gradient(rgba(239, 68, 68, 0.30), rgba(239, 68, 68, 0.30));
+  cursor: pointer;
+}
+
+.ca-square.ca-sq-threat-high {
+  box-shadow: inset 0 0 0 2px rgba(248, 113, 113, 0.88);
+  background-image: linear-gradient(rgba(248, 113, 113, 0.20), rgba(248, 113, 113, 0.20));
+  cursor: pointer;
+}
+
+.ca-square.ca-sq-threat-medium {
+  box-shadow: inset 0 0 0 1.5px rgba(251, 191, 36, 0.82);
+  background-image: linear-gradient(rgba(251, 191, 36, 0.15), rgba(251, 191, 36, 0.15));
+  cursor: pointer;
+}
+
+.ca-square.ca-sq-threat-low {
+  box-shadow: inset 0 0 0 1.5px rgba(96, 165, 250, 0.65);
+  background-image: linear-gradient(rgba(96, 165, 250, 0.10), rgba(96, 165, 250, 0.10));
+  cursor: pointer;
+}
+
+.ca-threat-pip {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  pointer-events: none;
+  box-shadow: 0 0 0 1px rgba(14, 15, 19, 0.7);
+}
+
+.ca-threat-pip.ca-sev-critical { background: #ef4444; }
+.ca-threat-pip.ca-sev-high { background: #f87171; }
+.ca-threat-pip.ca-sev-medium { background: #fbbf24; }
+.ca-threat-pip.ca-sev-low { background: #60a5fa; }
+
+/* Suggestion Panel & Quiz */
+.ca-suggest-panel,
+.ca-threat-panel {
+  margin-bottom: 7px;
+  padding: 7px 8px;
+  border-radius: var(--ca-radius-md);
+  background: var(--ca-bg-elevated);
+  border: 1px solid var(--ca-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ca-panel-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ca-text-muted);
+}
+
+.ca-mini-action {
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--ca-border);
+  background: var(--ca-bg-toolbar);
+  color: var(--ca-text-secondary);
+  font-size: 9.5px;
+  font-weight: 600;
+  cursor: pointer;
+  font-family: var(--ca-font-sans);
+}
+
+.ca-mini-action:hover,
+.ca-mini-action.ca-active {
+  background: var(--ca-accent-green-bg);
+  border-color: var(--ca-accent-green-border);
+  color: var(--ca-accent-green);
+}
+
+.ca-explain-text {
+  font-size: 10.5px;
+  line-height: 1.38;
+  color: var(--ca-text-primary);
+}
+
+.ca-explain-weakness {
+  font-size: 10px;
+  line-height: 1.32;
+  color: var(--ca-accent-amber);
+}
+
+.ca-quiz-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ca-quiz-feedback {
+  font-size: 10.5px;
+  line-height: 1.36;
+  padding: 5px 7px;
+  border-radius: var(--ca-radius-sm);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--ca-border);
+  color: var(--ca-text-primary);
+}
+
+/* Threat Detection Panel */
+.ca-threat-counts {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ca-sev-chip {
+  font-family: var(--ca-font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.ca-sev-chip.ca-sev-critical { background: rgba(239, 68, 68, 0.22); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.45); }
+.ca-sev-chip.ca-sev-high { background: var(--ca-accent-red-bg); color: var(--ca-accent-red); border: 1px solid var(--ca-accent-red-border); }
+.ca-sev-chip.ca-sev-medium { background: var(--ca-accent-amber-bg); color: var(--ca-accent-amber); border: 1px solid var(--ca-accent-amber-border); }
+.ca-sev-chip.ca-sev-low { background: rgba(96, 165, 250, 0.14); color: #93c5fd; border: 1px solid rgba(96, 165, 250, 0.35); }
+
+.ca-threat-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 104px;
+  overflow-y: auto;
+}
+
+.ca-threat-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: var(--ca-radius-sm);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid transparent;
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: var(--ca-text-secondary);
+  cursor: pointer;
+  text-align: left;
+}
+
+.ca-threat-item:hover,
+.ca-threat-item.ca-selected {
+  background: var(--ca-bg-hover);
+  border-color: var(--ca-border-bright);
+  color: var(--ca-text-primary);
+}
+
+.ca-threat-desc {
+  flex: 1;
+  min-width: 0;
+}
+
+.ca-overlay-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
 }
