@@ -314,7 +314,45 @@
 
   let currentSettings = cloneDefaults();
   const listeners = new Set();
+  const selfWrittenSnapshots = [];
   let saveTimer = null;
+
+  function diffChangedKeys(prev, next) {
+    const keys = [];
+    const seen = new Set([...Object.keys(prev || {}), ...Object.keys(next || {})]);
+    for (const k of seen) {
+      if (JSON.stringify(prev ? prev[k] : undefined) !== JSON.stringify(next ? next[k] : undefined)) {
+        keys.push(k);
+      }
+    }
+    return keys;
+  }
+
+  function recordSelfSnapshot(settings) {
+    const now = Date.now();
+    const json = JSON.stringify(settings);
+    while (selfWrittenSnapshots.length > 0 && now - selfWrittenSnapshots[0].ts > 1500) {
+      selfWrittenSnapshots.shift();
+    }
+    selfWrittenSnapshots.push({ json, ts: now });
+    if (selfWrittenSnapshots.length > 10) {
+      selfWrittenSnapshots.shift();
+    }
+  }
+
+  function consumeSelfSnapshot(settings) {
+    const now = Date.now();
+    const json = JSON.stringify(settings);
+    while (selfWrittenSnapshots.length > 0 && now - selfWrittenSnapshots[0].ts > 1500) {
+      selfWrittenSnapshots.shift();
+    }
+    const idx = selfWrittenSnapshots.findIndex((entry) => entry.json === json);
+    if (idx !== -1) {
+      selfWrittenSnapshots.splice(idx, 1);
+      return true;
+    }
+    return false;
+  }
 
   function hasChromeStorage() {
     return typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local;
@@ -358,6 +396,7 @@
   function persistNow(settings) {
     writeFallback(settings);
     if (hasChromeStorage()) {
+      recordSelfSnapshot(settings);
       try {
         chrome.storage.local.set({ [STORAGE_KEY]: settings }, () => {
           if (chrome.runtime && chrome.runtime.lastError) {
@@ -369,6 +408,7 @@
   }
 
   function update(partial, immediate = false) {
+    const prev = currentSettings;
     const merged = {
       ...currentSettings,
       ...partial,
@@ -399,10 +439,11 @@
         : { ...currentSettings.shortcuts },
     };
     currentSettings = validateSettings(merged);
+    const changedKeys = diffChangedKeys(prev, currentSettings);
 
     for (const fn of listeners) {
       try {
-        fn(get());
+        fn(get(), { external: false, changedKeys });
       } catch (_) { /* listener error isolated */ }
     }
 
@@ -430,11 +471,14 @@
   }
 
   function reset() {
+    const prev = currentSettings;
+    clearTimeout(saveTimer);
     currentSettings = cloneDefaults();
     persistNow(currentSettings);
+    const changedKeys = diffChangedKeys(prev, currentSettings);
     for (const fn of listeners) {
       try {
-        fn(get());
+        fn(get(), { external: false, changedKeys });
       } catch (_) { /* ignore */ }
     }
     return get();
@@ -454,12 +498,14 @@
     chrome.storage.onChanged.addListener((changes, areaName) => {
       if (areaName !== 'local' || !changes[STORAGE_KEY]) return;
       const incoming = validateSettings(changes[STORAGE_KEY].newValue);
+      if (consumeSelfSnapshot(incoming)) return;
       if (JSON.stringify(incoming) === JSON.stringify(currentSettings)) return;
+      const changedKeys = diffChangedKeys(currentSettings, incoming);
       currentSettings = incoming;
       writeFallback(currentSettings);
       for (const fn of listeners) {
         try {
-          fn(get(), { external: true });
+          fn(get(), { external: true, changedKeys });
         } catch (_) { /* listener error isolated */ }
       }
     });

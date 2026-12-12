@@ -1843,7 +1843,7 @@
     const vh = (typeof window !== 'undefined' && window.innerHeight) || 800;
     const effW = widthPx || 336;
     const effH = heightPx || null;
-    container.dataset.widthBand = effW <= 305 ? 'narrow' : (effW >= 430 ? 'wide' : 'normal');
+    container.dataset.widthBand = effW <= 305 ? 'narrow' : (effW >= 450 ? 'wide' : 'normal');
     container.dataset.heightBand = ((effH && effH <= 400) || vh <= 520)
       ? 'short'
       : ((effH && effH >= 600) ? 'tall' : 'normal');
@@ -1992,7 +1992,13 @@
     if (body) body.style.display = settings.minimized ? 'none' : '';
     if (footer) footer.style.display = settings.minimized ? 'none' : '';
     if (statusEl) statusEl.style.display = settings.minimized ? 'none' : '';
-    if (drawer && settings.minimized) drawer.classList.remove('ca-open');
+    if (drawer) {
+      if (settings.minimized) drawer.classList.remove('ca-open');
+      const drawerOpen = drawer.classList.contains('ca-open') && !settings.minimized;
+      container.classList.toggle('ca-drawer-open', drawerOpen);
+      const settingsBtnEl = shadowRoot.getElementById('ca-settings-btn');
+      if (settingsBtnEl) settingsBtnEl.classList.toggle('ca-btn-active', drawerOpen);
+    }
 
     const minBtn = shadowRoot.getElementById('ca-minimize-btn');
     if (minBtn) {
@@ -5966,6 +5972,8 @@
       const cur = getSettings();
       const nextMode = cur.layoutMode === 'compact' ? 'full' : 'compact';
       const next = syncAndApply({ layoutMode: nextMode }, `${nextMode === 'compact' ? 'Compact' : 'Full'} Mode`, true);
+      refreshBoardForCurrentContext(shadowRoot);
+      clampHostToViewport(host, container);
       soundApi.playCue('toggle', next);
     };
 
@@ -5998,6 +6006,8 @@
       settingsBtn.addEventListener('click', () => {
         const isOpen = settingsDrawer.classList.toggle('ca-open');
         settingsBtn.classList.toggle('ca-btn-active', isOpen);
+        container.classList.toggle('ca-drawer-open', isOpen);
+        clampHostToViewport(host, container);
       });
     }
 
@@ -6848,6 +6858,8 @@
     shadowRoot.querySelectorAll('[data-setting-layout]').forEach((btn) => {
       btn.addEventListener('click', () => {
         syncAndApply({ layoutMode: btn.dataset.settingLayout }, `${btn.textContent} Mode`, true);
+        refreshBoardForCurrentContext(shadowRoot);
+        clampHostToViewport(host, container);
       });
     });
 
@@ -6861,6 +6873,7 @@
     shadowRoot.querySelectorAll('[data-setting-theme]').forEach((btn) => {
       btn.addEventListener('click', () => {
         syncAndApply({ theme: btn.dataset.settingTheme }, `Theme: ${btn.textContent}`, true);
+        refreshBoardForCurrentContext(shadowRoot);
       });
     });
 
@@ -6909,6 +6922,7 @@
     if (hAutoBtn) {
       hAutoBtn.addEventListener('click', () => {
         syncAndApply({ height: null }, 'Height: Auto', true);
+        clampHostToViewport(host, container);
       });
     }
 
@@ -7144,6 +7158,7 @@
     if (storageApi && typeof storageApi.subscribe === 'function') {
       storageApi.subscribe((next, meta) => {
         if (!meta || !meta.external) return;
+        const changed = Array.isArray(meta.changedKeys) ? meta.changedKeys : null;
         engineElo = next.elo;
         analysisDepth = next.depth;
         myMovesOnly = next.myMovesOnly;
@@ -7160,8 +7175,18 @@
         if (bestDepthEl) bestDepthEl.textContent = `D${analysisDepth}`;
         applyVisualSettings(shadowRoot, host, container, next);
         syncSettingsDrawerUI(shadowRoot, next);
-        refreshBoardForCurrentContext(shadowRoot);
-        refreshAnalysisPanel(shadowRoot);
+        const needsBoardRefresh = !changed || changed.some((k) =>
+          ['playerColor', 'boardOrientation', 'boardTheme', 'boardShowCoords', 'showArrows', 'arrowStyle', 'arrowOpacity', 'accentColor', 'blindMode', 'blindPreset', 'puzzleMode', 'advancedAnalysis', 'layoutMode', 'width', 'height'].includes(k)
+        );
+        if (needsBoardRefresh) {
+          refreshBoardForCurrentContext(shadowRoot);
+        }
+        const needsAnalysisRefresh = !changed || changed.some((k) =>
+          ['advancedAnalysis', 'analysisDeepDepth', 'analysisShowGraph', 'analysisShowInsights', 'puzzleMode', 'playerColor', 'elo', 'depth'].includes(k)
+        );
+        if (needsAnalysisRefresh) {
+          refreshAnalysisPanel(shadowRoot);
+        }
       });
     }
 
