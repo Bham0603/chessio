@@ -486,9 +486,14 @@
     const trimmed = uciOrSan.trim();
     let move = legal.find((m) => m.uci === trimmed.toLowerCase());
     if (!move) {
-      const stripCheck = (s) => s.replace(/[+#!?]+$/g, '');
-      const targetSan = stripCheck(trimmed);
-      move = legal.find((m) => stripCheck(moveToSAN(state, m)) === targetSan);
+      const normalizeSan = (s) => s
+        .replace(/^0-0-0([+#!?]*)$/, 'O-O-O$1')
+        .replace(/^0-0([+#!?]*)$/, 'O-O$1')
+        .replace(/^([a-h][18])([QRBN])([+#!?]*)$/i, (_, sq, pr, suf) => `${sq}=${pr.toUpperCase()}${suf}`)
+        .replace(/^([a-h]x[a-h][18])([QRBN])([+#!?]*)$/i, (_, cap, pr, suf) => `${cap}=${pr.toUpperCase()}${suf}`)
+        .replace(/[+#!?]+$/g, '');
+      const targetSan = normalizeSan(trimmed);
+      move = legal.find((m) => normalizeSan(moveToSAN(state, m)) === targetSan);
     }
     if (!move) return null;
 
@@ -572,6 +577,191 @@
     return { reset, pushMove, undo, getCurrentFEN, getHistory };
   }
 
+  /**
+   * Parse PGN text into structured headers, startFEN, and legal mainline moves.
+   * Strips comments, NAGs, move numbers, and nested variations cleanly.
+   */
+  function parsePGN(pgnText) {
+    if (typeof pgnText !== 'string' || !pgnText.trim()) {
+      return { ok: false, error: 'Empty PGN input', headers: {}, startFen: START_FEN, moves: [], finalFen: START_FEN, result: '*' };
+    }
+
+    const headers = {};
+    const headerRegex = /^\s*\[([A-Za-z0-9_]+)\s+"((?:[^"\\]|\\.)*)"\]\s*$/gm;
+    let body = pgnText;
+    let m;
+    while ((m = headerRegex.exec(pgnText)) !== null) {
+      headers[m[1]] = m[2].replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+    }
+    body = body.replace(/^\s*\[[A-Za-z0-9_]+\s+"(?:[^"\\]|\\.)*"\]\s*$/gm, ' ');
+
+    // Remove {block comments}, ; line comments, and nested (...) variations
+    let stripped = '';
+    let i = 0;
+    let parenDepth = 0;
+    let inBrace = false;
+    while (i < body.length) {
+      const ch = body[i];
+      if (inBrace) {
+        if (ch === '}') inBrace = false;
+        i++;
+        continue;
+      }
+      if (ch === ';') {
+        while (i < body.length && body[i] !== '\n') i++;
+        continue;
+      }
+      if (ch === '{') {
+        inBrace = true;
+        i++;
+        continue;
+      }
+      if (ch === '(') {
+        parenDepth++;
+        i++;
+        continue;
+      }
+      if (ch === ')') {
+        if (parenDepth > 0) parenDepth--;
+        i++;
+        continue;
+      }
+      if (parenDepth === 0) stripped += ch;
+      i++;
+    }
+
+    let startFen = START_FEN;
+    if (headers.FEN) {
+      const parsedHeaderFen = parseFEN(headers.FEN);
+      if (!parsedHeaderFen) {
+        return { ok: false, error: 'Invalid FEN tag in PGN header', headers, startFen: START_FEN, moves: [], finalFen: START_FEN, result: headers.Result || '*' };
+      }
+      startFen = generateFEN(parsedHeaderFen);
+    }
+
+    const RESULTS = new Set(['1-0', '0-1', '1/2-1/2', '*']);
+    const rawTokens = stripped
+      .replace(/\$\d+/g, ' ')
+      .replace(/(\d+)\.+/g, '$1. ')
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+
+    let result = headers.Result || '*';
+    const moves = [];
+    let curFen = startFen;
+
+    for (let idx = 0; idx < rawTokens.length; idx++) {
+      let tok = rawTokens[idx].trim();
+      if (!tok) continue;
+      if (RESULTS.has(tok)) {
+        result = tok;
+        break;
+      }
+      if (/^\d+\.+$/.test(tok) || /^\.{2,}$/.test(tok)) continue;
+      tok = tok.replace(/^\d+\.+/, '');
+      if (!tok || RESULTS.has(tok)) {
+        if (RESULTS.has(tok)) result = tok;
+        break;
+      }
+
+      const curState = parseFEN(curFen);
+      const played = makeMove(curState, tok);
+      if (!played) {
+        return {
+          ok: false,
+          error: `Illegal or unrecognized move "${tok}" at ply ${moves.length + 1}`,
+          headers,
+          startFen,
+          moves,
+          finalFen: curFen,
+          result,
+        };
+      }
+
+      moves.push({
+        ply: moves.length + 1,
+        fullmove: curState.fullmove,
+        color: curState.turn === 'w' ? 'white' : 'black',
+        san: played.san,
+        uci: played.uci,
+        from: played.move.from,
+        to: played.move.to,
+        captured: played.move.captured || null,
+        isCastle: played.move.isCastle || null,
+        promo: played.move.promo || null,
+        fenBefore: curFen,
+        fenAfter: played.fen,
+      });
+      curFen = played.fen;
+    }
+
+    return {
+      ok: true,
+      error: null,
+      headers,
+      startFen,
+      moves,
+      finalFen: curFen,
+      result,
+    };
+  }
+
+  /**
+   * Export structured headers + move sequence + optional non-standard start FEN to PGN.
+   */
+  function exportPGN(options = {}) {
+    const startFen = options.startFen && parseFEN(options.startFen) ? generateFEN(parseFEN(options.startFen)) : START_FEN;
+    const moves = Array.isArray(options.moves) ? options.moves : [];
+    const result = options.result || (options.headers && options.headers.Result) || '*';
+    const headers = {
+      Event: (options.headers && options.headers.Event) || 'Chessio Analysis',
+      Site: (options.headers && options.headers.Site) || 'Chessio 2.0',
+      White: (options.headers && options.headers.White) || 'White',
+      Black: (options.headers && options.headers.Black) || 'Black',
+      Result: result,
+      ...(options.headers || {}),
+    };
+    headers.Result = result;
+
+    const lines = [];
+    for (const [k, v] of Object.entries(headers)) {
+      if (k === 'FEN' || k === 'SetUp') continue;
+      lines.push(`[${k} "${String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"]`);
+    }
+    if (!samePosition(startFen, START_FEN, false)) {
+      lines.push('[SetUp "1"]');
+      lines.push(`[FEN "${startFen}"]`);
+    }
+
+    const bodyParts = [];
+    let state = parseFEN(startFen);
+    let needBlackEllipsis = state && state.turn === 'b';
+
+    for (const mv of moves) {
+      const san = typeof mv === 'string' ? mv : (mv.san || moveToSAN(state, mv.uci));
+      if (!san || !state) break;
+      const moveNum = state.fullmove || 1;
+      if (state.turn === 'w') {
+        bodyParts.push(`${moveNum}. ${san}`);
+        needBlackEllipsis = false;
+      } else {
+        if (needBlackEllipsis || bodyParts.length === 0) {
+          bodyParts.push(`${moveNum}... ${san}`);
+          needBlackEllipsis = false;
+        } else {
+          bodyParts.push(san);
+        }
+      }
+      const next = makeMove(state, san);
+      if (!next) break;
+      state = next.state;
+    }
+
+    bodyParts.push(result);
+    return `${lines.join('\n')}\n\n${bodyParts.join(' ')}`;
+  }
+
   ns.chess = {
     START_FEN,
     START_PLACEMENT,
@@ -580,6 +770,9 @@
     validateFEN,
     samePosition,
     boardToPlacement,
+    sqToCoords,
+    coordsToSq,
+    isColor,
     isSquareAttacked,
     isInCheck,
     generateLegalMoves,
@@ -590,6 +783,8 @@
     isCheckmate,
     isStalemate,
     isInsufficientMaterial,
+    parsePGN,
+    exportPGN,
     createPositionHistory,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

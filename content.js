@@ -587,6 +587,79 @@
   }
 
   /**
+   * Extract ordered SAN move tokens from host Chess.com / Lichess move lists.
+   * Normalizes figurine notation (♘->N etc.) so chess-rules core can replay them.
+   */
+  function normalizeFigurineSAN(raw) {
+    if (!raw || typeof raw !== 'string') return '';
+    return raw
+      .trim()
+      .replace(/^\d+\.+/, '')
+      .replace(/♔/g, 'K')
+      .replace(/♕/g, 'Q')
+      .replace(/♖/g, 'R')
+      .replace(/♗/g, 'B')
+      .replace(/♘/g, 'N')
+      .replace(/♚/g, 'K')
+      .replace(/♛/g, 'Q')
+      .replace(/♜/g, 'R')
+      .replace(/♝/g, 'B')
+      .replace(/♞/g, 'N')
+      .replace(/[!?]+$/, '');
+  }
+
+  function extractHostSANMoves(site) {
+    const listRoots = queryAllDeep(
+      'wc-simple-move-list, wc-move-list, .vertical-move-list, .move-list, l4x, .tview2'
+    );
+    const searchRoots = listRoots.length > 0 ? listRoots : [document];
+    const tokens = [];
+
+    if (site === 'chesscom') {
+      const plySelectors = [
+        '.main-line-ply',
+        '.move-text-component',
+        '[data-node] .node-highlight-content',
+        '.white-move, .black-move',
+      ];
+      for (const root of searchRoots) {
+        let foundNodes = [];
+        for (const sel of plySelectors) {
+          const nodes = queryAllDeep(sel, root);
+          if (nodes.length > 0) {
+            foundNodes = nodes;
+            break;
+          }
+        }
+        if (foundNodes.length > 0) {
+          for (const n of foundNodes) {
+            const clean = normalizeFigurineSAN(n.textContent || '');
+            if (SAN_TOKEN_RE.test(clean)) tokens.push(clean);
+          }
+          if (tokens.length > 0) return tokens;
+        }
+        const rawText = (root.shadowRoot ? root.shadowRoot.textContent : root.textContent) || '';
+        for (const part of rawText.trim().split(/\s+/)) {
+          const clean = normalizeFigurineSAN(part);
+          if (SAN_TOKEN_RE.test(clean)) tokens.push(clean);
+        }
+        if (tokens.length > 0) return tokens;
+      }
+    }
+
+    if (site === 'lichess') {
+      const lichessMoves = queryAllDeep('l4x kwdb, .tview2 kwdb, l4x move, .tview2 move');
+      for (const el of lichessMoves) {
+        const clean = normalizeFigurineSAN(el.textContent || '');
+        if (SAN_TOKEN_RE.test(clean)) tokens.push(clean);
+      }
+      if (tokens.length > 0) return tokens;
+    }
+
+    return tokens;
+  }
+
+  /**
    * Detect which side made the most recent move using the host board's
    * last-move square highlights (Chess.com .highlight.square-XY / Lichess square.last-move).
    * Returns 'w' (White to move next), 'b' (Black to move next), or null if ambiguous.
@@ -884,7 +957,10 @@
   // Each depth level above 18 adds 1.5s of engine time → add the same to the
   // watchdog plus a comfortable buffer.
   function getWatchdogTimeout() {
-    const d = analysisDepth || 18;
+    if (lastAnalyzeRequest && lastAnalyzeRequest.movetimeMs) {
+      return Math.max(10000, lastAnalyzeRequest.movetimeMs + 6000);
+    }
+    const d = (lastAnalyzeRequest && lastAnalyzeRequest.depth) || analysisDepth || 18;
     if (d <= 18) return 7000;
     return 7000 + (d - 18) * 2000;
   }
@@ -942,6 +1018,19 @@
   let puzzleCustomOpen = false;
   let puzzleCustomPendingReqId = null;
   let puzzlePendingCandidateMove = null;
+  let evalCacheInstance = null;
+  let gameSource = 'live'; // 'live' | 'pgn' | 'fen'
+  let gameStartFen = null;
+  let gameHeaders = {};
+  let gameMoves = [];
+  let gameCursor = -1; // -1 = live tail, 0..gameMoves.length = explicit ply
+  let variationExplorer = null;
+  let varSelectedSq = null;
+  let analysisIoOpen = false;
+  let analysisDeepPending = false;
+  let gameScanActive = false;
+  let gameScanQueue = [];
+  let gameScanReqId = null;
   let activeRequestId = 0;
   let engineState = 'initializing';
   let observedBoardEl = null;
@@ -975,6 +1064,100 @@
   let lastEffectiveColor = null;
   let lastEffectiveOrientation = null;
 
+  function syncLiveGameHistory(liveFen, prevLiveFen = null) {
+    const chess = chessApi();
+    if (!liveFen || !chess) return;
+    if (gameSource !== 'live') return;
+
+    const site = detectSite();
+    const hostSans = extractHostSANMoves(site);
+    if (hostSans.length > 0) {
+      const parsed = chess.parsePGN(hostSans.join(' '));
+      if (parsed && parsed.moves && parsed.moves.length > 0) {
+        if (chess.samePosition(parsed.finalFen, liveFen, false)) {
+          gameStartFen = parsed.startFen;
+          gameHeaders = { Event: site === 'chesscom' ? 'Chess.com Live' : site === 'lichess' ? 'Lichess Game' : 'Chessio Live' };
+          gameMoves = parsed.moves;
+          if (gameCursor > gameMoves.length) gameCursor = -1;
+          return;
+        }
+        // Handle host board navigation (selected move inside full move list)
+        const navIdx = parsed.moves.findIndex((m) => chess.samePosition(m.fenAfter, liveFen, false));
+        if (navIdx >= 0) {
+          gameStartFen = parsed.startFen;
+          gameHeaders = { Event: site === 'chesscom' ? 'Chess.com Live' : site === 'lichess' ? 'Lichess Game' : 'Chessio Live' };
+          gameMoves = parsed.moves;
+          gameCursor = navIdx + 1;
+          return;
+        }
+      }
+    }
+
+    if (!gameStartFen || chess.samePosition(liveFen, chess.START_FEN, false)) {
+      gameStartFen = chess.samePosition(liveFen, chess.START_FEN, false) ? chess.START_FEN : liveFen;
+      gameMoves = [];
+      gameCursor = -1;
+      return;
+    }
+
+    // Fallback incremental transition matching when DOM SAN list is absent
+    const anchorPrev = gameMoves.length > 0 ? gameMoves[gameMoves.length - 1].fenAfter : (prevLiveFen || gameStartFen);
+    if (anchorPrev && !chess.samePosition(anchorPrev, liveFen, false)) {
+      const legal = chess.generateLegalMoves(anchorPrev);
+      let matchedMove = null;
+      for (const m of legal) {
+        const res = chess.makeMove(anchorPrev, m.uci);
+        if (res && chess.samePosition(res.fen, liveFen, false)) {
+          matchedMove = res;
+          break;
+        }
+      }
+      if (matchedMove) {
+        const st = chess.parseFEN(anchorPrev);
+        gameMoves.push({
+          ply: gameMoves.length + 1,
+          fullmove: st ? st.fullmove : 1,
+          color: st && st.turn === 'b' ? 'black' : 'white',
+          san: matchedMove.san,
+          uci: matchedMove.uci,
+          from: matchedMove.move.from,
+          to: matchedMove.move.to,
+          captured: matchedMove.move.captured || null,
+          isCastle: matchedMove.move.isCastle || null,
+          promo: matchedMove.move.promo || null,
+          fenBefore: anchorPrev,
+          fenAfter: matchedMove.fen,
+        });
+        return;
+      }
+    }
+
+    if (gameMoves.length === 0) {
+      gameStartFen = liveFen;
+    }
+  }
+
+  function isViewingDetachedAnalysis() {
+    const settings = getSettings();
+    if (!settings.advancedAnalysis) return false;
+    if (gameSource !== 'live') return true;
+    if (variationExplorer && !variationExplorer.isAtAnchor()) return true;
+    if (gameCursor >= 0 && gameCursor < gameMoves.length) return true;
+    return false;
+  }
+
+  function getActiveAnalysisFEN() {
+    const settings = getSettings();
+    if (settings.advancedAnalysis) {
+      if (variationExplorer) return variationExplorer.currentFen();
+      if (gameCursor === 0 && gameStartFen) return gameStartFen;
+      if (gameCursor > 0 && gameMoves[gameCursor - 1]) return gameMoves[gameCursor - 1].fenAfter;
+      if (gameSource !== 'live' && gameMoves.length > 0) return gameMoves[gameMoves.length - 1].fenAfter;
+      if (gameSource !== 'live' && gameStartFen) return gameStartFen;
+    }
+    return lastFEN;
+  }
+
   function processNewPosition(fen) {
     const curPlayerColor = detectPlayerColor();
     const curOrientation = resolveBoardOrientation();
@@ -984,11 +1167,23 @@
 
     if (!posChanged && !colorChanged && !orientChanged) return;
 
+    const prevLiveFen = lastFEN;
     lastFEN = fen;
     lastEffectiveColor = curPlayerColor;
     lastEffectiveOrientation = curOrientation;
 
     if (posChanged) {
+      syncLiveGameHistory(fen, prevLiveFen);
+      console.log('[Chessio] New position detected:', fen);
+      if (getSettings().puzzleMode && puzzleSession) {
+        return; // Keep active puzzle board undisturbed while recording latest live FEN
+      }
+      if (isViewingDetachedAnalysis()) {
+        if (window.__chessAssistantUI && window.__chessAssistantUI.shadowRoot) {
+          refreshAnalysisPanel(window.__chessAssistantUI.shadowRoot);
+        }
+        return; // Preserve user's historical move or variation branch
+      }
       lastLines = null;
       lastRawLines = null;
       lastAnalyzedFEN = null;
@@ -996,11 +1191,8 @@
       currentSuggestions = null;
       selectedSuggestionIdx = 0;
       selectedThreatId = null;
+      varSelectedSq = null;
       currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
-      console.log('[Chessio] New position detected:', fen);
-      if (getSettings().puzzleMode && puzzleSession) {
-        return; // Keep active puzzle board undisturbed while recording latest live FEN
-      }
       analyzeCurrentPosition(false);
     } else if (colorChanged) {
       console.log('[Chessio] Auto player color updated:', curPlayerColor);
@@ -1008,7 +1200,8 @@
       analyzeCurrentPosition(false);
     } else if (orientChanged && window.__chessAssistantUI) {
       if (getSettings().puzzleMode && puzzleSession) return;
-      window.__chessAssistantUI.updateBoard(fen, curOrientation);
+      const shownFen = getActiveAnalysisFEN() || fen;
+      window.__chessAssistantUI.updateBoard(shownFen, curOrientation);
       const orientLines = getArrowsLinesForView();
       if (orientLines) {
         window.__chessAssistantUI.updateArrows(orientLines, curOrientation);
@@ -1016,8 +1209,8 @@
     }
   }
 
-  function analyzeCurrentPosition(forceRun = false) {
-    const fen = lastFEN;
+  function analyzeCurrentPosition(forceRun = false, opts = {}) {
+    const fen = getActiveAnalysisFEN();
     if (!fen || !window.__chessAssistantUI) return;
 
     const ui = window.__chessAssistantUI;
@@ -1025,21 +1218,26 @@
     if (settings.puzzleMode && puzzleSession && !forceRun) {
       return;
     }
+    const isDetached = isViewingDetachedAnalysis();
     const playerColor = detectPlayerColor();
     const boardOrientation = resolveBoardOrientation();
-    const isHumanMode = (settings.engineMode || 'engine') === 'human' && !!humanApi();
+    const isHumanMode = !opts.deep && (settings.engineMode || 'engine') === 'human' && !!humanApi();
     const hApi = humanApi();
     const skillProfile = isHumanMode ? hApi.getSkillProfile(settings.humanSkill, settings.humanCustomRating) : null;
     const styleProfile = isHumanMode ? hApi.getStyleProfile(settings.humanStyle) : null;
     const baseMultiPV = settings.multiPV || 3;
     const multiPV = isHumanMode
       ? Math.max(5, baseMultiPV)
-      : (settings.suggestionMode ? Math.max(3, baseMultiPV) : baseMultiPV);
+      : ((settings.suggestionMode || opts.deep) ? Math.max(3, baseMultiPV) : baseMultiPV);
     const hashMB = settings.hashMB || 16;
     const autoAnalysis = settings.autoAnalysis !== false;
-    const effectiveDepth = isHumanMode ? Math.min(analysisDepth, skillProfile.depthCap) : analysisDepth;
-    const effectiveElo = isHumanMode ? 3600 : engineElo;
-    const eloLabel = engineElo >= 3600 ? 'Max' : String(engineElo);
+    const deepDepth = Math.max(settings.analysisDeepDepth || 22, analysisDepth);
+    const effectiveDepth = opts.deep
+      ? deepDepth
+      : (isHumanMode ? Math.min(analysisDepth, skillProfile.depthCap) : analysisDepth);
+    const effectiveElo = (isHumanMode || opts.deep) ? 3600 : engineElo;
+    const movetimeMs = opts.deep ? Math.min(18000, 4000 + Math.max(0, deepDepth - 18) * 2000) : null;
+    const eloLabel = effectiveElo >= 3600 ? 'Max' : String(effectiveElo);
     const modeLabel = isHumanMode ? `Human (${skillProfile.label} · ${styleProfile.label})` : `${eloLabel}`;
 
     const bestLabelEl = ui.shadowRoot ? ui.shadowRoot.getElementById('ca-best-label') : null;
@@ -1053,14 +1251,24 @@
     ui.updateBoard(fen, boardOrientation);
     refreshThreatDetection(ui.shadowRoot, fen);
     refreshSuggestionView(ui.shadowRoot, fen);
+    refreshAnalysisPanel(ui.shadowRoot);
 
     const sideToMove = fen.split(' ')[1] === 'b' ? 'black' : 'white';
     const isMyTurn = sideToMove === playerColor;
 
+    // Cancel any active whole-game background scan if user triggers manual/board analysis
+    if (!opts.fromScan && gameScanActive) {
+      gameScanActive = false;
+      gameScanQueue = [];
+      gameScanReqId = null;
+      refreshAnalysisPanel(ui.shadowRoot);
+    }
+
     activeRequestId++;
 
-    if (myMovesOnly && !isMyTurn && !forceRun) {
+    if (!isDetached && myMovesOnly && !isMyTurn && !forceRun && !opts.deep) {
       clearTimeout(analysisWatchdog);
+      analysisDeepPending = false;
       lastLines = null;
       lastRawLines = null;
       currentSuggestions = null;
@@ -1076,8 +1284,9 @@
       return;
     }
 
-    if (!autoAnalysis && !forceRun) {
+    if (!autoAnalysis && !forceRun && !opts.deep) {
       clearTimeout(analysisWatchdog);
+      analysisDeepPending = false;
       lastLines = null;
       lastRawLines = null;
       currentSuggestions = null;
@@ -1093,19 +1302,36 @@
       return;
     }
 
+    // Check position eval cache first to avoid duplicate Stockfish searches
+    const cache = getEvalCache();
+    if (cache && !opts.deep && !opts.forceFresh) {
+      const hit = cache.lookupBestAvailable(fen, { elo: effectiveElo, multiPV, minDepth: effectiveDepth });
+      if (hit && hit.result) {
+        clearTimeout(analysisWatchdog);
+        analysisDeepPending = false;
+        lastAnalyzeRequest = null;
+        chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
+        handleEngineAnalysisPayload({ ...hit.result, fen }, settings, true);
+        return;
+      }
+    }
+
     lastLines = null;
+    analysisDeepPending = !!opts.deep;
     ui.updateArrows([], boardOrientation);
     ui.setStatus(
-      isHumanMode
-        ? `Human thinking · ${skillProfile.label} (~${skillProfile.rating}) · ${styleProfile.label}`
-        : `Analyzing D${effectiveDepth} · MPV ${multiPV} · ${eloLabel}`,
+      opts.deep
+        ? `Deep analyzing D${effectiveDepth} · MPV ${multiPV}…`
+        : isHumanMode
+          ? `Human thinking · ${skillProfile.label} (~${skillProfile.rating}) · ${styleProfile.label}`
+          : `Analyzing D${effectiveDepth} · MPV ${multiPV} · ${eloLabel}`,
       'active'
     );
-    updateEngineCenterState('analyzing', isHumanMode ? `Human · D${effectiveDepth}` : `D${effectiveDepth}`);
-    showPVMessage(ui.shadowRoot, isHumanMode ? 'Evaluating human candidates…' : 'Analyzing position...');
+    updateEngineCenterState('analyzing', opts.deep ? `Deep D${effectiveDepth}` : (isHumanMode ? `Human · D${effectiveDepth}` : `D${effectiveDepth}`));
+    showPVMessage(ui.shadowRoot, opts.deep ? `Deep evaluating to D${effectiveDepth}…` : (isHumanMode ? 'Evaluating human candidates…' : 'Analyzing position...'));
     setBestMoveSummary(ui.shadowRoot, {
       evalText: '…',
-      moveText: isHumanMode ? 'Thinking…' : 'Calculating',
+      moveText: opts.deep ? `Deep D${effectiveDepth}…` : (isHumanMode ? 'Thinking…' : 'Calculating'),
       depthText: `D${effectiveDepth}`,
       tone: 'neutral',
     });
@@ -1117,6 +1343,8 @@
       elo: effectiveElo,
       multiPV,
       hashMB,
+      movetimeMs,
+      deep: !!opts.deep,
     };
     chrome.runtime.sendMessage({
       type: 'ANALYZE_FEN',
@@ -1125,6 +1353,7 @@
       elo: effectiveElo,
       multiPV,
       hashMB,
+      movetimeMs,
       requestId: reqId,
     });
     armWatchdog(fen);
@@ -1132,12 +1361,17 @@
 
   function stopCurrentAnalysis() {
     clearTimeout(analysisWatchdog);
+    analysisDeepPending = false;
+    gameScanActive = false;
+    gameScanQueue = [];
+    gameScanReqId = null;
     activeRequestId++;
     chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
     const ui = window.__chessAssistantUI;
     if (ui) {
       ui.setStatus('Stopped by user', 'idle');
       updateEngineCenterState('stopped');
+      if (ui.shadowRoot) refreshAnalysisPanel(ui.shadowRoot);
     }
   }
 
@@ -1272,6 +1506,17 @@
     return (window.__chessio && window.__chessio.puzzles) || null;
   }
 
+  function analysisApi() {
+    return (window.__chessio && window.__chessio.analysis) || null;
+  }
+
+  function getEvalCache() {
+    if (!evalCacheInstance && analysisApi()) {
+      evalCacheInstance = analysisApi().createEvalCache(128);
+    }
+    return evalCacheInstance;
+  }
+
   function getSettings() {
     return storageApi ? storageApi.get() : {
       layoutMode: 'full',
@@ -1306,6 +1551,10 @@
       puzzleMode: false,
       puzzleDifficulty: 'all',
       puzzleTheme: 'all',
+      advancedAnalysis: false,
+      analysisDeepDepth: 22,
+      analysisShowGraph: true,
+      analysisShowInsights: true,
       puzzleStats: { solved: 0, failed: 0, streak: 0, bestStreak: 0, solvedIds: [], recent: [] },
       playerColor: 'auto',
       boardOrientation: 'auto',
@@ -1734,8 +1983,16 @@
     threatsToggleBtn.appendChild(threatsBtnLabel);
     threatsToggleBtn.appendChild(threatsCountBadge);
 
+    const analysisToggleBtn = document.createElement('button');
+    analysisToggleBtn.type = 'button';
+    analysisToggleBtn.className = 'ca-assist-pill';
+    analysisToggleBtn.id = 'ca-analysis-toggle-btn';
+    analysisToggleBtn.title = 'Toggle Advanced Analysis (Graph, Move History, Variations, Opening/Endgame, PGN/FEN)';
+    analysisToggleBtn.textContent = 'Analysis';
+
     assistLeft.appendChild(suggestToggleBtn);
     assistLeft.appendChild(threatsToggleBtn);
+    assistLeft.appendChild(analysisToggleBtn);
 
     const assistRight = document.createElement('div');
     assistRight.className = 'ca-toolbar-group';
@@ -1899,6 +2156,10 @@
     threatPanel.className = 'ca-threat-panel ca-hidden';
     threatPanel.id = 'ca-threat-panel';
 
+    const analysisPanel = document.createElement('div');
+    analysisPanel.className = 'ca-analysis-panel ca-hidden';
+    analysisPanel.id = 'ca-analysis-panel';
+
     const blindPanel = document.createElement('div');
     blindPanel.className = 'ca-blind-panel ca-hidden';
     blindPanel.id = 'ca-blind-panel';
@@ -1911,6 +2172,7 @@
     footer.appendChild(pvLinesEl);
     footer.appendChild(suggestPanel);
     footer.appendChild(threatPanel);
+    footer.appendChild(analysisPanel);
     footer.appendChild(blindPanel);
     footer.appendChild(puzzlePanel);
     footer.appendChild(statusBar);
@@ -1955,6 +2217,7 @@
     setupUIEventListeners(shadowRoot, container);
     if (initialSettings.blindMode) refreshBlindModeView(shadowRoot);
     if (initialSettings.puzzleMode) startOrRefreshPuzzleMode(shadowRoot, false);
+    if (initialSettings.advancedAnalysis && !initialSettings.puzzleMode) refreshAnalysisPanel(shadowRoot);
 
     // ── Expose UI API for content script ──────────────────────────────────
     window.__chessAssistantUI = {
@@ -2003,7 +2266,8 @@
 
     const interactive = !!(
       (settings.puzzleMode && puzzleSession && puzzleSession.status !== 'solved') ||
-      (settings.blindMode && blindDrill && blindDrill.subKind !== 'identify_square')
+      (settings.blindMode && blindDrill && blindDrill.subKind !== 'identify_square') ||
+      (settings.advancedAnalysis && !settings.puzzleMode)
     );
     boardEl.classList.toggle('ca-board-interactive', interactive);
 
@@ -2449,6 +2713,7 @@
         'ca-sq-threat-medium',
         'ca-sq-threat-low',
         'ca-sq-puzzle-selected',
+        'ca-sq-var-selected',
         'ca-sq-blind-correct',
         'ca-sq-blind-miss'
       );
@@ -2511,10 +2776,13 @@
       }
     }
 
-    // 3) Milestone 6: Puzzle source square selection & Blind Drill feedback highlight
+    // 3) Milestone 6 & 7: Puzzle / Variation source square selection & Blind Drill highlight
     if (settings.puzzleMode && puzzleSelectedSq) {
       const pEl = boardEl.querySelector(`[data-sq="${puzzleSelectedSq}"]`);
       if (pEl) pEl.classList.add('ca-sq-puzzle-selected');
+    } else if (settings.advancedAnalysis && varSelectedSq) {
+      const vEl = boardEl.querySelector(`[data-sq="${varSelectedSq}"]`);
+      if (vEl) vEl.classList.add('ca-sq-var-selected');
     }
     if (settings.blindMode && blindLastResult) {
       if (blindLastResult.targetSq) {
@@ -2812,7 +3080,7 @@
     if (getSettings().puzzleMode && puzzleSession) {
       return puzzleSession.currentFen;
     }
-    return lastFEN || lastAnalyzedFEN || (chessApi() ? chessApi().START_FEN : null);
+    return getActiveAnalysisFEN() || lastFEN || lastAnalyzedFEN || (chessApi() ? chessApi().START_FEN : null);
   }
 
   function refreshBoardForCurrentContext(shadowRoot) {
@@ -2821,11 +3089,13 @@
     if (settings.puzzleMode && puzzleSession) {
       updateMiniBoard(shadowRoot, puzzleSession.currentFen, puzzleBoardOrient());
       updateArrows(shadowRoot, [], puzzleBoardOrient());
-    } else if (lastFEN || lastAnalyzedFEN) {
-      const f = lastFEN || lastAnalyzedFEN;
-      const orient = resolveBoardOrientation();
-      updateMiniBoard(shadowRoot, f, orient);
-      updateArrows(shadowRoot, getArrowsLinesForView() || [], orient);
+    } else {
+      const f = getActiveAnalysisFEN() || lastFEN || lastAnalyzedFEN;
+      if (f) {
+        const orient = resolveBoardOrientation();
+        updateMiniBoard(shadowRoot, f, orient);
+        updateArrows(shadowRoot, getArrowsLinesForView() || [], orient);
+      }
     }
   }
 
@@ -2979,6 +3249,7 @@
         panel.classList.add('ca-hidden');
         panel.textContent = '';
       }
+      refreshAnalysisPanel(shadowRoot);
       const bestLabelEl = shadowRoot.getElementById('ca-best-label');
       if (bestLabelEl) {
         bestLabelEl.textContent = settings.engineMode === 'human' ? 'Human Move' : 'Best Move';
@@ -3226,6 +3497,553 @@
     applyBoardHighlights(shadowRoot);
   }
 
+  // ===========================================================================
+  // MILESTONE 7 — Advanced Analysis, Eval Graph, Variations & PGN/FEN
+  // ===========================================================================
+
+  function getTimelineAnchorFen(ply = gameCursor) {
+    if (ply === 0) return gameStartFen || lastFEN || (chessApi() ? chessApi().START_FEN : null);
+    if (ply > 0 && gameMoves[ply - 1]) return gameMoves[ply - 1].fenAfter;
+    if (gameMoves.length > 0) return gameMoves[gameMoves.length - 1].fenAfter;
+    return gameStartFen || lastFEN || (chessApi() ? chessApi().START_FEN : null);
+  }
+
+  function ensureVariationExplorer() {
+    if (!variationExplorer && analysisApi()) {
+      const ply = gameCursor >= 0 ? gameCursor : gameMoves.length;
+      const anchor = getTimelineAnchorFen(ply);
+      if (anchor) variationExplorer = analysisApi().createVariationExplorer(anchor);
+    }
+    return variationExplorer;
+  }
+
+  function jumpToAnalysisPly(shadowRoot, ply) {
+    if (!shadowRoot) return;
+    const maxPly = gameMoves.length;
+    const clamped = Math.max(0, Math.min(maxPly, ply));
+    gameCursor = (gameSource === 'live' && clamped === maxPly) ? -1 : clamped;
+    variationExplorer = null;
+    varSelectedSq = null;
+    lastLines = null;
+    lastRawLines = null;
+    selectedSuggestionIdx = 0;
+    selectedThreatId = null;
+    currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
+    analyzeCurrentPosition(gameCursor !== -1 || !!variationExplorer);
+  }
+
+  function playVariationMove(shadowRoot, uciOrSan) {
+    const exp = ensureVariationExplorer();
+    if (!exp) return false;
+    const node = exp.playMove(uciOrSan);
+    if (!node) return false;
+    varSelectedSq = null;
+    lastLines = null;
+    lastRawLines = null;
+    selectedSuggestionIdx = 0;
+    selectedThreatId = null;
+    currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
+    analyzeCurrentPosition(true);
+    return true;
+  }
+
+  function resetVariationExplorer(shadowRoot) {
+    if (!variationExplorer) return;
+    variationExplorer.reset();
+    variationExplorer = null;
+    varSelectedSq = null;
+    lastLines = null;
+    lastRawLines = null;
+    analyzeCurrentPosition(true);
+  }
+
+  function stepNextPVMove(shadowRoot) {
+    const idx = Math.min(selectedSuggestionIdx || 0, (lastLines?.length || 1) - 1);
+    const pvMove = lastLines && lastLines[idx] && lastLines[idx].pv && lastLines[idx].pv[0];
+    if (pvMove) {
+      playVariationMove(shadowRoot, pvMove);
+    }
+  }
+
+  function triggerDeepAnalysis(shadowRoot) {
+    if (getSettings().puzzleMode && puzzleSession) return;
+    analyzeCurrentPosition(true, { deep: true, forceFresh: true });
+  }
+
+  function runNextGameScanStep(shadowRoot) {
+    if (!gameScanActive) return;
+    const cache = getEvalCache();
+    while (gameScanQueue.length > 0) {
+      const fen = gameScanQueue[0];
+      if (cache && cache.getByFenAny(fen)) {
+        gameScanQueue.shift();
+      } else {
+        break;
+      }
+    }
+
+    if (gameScanQueue.length === 0) {
+      gameScanActive = false;
+      gameScanReqId = null;
+      refreshAnalysisPanel(shadowRoot);
+      const curFen = getActiveAnalysisFEN();
+      if (curFen) analyzeCurrentPosition(false);
+      soundApi.showToast(shadowRoot, 'Game scan complete', getSettings().notificationsEnabled);
+      return;
+    }
+
+    const nextFen = gameScanQueue[0];
+    clearTimeout(analysisWatchdog);
+    activeRequestId++;
+    gameScanReqId = activeRequestId;
+    const settings = getSettings();
+    const ui = window.__chessAssistantUI;
+    if (ui) {
+      ui.setStatus(`Scanning game (${gameScanQueue.length} pos left)…`, 'active');
+    }
+    refreshAnalysisPanel(shadowRoot);
+    chrome.runtime.sendMessage({
+      type: 'ANALYZE_FEN',
+      fen: nextFen,
+      depth: 12,
+      elo: 3600,
+      multiPV: 1,
+      hashMB: settings.hashMB || 16,
+      movetimeMs: 1400,
+      requestId: gameScanReqId,
+    });
+  }
+
+  function startOrStopGameScan(shadowRoot) {
+    if (gameScanActive) {
+      gameScanActive = false;
+      gameScanQueue = [];
+      gameScanReqId = null;
+      activeRequestId++;
+      chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
+      refreshAnalysisPanel(shadowRoot);
+      return;
+    }
+
+    const fens = [];
+    const seen = new Set();
+    const addFen = (f) => {
+      if (!f) return;
+      const k = fenPositionKey(f);
+      if (!seen.has(k)) {
+        seen.add(k);
+        fens.push(f);
+      }
+    };
+    addFen(gameStartFen || (chessApi() ? chessApi().START_FEN : null));
+    for (const m of gameMoves) addFen(m.fenAfter);
+
+    const cache = getEvalCache();
+    gameScanQueue = fens.filter((f) => !(cache && cache.getByFenAny(f)));
+    if (gameScanQueue.length === 0) {
+      refreshAnalysisPanel(shadowRoot);
+      soundApi.showToast(shadowRoot, 'All game positions already evaluated', getSettings().notificationsEnabled);
+      return;
+    }
+    gameScanActive = true;
+    runNextGameScanStep(shadowRoot);
+  }
+
+  function loadImportedPGNOrFEN(shadowRoot, rawText, forcedKind = null) {
+    const chess = chessApi();
+    if (!chess || !rawText || !rawText.trim()) {
+      return { ok: false, error: 'Please paste a PGN or FEN string.' };
+    }
+    const text = rawText.trim();
+    gameScanActive = false;
+    gameScanQueue = [];
+    gameScanReqId = null;
+    variationExplorer = null;
+    varSelectedSq = null;
+    lastLines = null;
+    lastRawLines = null;
+
+    if (forcedKind === 'fen' || (!forcedKind && chess.parseFEN(text))) {
+      const parsedFen = chess.parseFEN(text);
+      if (!parsedFen) return { ok: false, error: 'Invalid FEN format.' };
+      gameSource = 'fen';
+      gameStartFen = chess.generateFEN(parsedFen);
+      gameHeaders = { Event: 'Imported FEN' };
+      gameMoves = [];
+      gameCursor = 0;
+      analysisIoOpen = false;
+      analyzeCurrentPosition(true);
+      return { ok: true, kind: 'fen' };
+    }
+
+    const pgnRes = chess.parsePGN(text);
+    if (!pgnRes || (!pgnRes.ok && pgnRes.moves.length === 0)) {
+      return { ok: false, error: (pgnRes && pgnRes.error) || 'Could not parse PGN.' };
+    }
+    gameSource = 'pgn';
+    gameStartFen = pgnRes.startFen;
+    gameHeaders = pgnRes.headers || {};
+    gameMoves = pgnRes.moves;
+    gameCursor = pgnRes.moves.length;
+    analysisIoOpen = false;
+    analyzeCurrentPosition(true);
+    return { ok: pgnRes.ok, error: pgnRes.error, kind: 'pgn', moveCount: pgnRes.moves.length };
+  }
+
+  function returnToLiveGame(shadowRoot) {
+    gameScanActive = false;
+    gameScanQueue = [];
+    gameScanReqId = null;
+    gameSource = 'live';
+    gameCursor = -1;
+    variationExplorer = null;
+    varSelectedSq = null;
+    lastLines = null;
+    lastRawLines = null;
+    if (lastFEN) syncLiveGameHistory(lastFEN, null);
+    analyzeCurrentPosition(false);
+  }
+
+  function buildEvalGraphSVG(summary, activePly) {
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('class', 'ca-eval-graph-svg');
+    svg.setAttribute('viewBox', '0 0 280 54');
+    svg.setAttribute('preserveAspectRatio', 'none');
+
+    const pts = summary && Array.isArray(summary.points) ? summary.points : [];
+    const W = 280;
+    const H = 54;
+    const midY = H / 2;
+
+    const midLine = document.createElementNS(SVG_NS, 'line');
+    midLine.setAttribute('x1', '0');
+    midLine.setAttribute('x2', String(W));
+    midLine.setAttribute('y1', String(midY));
+    midLine.setAttribute('y2', String(midY));
+    midLine.setAttribute('stroke', 'rgba(255,255,255,0.16)');
+    midLine.setAttribute('stroke-width', '1');
+    midLine.setAttribute('stroke-dasharray', '3 3');
+    svg.appendChild(midLine);
+
+    if (pts.length === 0) return svg;
+
+    const maxIdx = Math.max(1, pts.length - 1);
+    const coords = pts.map((p, idx) => {
+      const x = pts.length === 1 ? W / 2 : 6 + (idx / maxIdx) * (W - 12);
+      const norm = Math.max(-1, Math.min(1, (p.whiteCP || 0) / 800));
+      const y = midY - norm * (midY - 5);
+      return { x: Number(x.toFixed(1)), y: Number(y.toFixed(1)), p };
+    });
+
+    // Area fill under evaluation curve relative to 0.0 midline
+    const areaPts = [
+      `${coords[0].x},${midY}`,
+      ...coords.map((c) => `${c.x},${c.y}`),
+      `${coords[coords.length - 1].x},${midY}`,
+    ].join(' ');
+    const poly = document.createElementNS(SVG_NS, 'polygon');
+    poly.setAttribute('points', areaPts);
+    poly.setAttribute('fill', 'rgba(226, 232, 240, 0.14)');
+    svg.appendChild(poly);
+
+    if (coords.length > 1) {
+      const line = document.createElementNS(SVG_NS, 'polyline');
+      line.setAttribute('points', coords.map((c) => `${c.x},${c.y}`).join(' '));
+      line.setAttribute('fill', 'none');
+      line.setAttribute('stroke', '#cbd5e1');
+      line.setAttribute('stroke-width', '1.5');
+      svg.appendChild(line);
+    }
+
+    const toneFill = {
+      best: '#4ade80',
+      strong: '#38bdf8',
+      good: '#94a3b8',
+      warn: '#fbbf24',
+      blunder: '#f87171',
+    };
+
+    for (const c of coords) {
+      const isCur = c.p.ply === activePly;
+      if (isCur) {
+        const guide = document.createElementNS(SVG_NS, 'line');
+        guide.setAttribute('x1', String(c.x));
+        guide.setAttribute('x2', String(c.x));
+        guide.setAttribute('y1', '2');
+        guide.setAttribute('y2', String(H - 2));
+        guide.setAttribute('stroke', 'rgba(56, 189, 248, 0.5)');
+        guide.setAttribute('stroke-width', '1');
+        svg.appendChild(guide);
+      }
+
+      const dot = document.createElementNS(SVG_NS, 'circle');
+      dot.setAttribute('class', 'ca-eval-graph-pt');
+      dot.setAttribute('cx', String(c.x));
+      dot.setAttribute('cy', String(c.y));
+      dot.setAttribute('r', isCur ? '3.8' : (c.p.evaluated ? '2.5' : '1.8'));
+      const qTone = c.p.classification ? c.p.classification.tone : null;
+      dot.setAttribute('fill', isCur ? '#38bdf8' : (toneFill[qTone] || (c.p.evaluated ? '#e2e8f0' : 'rgba(255,255,255,0.28)')));
+      dot.dataset.anPly = String(c.p.ply);
+      dot.setAttribute('data-an-ply', String(c.p.ply));
+      const ttl = document.createElementNS(SVG_NS, 'title');
+      ttl.textContent = `${c.p.ply === 0 ? 'Start' : c.p.san}: ${c.p.evalText}${c.p.classification ? ` (${c.p.classification.label})` : ''}`;
+      dot.appendChild(ttl);
+      svg.appendChild(dot);
+    }
+
+    return svg;
+  }
+
+  function refreshAnalysisPanel(shadowRoot) {
+    if (!shadowRoot) return;
+    const panel = shadowRoot.getElementById('ca-analysis-panel');
+    if (!panel) return;
+
+    const settings = getSettings();
+    const anApi = analysisApi();
+    if (!settings.advancedAnalysis || settings.puzzleMode || !anApi) {
+      panel.classList.add('ca-hidden');
+      panel.textContent = '';
+      return;
+    }
+
+    panel.classList.remove('ca-hidden');
+    panel.textContent = '';
+
+    const activeFen = getActiveAnalysisFEN() || (chessApi() ? chessApi().START_FEN : null);
+    const activePly = gameCursor >= 0 ? gameCursor : gameMoves.length;
+    const historyUpToPly = gameMoves.slice(0, activePly);
+    const ins = activeFen ? anApi.analyzePositionalInsights(activeFen, historyUpToPly) : null;
+
+    // 1. Subhead: Opening / Phase tag + Deep / Scan / I/O / Live controls
+    const headRow = document.createElement('div');
+    headRow.className = 'ca-analysis-phase-row';
+
+    const openingTag = document.createElement('span');
+    openingTag.className = 'ca-analysis-opening-tag';
+    openingTag.id = 'ca-analysis-phase-label';
+    if (ins) {
+      const opText = ins.opening ? `${ins.opening.eco} ${ins.opening.name}` : (ins.endgameType || ins.phaseLabel);
+      openingTag.textContent = ins.opening ? `${opText} · ${ins.phaseLabel}` : opText;
+      openingTag.title = openingTag.textContent;
+    } else {
+      openingTag.textContent = 'Advanced Analysis';
+    }
+
+    const headBtns = document.createElement('div');
+    headBtns.className = 'ca-training-actions';
+    const deepBtn = document.createElement('button');
+    deepBtn.type = 'button';
+    deepBtn.className = `ca-mini-action${analysisDeepPending ? ' ca-active' : ''}`;
+    deepBtn.id = 'ca-an-deep-btn';
+    deepBtn.textContent = `Deep D${settings.analysisDeepDepth || 22}`;
+    deepBtn.title = 'Run deeper Stockfish evaluation on this position';
+    headBtns.appendChild(deepBtn);
+
+    const scanBtn = document.createElement('button');
+    scanBtn.type = 'button';
+    scanBtn.className = `ca-mini-action${gameScanActive ? ' ca-active' : ''}`;
+    scanBtn.id = 'ca-an-scan-btn';
+    scanBtn.textContent = gameScanActive ? `Stop (${gameScanQueue.length})` : 'Scan';
+    scanBtn.title = 'Evaluate uncached game moves to populate Eval Graph & ACPL';
+    headBtns.appendChild(scanBtn);
+
+    const ioBtn = document.createElement('button');
+    ioBtn.type = 'button';
+    ioBtn.className = `ca-mini-action${analysisIoOpen ? ' ca-active' : ''}`;
+    ioBtn.id = 'ca-an-io-btn';
+    ioBtn.textContent = 'PGN/FEN';
+    headBtns.appendChild(ioBtn);
+
+    if (isViewingDetachedAnalysis()) {
+      const liveBtn = document.createElement('button');
+      liveBtn.type = 'button';
+      liveBtn.className = 'ca-mini-action ca-active';
+      liveBtn.id = 'ca-an-live-btn';
+      liveBtn.textContent = 'Live';
+      liveBtn.title = 'Return to live game position';
+      headBtns.appendChild(liveBtn);
+    }
+
+    headRow.appendChild(openingTag);
+    headRow.appendChild(headBtns);
+    panel.appendChild(headRow);
+
+    // 2. Collapsible PGN / FEN Import & Export Box
+    if (analysisIoOpen) {
+      const ioBox = document.createElement('div');
+      ioBox.className = 'ca-analysis-io';
+      ioBox.id = 'ca-analysis-io-box';
+
+      const ta = document.createElement('textarea');
+      ta.className = 'ca-textarea-input';
+      ta.id = 'ca-analysis-io-input';
+      ta.placeholder = 'Paste PGN or FEN to analyze move-by-move…';
+      ioBox.appendChild(ta);
+
+      const ioActions = document.createElement('div');
+      ioActions.className = 'ca-training-actions';
+      for (const b of [
+        { id: 'ca-an-load-pgn', text: 'Load PGN', active: true },
+        { id: 'ca-an-load-fen', text: 'Load FEN' },
+        { id: 'ca-an-copy-pgn', text: 'Copy PGN' },
+        { id: 'ca-an-copy-fen', text: 'Copy FEN' },
+      ]) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `ca-mini-action${b.active ? ' ca-active' : ''}`;
+        btn.id = b.id;
+        btn.textContent = b.text;
+        ioActions.appendChild(btn);
+      }
+      ioBox.appendChild(ioActions);
+      panel.appendChild(ioBox);
+    }
+
+    // 3. Navigation & Variation Controls
+    const navRow = document.createElement('div');
+    navRow.className = 'ca-analysis-nav';
+
+    const navBtns = document.createElement('div');
+    navBtns.className = 'ca-training-actions';
+    for (const n of [
+      { id: 'ca-an-first', text: '|<' },
+      { id: 'ca-an-prev', text: '◀' },
+      { id: 'ca-an-next', text: '▶' },
+      { id: 'ca-an-last', text: '>|' },
+      { id: 'ca-an-step-pv', text: '+PV' },
+    ]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ca-mini-action';
+      btn.id = n.id;
+      btn.textContent = n.text;
+      navBtns.appendChild(btn);
+    }
+
+    if (variationExplorer && !variationExplorer.isAtAnchor()) {
+      const resetVarBtn = document.createElement('button');
+      resetVarBtn.type = 'button';
+      resetVarBtn.className = 'ca-mini-action ca-active';
+      resetVarBtn.id = 'ca-an-reset-var';
+      resetVarBtn.textContent = 'Reset Var';
+      navBtns.appendChild(resetVarBtn);
+    }
+
+    const posStatus = document.createElement('span');
+    posStatus.className = 'ca-analysis-nav-pos';
+    posStatus.id = 'ca-an-pos-label';
+    if (variationExplorer && !variationExplorer.isAtAnchor()) {
+      const vSans = variationExplorer.getLineMoves().slice(0, variationExplorer.getCursor()).map((m) => m.san);
+      posStatus.textContent = `Var: ${vSans.slice(-3).join(' ')}`;
+    } else {
+      posStatus.textContent = `Ply ${activePly}/${gameMoves.length}`;
+    }
+
+    navRow.appendChild(navBtns);
+    navRow.appendChild(posStatus);
+    panel.appendChild(navRow);
+
+    // 4. Compute Timeline Summary & Eval Graph
+    const cache = getEvalCache();
+    const startFen = gameStartFen || (chessApi() ? chessApi().START_FEN : activeFen);
+    const summary = anApi.computeGameSummary(startFen, gameMoves, (f) => {
+      const hit = cache ? cache.getByFenAny(f) : null;
+      return hit ? hit.result : null;
+    });
+
+    if (settings.analysisShowGraph !== false && summary.points.length > 0) {
+      const gWrap = document.createElement('div');
+      gWrap.className = 'ca-eval-graph-wrap';
+      gWrap.id = 'ca-analysis-graph';
+      gWrap.appendChild(buildEvalGraphSVG(summary, activePly));
+      panel.appendChild(gWrap);
+    }
+
+    // 5. Interactive Move List Chips
+    if (gameMoves.length > 0) {
+      const mvWrap = document.createElement('div');
+      mvWrap.className = 'ca-analysis-moves';
+      mvWrap.id = 'ca-analysis-moves';
+
+      for (const mv of summary.analyzedMoves) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'ca-move-chip';
+        chip.dataset.anPly = String(mv.ply);
+        if (mv.ply === activePly && (!variationExplorer || variationExplorer.isAtAnchor())) {
+          chip.classList.add('ca-active');
+        }
+        if (mv.classification) {
+          if (mv.classification.key === 'best') chip.classList.add('ca-q-best');
+          else if (mv.classification.key === 'inaccuracy') chip.classList.add('ca-q-inaccuracy');
+          else if (mv.classification.key === 'mistake') chip.classList.add('ca-q-mistake');
+          else if (mv.classification.key === 'blunder') chip.classList.add('ca-q-blunder');
+        }
+        const prefix = mv.color === 'white' ? `${mv.fullmove}. ` : '';
+        const sym = mv.classification && mv.classification.symbol && mv.classification.key !== 'best'
+          ? mv.classification.symbol
+          : '';
+        chip.textContent = `${prefix}${mv.san}${sym}`;
+        chip.title = mv.classification
+          ? `${mv.san}: ${mv.classification.label} (−${mv.classification.cpLoss} cp${mv.bestSanBefore ? `, best ${mv.bestSanBefore}` : ''})`
+          : mv.san;
+        mvWrap.appendChild(chip);
+      }
+      panel.appendChild(mvWrap);
+    }
+
+    // 6. Opening / Endgame Insights, Accuracy Summary & Variation Comparison
+    if (settings.analysisShowInsights !== false && ins) {
+      const insBox = document.createElement('div');
+      insBox.className = 'ca-analysis-insights';
+      insBox.id = 'ca-analysis-insights';
+
+      for (const line of ins.insights) {
+        const p = document.createElement('div');
+        p.className = 'ca-insight-line';
+        p.textContent = line;
+        insBox.appendChild(p);
+      }
+
+      if (summary.evaluatedPlies > 0 && (summary.whiteAccuracy != null || summary.blackAccuracy != null)) {
+        const met = document.createElement('div');
+        met.className = 'ca-analysis-metrics';
+        const wText = summary.whiteAccuracy != null ? `W Acc ${summary.whiteAccuracy}% (${summary.whiteACPL} ACPL)` : 'W —';
+        const bText = summary.blackAccuracy != null ? `B Acc ${summary.blackAccuracy}% (${summary.blackACPL} ACPL)` : 'B —';
+        const wEl = document.createElement('span');
+        wEl.textContent = wText;
+        const bEl = document.createElement('span');
+        bEl.textContent = bText;
+        met.appendChild(wEl);
+        met.appendChild(bEl);
+        insBox.appendChild(met);
+      }
+
+      if (variationExplorer && !variationExplorer.isAtAnchor()) {
+        const aHit = cache ? cache.getByFenAny(variationExplorer.anchorFen) : null;
+        const eHit = cache ? cache.getByFenAny(activeFen) : null;
+        const cmp = anApi.comparePositions(
+          variationExplorer.anchorFen,
+          aHit?.result?.lines?.[0]?.score || null,
+          activeFen,
+          eHit?.result?.lines?.[0]?.score || (lastRawLines?.[0]?.score || null),
+          variationExplorer.currentNode()?.san || ''
+        );
+        if (cmp) {
+          const cmpEl = document.createElement('div');
+          cmpEl.className = 'ca-insight-compare';
+          cmpEl.id = 'ca-analysis-compare';
+          cmpEl.textContent = `Compare vs Anchor (${cmp.anchorEvalText} → ${cmp.exploredEvalText}): ${cmp.summary}`;
+          insBox.appendChild(cmpEl);
+        }
+      }
+
+      panel.appendChild(insBox);
+    }
+  }
+
   /**
    * Update the status indicator.
    * stateOrActive: boolean | 'active' | 'idle' | 'paused' | 'error'
@@ -3273,12 +4091,13 @@
     drawer.className = 'ca-settings-drawer';
     drawer.id = 'ca-settings-drawer';
 
-    // Tab Switcher: Engine | Suggest | Blind & Puzzles | Panel
+    // Tab Switcher: Engine | Suggest | Analysis | Train | Panel
     const tabs = document.createElement('div');
     tabs.className = 'ca-drawer-tabs';
     for (const t of [
       { id: 'engine', label: 'Engine' },
       { id: 'assist', label: 'Suggest' },
+      { id: 'analysis', label: 'Analysis' },
       { id: 'train', label: 'Train' },
       { id: 'panel', label: 'Panel' },
     ]) {
@@ -3963,8 +4782,84 @@
     trainPane.appendChild(blindSec);
     trainPane.appendChild(puzSec);
 
+    // ── Pane 3B: Advanced Analysis (Milestone 7) ──────────────────────────
+    const analysisPane = document.createElement('div');
+    analysisPane.className = 'ca-drawer-pane';
+    analysisPane.dataset.drawerPane = 'analysis';
+
+    const anSec = document.createElement('div');
+    anSec.className = 'ca-setting-section';
+    const anTitle = document.createElement('div');
+    anTitle.className = 'ca-setting-title';
+    anTitle.textContent = 'Advanced Position & Game Analysis';
+    anSec.appendChild(anTitle);
+
+    const anModeRow = document.createElement('div');
+    anModeRow.className = 'ca-setting-row';
+    const anModeLbl = document.createElement('span');
+    anModeLbl.textContent = 'Analysis Workspace';
+    const anModeBtn = document.createElement('button');
+    anModeBtn.type = 'button';
+    anModeBtn.className = 'ca-pill';
+    anModeBtn.id = 'ca-an-toggle';
+    anModeBtn.textContent = 'Off';
+    anModeRow.appendChild(anModeLbl);
+    anModeRow.appendChild(anModeBtn);
+    anSec.appendChild(anModeRow);
+
+    const anDeepRow = document.createElement('div');
+    anDeepRow.className = 'ca-setting-row';
+    const anDeepLbl = document.createElement('span');
+    anDeepLbl.textContent = 'Deep Analysis Depth';
+    const anDeepPills = document.createElement('div');
+    anDeepPills.className = 'ca-pill-group';
+    for (const dd of [20, 22, 24]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.analysisDeepDepth = String(dd);
+      p.textContent = `D${dd}`;
+      anDeepPills.appendChild(p);
+    }
+    anDeepRow.appendChild(anDeepLbl);
+    anDeepRow.appendChild(anDeepPills);
+    anSec.appendChild(anDeepRow);
+
+    const anGraphRow = document.createElement('div');
+    anGraphRow.className = 'ca-setting-row';
+    const anGraphLbl = document.createElement('span');
+    anGraphLbl.textContent = 'Evaluation Graph';
+    const anGraphBtn = document.createElement('button');
+    anGraphBtn.type = 'button';
+    anGraphBtn.className = 'ca-pill';
+    anGraphBtn.id = 'ca-an-graph-toggle';
+    anGraphBtn.textContent = 'Shown';
+    anGraphRow.appendChild(anGraphLbl);
+    anGraphRow.appendChild(anGraphBtn);
+    anSec.appendChild(anGraphRow);
+
+    const anInsRow = document.createElement('div');
+    anInsRow.className = 'ca-setting-row';
+    const anInsLbl = document.createElement('span');
+    anInsLbl.textContent = 'Opening / Endgame Insights';
+    const anInsBtn = document.createElement('button');
+    anInsBtn.type = 'button';
+    anInsBtn.className = 'ca-pill';
+    anInsBtn.id = 'ca-an-insights-toggle';
+    anInsBtn.textContent = 'Shown';
+    anInsRow.appendChild(anInsLbl);
+    anInsRow.appendChild(anInsBtn);
+    anSec.appendChild(anInsRow);
+
+    const anNote = document.createElement('div');
+    anNote.className = 'ca-setting-note';
+    anNote.textContent = 'Click board squares or +PV to explore variations, inspect moves & Eval Graph, or import/export PGN/FEN offline. Results cache per position to avoid redundant searches.';
+    anSec.appendChild(anNote);
+    analysisPane.appendChild(anSec);
+
     drawer.appendChild(enginePane);
     drawer.appendChild(assistPane);
+    drawer.appendChild(analysisPane);
     drawer.appendChild(trainPane);
     drawer.appendChild(panelPane);
     return drawer;
@@ -4148,6 +5043,29 @@
     if (puzStatsEl) {
       const ps = settings.puzzleStats || { solved: 0, failed: 0, bestStreak: 0 };
       puzStatsEl.textContent = `Solved: ${ps.solved || 0} · Failed: ${ps.failed || 0} · Best: ${ps.bestStreak || 0}`;
+    }
+
+    // Milestone 7: Advanced Analysis controls
+    const anToolbarBtn = shadowRoot.getElementById('ca-analysis-toggle-btn');
+    if (anToolbarBtn) anToolbarBtn.classList.toggle('ca-active-analysis', !!settings.advancedAnalysis);
+    const anDrawerBtn = shadowRoot.getElementById('ca-an-toggle');
+    if (anDrawerBtn) {
+      anDrawerBtn.classList.toggle('ca-active', !!settings.advancedAnalysis);
+      anDrawerBtn.textContent = settings.advancedAnalysis ? 'Enabled' : 'Off';
+    }
+    const curDeepDepth = String(settings.analysisDeepDepth || 22);
+    shadowRoot.querySelectorAll('[data-analysis-deep-depth]').forEach((btn) => {
+      btn.classList.toggle('ca-active', btn.dataset.analysisDeepDepth === curDeepDepth);
+    });
+    const anGraphBtn = shadowRoot.getElementById('ca-an-graph-toggle');
+    if (anGraphBtn) {
+      anGraphBtn.classList.toggle('ca-active', settings.analysisShowGraph !== false);
+      anGraphBtn.textContent = settings.analysisShowGraph !== false ? 'Shown' : 'Hidden';
+    }
+    const anInsBtn = shadowRoot.getElementById('ca-an-insights-toggle');
+    if (anInsBtn) {
+      anInsBtn.classList.toggle('ca-active', settings.analysisShowInsights !== false);
+      anInsBtn.textContent = settings.analysisShowInsights !== false ? 'Shown' : 'Hidden';
     }
   }
 
@@ -4539,7 +5457,44 @@
           return;
         }
 
-        // Priority 3: Threat square inspection
+        // Priority 3: Advanced Analysis interactive variation exploration click-to-move
+        if (settings.advancedAnalysis && !settings.puzzleMode && chessApi()) {
+          const activeVarFen = getActiveAnalysisFEN();
+          const cState = activeVarFen ? chessApi().parseFEN(activeVarFen) : null;
+          if (cState) {
+            const col = sq.charCodeAt(0) - 97;
+            const row = 8 - parseInt(sq[1], 10);
+            const pieceOnSq = row >= 0 && row < 8 && col >= 0 && col < 8 ? cState.board[row][col] : null;
+            const ownPiece = !!(pieceOnSq && ((cState.turn === 'w' && pieceOnSq === pieceOnSq.toUpperCase()) || (cState.turn === 'b' && pieceOnSq === pieceOnSq.toLowerCase())));
+
+            if (!varSelectedSq) {
+              if (ownPiece) {
+                varSelectedSq = sq;
+                applyBoardHighlights(shadowRoot);
+                return;
+              }
+            } else if (varSelectedSq === sq) {
+              varSelectedSq = null;
+              applyBoardHighlights(shadowRoot);
+              return;
+            } else {
+              const attempt = varSelectedSq + sq;
+              const isValidTry = chessApi().generateLegalMoves(cState).some((m) => m.uci.startsWith(attempt));
+              if (isValidTry && playVariationMove(shadowRoot, attempt)) {
+                return;
+              }
+              if (ownPiece) {
+                varSelectedSq = sq;
+                applyBoardHighlights(shadowRoot);
+                return;
+              }
+              varSelectedSq = null;
+              applyBoardHighlights(shadowRoot);
+            }
+          }
+        }
+
+        // Priority 4: Threat square inspection
         if (!settings.threatDetection || !currentThreatReport) return;
         const hit = getVisibleThreats(currentThreatReport, settings).find(
           (t) => t.targetSquare === sq || (Array.isArray(t.squares) && t.squares.includes(sq))
@@ -4563,10 +5518,179 @@
 
     const handleTogglePuzzleMode = () => {
       const nextVal = !getSettings().puzzleMode;
+      if (nextVal && gameScanActive) {
+        gameScanActive = false;
+        gameScanQueue = [];
+        gameScanReqId = null;
+      }
       const next = syncAndApply({ puzzleMode: nextVal }, nextVal ? 'Puzzle Mode active' : 'Puzzle Mode off', true);
       soundApi.playCue('toggle', next);
       startOrRefreshPuzzleMode(shadowRoot, false);
+      refreshAnalysisPanel(shadowRoot);
     };
+
+    // Milestone 7: Advanced Analysis Event Listeners
+    const handleToggleAdvancedAnalysis = () => {
+      const nextVal = !getSettings().advancedAnalysis;
+      if (nextVal && lastFEN && gameSource === 'live') {
+        syncLiveGameHistory(lastFEN, null);
+      }
+      if (!nextVal) {
+        gameScanActive = false;
+        gameScanQueue = [];
+        gameScanReqId = null;
+        variationExplorer = null;
+        varSelectedSq = null;
+        if (gameSource !== 'live') {
+          gameSource = 'live';
+          gameCursor = -1;
+        }
+      }
+      const next = syncAndApply(
+        { advancedAnalysis: nextVal },
+        nextVal ? 'Advanced Analysis enabled' : 'Advanced Analysis off',
+        true
+      );
+      soundApi.playCue('toggle', next);
+      refreshAnalysisPanel(shadowRoot);
+      refreshBoardForCurrentContext(shadowRoot);
+      if (lastFEN) analyzeCurrentPosition(false);
+    };
+
+    const anToolbarBtnEl = shadowRoot.getElementById('ca-analysis-toggle-btn');
+    if (anToolbarBtnEl) anToolbarBtnEl.addEventListener('click', handleToggleAdvancedAnalysis);
+    const anDrawerToggleEl = shadowRoot.getElementById('ca-an-toggle');
+    if (anDrawerToggleEl) anDrawerToggleEl.addEventListener('click', handleToggleAdvancedAnalysis);
+
+    shadowRoot.querySelectorAll('[data-analysis-deep-depth]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const dd = parseInt(btn.dataset.analysisDeepDepth, 10);
+        syncAndApply({ analysisDeepDepth: dd }, `Deep Depth: D${dd}`, true);
+        if (getSettings().advancedAnalysis) refreshAnalysisPanel(shadowRoot);
+      });
+    });
+
+    const anGraphToggleBtn = shadowRoot.getElementById('ca-an-graph-toggle');
+    if (anGraphToggleBtn) {
+      anGraphToggleBtn.addEventListener('click', () => {
+        const nextVal = !(getSettings().analysisShowGraph !== false);
+        syncAndApply({ analysisShowGraph: nextVal }, nextVal ? 'Eval Graph shown' : 'Eval Graph hidden', true);
+        refreshAnalysisPanel(shadowRoot);
+      });
+    }
+
+    const anInsToggleBtn = shadowRoot.getElementById('ca-an-insights-toggle');
+    if (anInsToggleBtn) {
+      anInsToggleBtn.addEventListener('click', () => {
+        const nextVal = !(getSettings().analysisShowInsights !== false);
+        syncAndApply({ analysisShowInsights: nextVal }, nextVal ? 'Insights shown' : 'Insights hidden', true);
+        refreshAnalysisPanel(shadowRoot);
+      });
+    }
+
+    const anPanelEl = shadowRoot.getElementById('ca-analysis-panel');
+    if (anPanelEl) {
+      anPanelEl.addEventListener('click', (e) => {
+        const hitId = (id) => (e.target.closest ? e.target.closest(`#${id}`) : null);
+
+        if (hitId('ca-an-deep-btn')) {
+          triggerDeepAnalysis(shadowRoot);
+          return;
+        }
+        if (hitId('ca-an-scan-btn')) {
+          startOrStopGameScan(shadowRoot);
+          return;
+        }
+        if (hitId('ca-an-io-btn')) {
+          analysisIoOpen = !analysisIoOpen;
+          refreshAnalysisPanel(shadowRoot);
+          return;
+        }
+        if (hitId('ca-an-live-btn')) {
+          returnToLiveGame(shadowRoot);
+          return;
+        }
+        if (hitId('ca-an-first')) {
+          jumpToAnalysisPly(shadowRoot, 0);
+          return;
+        }
+        if (hitId('ca-an-prev')) {
+          if (variationExplorer && !variationExplorer.isAtAnchor()) {
+            variationExplorer.stepBack();
+            if (variationExplorer.isAtAnchor()) variationExplorer = null;
+            analyzeCurrentPosition(true);
+          } else {
+            const cur = gameCursor >= 0 ? gameCursor : gameMoves.length;
+            jumpToAnalysisPly(shadowRoot, cur - 1);
+          }
+          return;
+        }
+        if (hitId('ca-an-next')) {
+          if (variationExplorer && variationExplorer.getCursor() < variationExplorer.getLength() - 1) {
+            variationExplorer.stepForward();
+            analyzeCurrentPosition(true);
+          } else {
+            const cur = gameCursor >= 0 ? gameCursor : gameMoves.length;
+            jumpToAnalysisPly(shadowRoot, cur + 1);
+          }
+          return;
+        }
+        if (hitId('ca-an-last')) {
+          jumpToAnalysisPly(shadowRoot, gameMoves.length);
+          return;
+        }
+        if (hitId('ca-an-step-pv')) {
+          stepNextPVMove(shadowRoot);
+          return;
+        }
+        if (hitId('ca-an-reset-var')) {
+          resetVariationExplorer(shadowRoot);
+          return;
+        }
+        if (hitId('ca-an-load-pgn') || hitId('ca-an-load-fen')) {
+          const inp = shadowRoot.getElementById('ca-analysis-io-input');
+          const forcedKind = hitId('ca-an-load-fen') ? 'fen' : 'pgn';
+          const res = loadImportedPGNOrFEN(shadowRoot, inp ? inp.value : '', forcedKind);
+          if (!res.ok) {
+            soundApi.showToast(shadowRoot, res.error || 'Import failed', getSettings().notificationsEnabled);
+          } else {
+            soundApi.showToast(
+              shadowRoot,
+              res.kind === 'pgn' ? `Loaded PGN (${res.moveCount} plies)` : 'Loaded custom FEN',
+              getSettings().notificationsEnabled
+            );
+          }
+          return;
+        }
+        if (hitId('ca-an-copy-pgn') && chessApi()) {
+          const pgnStr = chessApi().exportPGN({
+            headers: gameHeaders,
+            startFen: gameStartFen || chessApi().START_FEN,
+            moves: gameMoves,
+          });
+          const inp = shadowRoot.getElementById('ca-analysis-io-input');
+          if (inp) inp.value = pgnStr;
+          try { navigator.clipboard?.writeText?.(pgnStr); } catch (_) {}
+          soundApi.showToast(shadowRoot, 'PGN ready', getSettings().notificationsEnabled);
+          return;
+        }
+        if (hitId('ca-an-copy-fen')) {
+          const activeFen = getActiveAnalysisFEN() || lastFEN || (chessApi() ? chessApi().START_FEN : '');
+          const inp = shadowRoot.getElementById('ca-analysis-io-input');
+          if (inp) inp.value = activeFen;
+          try { navigator.clipboard?.writeText?.(activeFen); } catch (_) {}
+          soundApi.showToast(shadowRoot, 'FEN ready', getSettings().notificationsEnabled);
+          return;
+        }
+
+        const plyEl = e.target.closest ? e.target.closest('[data-an-ply]') : null;
+        if (plyEl) {
+          const rawPly = (plyEl.dataset && plyEl.dataset.anPly) || (plyEl.getAttribute && plyEl.getAttribute('data-an-ply'));
+          const ply = parseInt(rawPly, 10);
+          if (!Number.isNaN(ply)) jumpToAnalysisPly(shadowRoot, ply);
+        }
+      });
+    }
 
     const blindBtnEl = shadowRoot.getElementById('ca-blind-toggle-btn');
     if (blindBtnEl) blindBtnEl.addEventListener('click', handleToggleBlindMode);
@@ -5045,6 +6169,146 @@
   // MESSAGE HANDLING — Receive engine results
   // ===========================================================================
 
+  function handleEngineAnalysisPayload(data, settings, fromCache = false) {
+    const ui = window.__chessAssistantUI;
+    if (!ui || !data) return;
+
+    const currentFen = getActiveAnalysisFEN() || lastFEN || data.fen;
+    const playerColor = detectPlayerColor();
+    const boardOrientation = resolveBoardOrientation();
+    const sideToMove = currentFen && currentFen.split(' ')[1] === 'b' ? 'black' : 'white';
+    const isDetached = isViewingDetachedAnalysis();
+    const wasDeep = analysisDeepPending;
+    analysisDeepPending = false;
+
+    // Confirm My Turn gating hasn't changed while live search was in flight
+    if (!fromCache && !isDetached && !wasDeep && myMovesOnly && sideToMove !== playerColor) {
+      return;
+    }
+
+    // Handle terminal positions (checkmate / stalemate)
+    if (!data.bestMove || data.bestMove === '(none)') {
+      lastLines = null;
+      lastRawLines = null;
+      currentSuggestions = null;
+      ui.updateArrows([], boardOrientation);
+      refreshThreatDetection(ui.shadowRoot, currentFen);
+      refreshSuggestionView(ui.shadowRoot, currentFen);
+      refreshAnalysisPanel(ui.shadowRoot);
+
+      const lastScore = data.lines?.[0]?.score;
+      const isCheckmate = lastScore && lastScore.type === 'mate' && lastScore.value === 0;
+      const statusText = isCheckmate ? 'Checkmate' : 'Game Over — No legal moves';
+
+      ui.setStatus(statusText, false);
+      showPVMessage(ui.shadowRoot, statusText);
+      setBestMoveSummary(ui.shadowRoot, {
+        evalText: isCheckmate ? '#' : '½',
+        moveText: isCheckmate ? 'Checkmate' : 'No legal moves',
+        depthText: 'END',
+        tone: 'neutral',
+      });
+      return;
+    }
+
+    // Validate move ownership and legality against the current FEN
+    const validLines = (data.lines || []).filter(
+      (l) => l && l.pv && l.pv[0] && (!currentFen || isMoveLegalForFEN(currentFen, l.pv[0]))
+    );
+    const bestMoveLegal = !currentFen || isMoveLegalForFEN(currentFen, data.bestMove);
+
+    if (!bestMoveLegal && validLines.length === 0) {
+      console.warn('[Chess Assistant] Rejected illegal/stale engine bestMove:', data.bestMove, 'for FEN:', currentFen);
+      return;
+    }
+
+    const fallbackScore = data.score || data.lines?.[0]?.score || { type: 'cp', value: 0 };
+    const fallbackDepth = data.depth || data.lines?.[0]?.depth || analysisDepth;
+    const effectiveBestMove = bestMoveLegal ? data.bestMove : validLines[0].pv[0];
+    const rawLines = validLines.length > 0
+      ? validLines
+      : [{ rank: 1, pv: [effectiveBestMove], score: fallbackScore, depth: fallbackDepth }];
+
+    // Store raw normalized engine evaluation in cache for instant reuse across history/variations
+    if (!fromCache && getEvalCache() && currentFen) {
+      const reqElo = (lastAnalyzeRequest && lastAnalyzeRequest.elo) || engineElo;
+      const reqDepth = rawLines[0]?.depth || fallbackDepth;
+      const reqMpv = (lastAnalyzeRequest && lastAnalyzeRequest.multiPV) || rawLines.length;
+      getEvalCache().set(currentFen, { elo: reqElo, depth: reqDepth, multiPV: reqMpv }, {
+        bestMove: effectiveBestMove,
+        lines: rawLines,
+        depth: reqDepth,
+        multiPV: reqMpv,
+      });
+    }
+
+    const isHumanMode = !wasDeep && (settings.engineMode || 'engine') === 'human' && !!humanApi();
+    const bestLabelEl = ui.shadowRoot ? ui.shadowRoot.getElementById('ca-best-label') : null;
+
+    let chosenMove = effectiveBestMove;
+    let displayLines = rawLines;
+    let humanMeta = null;
+
+    if (isHumanMode) {
+      const decision = humanApi().selectHumanMove(currentFen, rawLines, {
+        skill: settings.humanSkill,
+        customRating: settings.humanCustomRating,
+        style: settings.humanStyle,
+      });
+      if (decision && decision.selectedMove && (!currentFen || isMoveLegalForFEN(currentFen, decision.selectedMove))) {
+        chosenMove = decision.selectedMove;
+        displayLines = decision.lines && decision.lines.length > 0 ? decision.lines : rawLines;
+        humanMeta = decision.meta;
+      }
+    }
+
+    if (bestLabelEl) {
+      bestLabelEl.textContent = settings.puzzleMode ? 'Puzzle' : (humanMeta ? 'Human Move' : 'Best Move');
+    }
+
+    lastAnalyzedFEN = currentFen || null;
+    lastRawLines = rawLines;
+    lastLines = displayLines || null;
+
+    const positionScore = rawLines?.[0]?.score || displayLines?.[0]?.score;
+    if (positionScore) {
+      ui.updateEval(positionScore);
+    }
+
+    if (suggestionsApi()) {
+      refreshSuggestionView(ui.shadowRoot, currentFen);
+    } else {
+      if (displayLines && displayLines.length > 0) {
+        ui.updateArrows(displayLines, boardOrientation);
+      }
+      if (displayLines) {
+        ui.updatePVLines(displayLines, currentFen);
+      }
+    }
+
+    refreshThreatDetection(ui.shadowRoot, currentFen);
+    refreshAnalysisPanel(ui.shadowRoot);
+
+    const depth = displayLines?.[0]?.depth ?? rawLines?.[0]?.depth;
+    const depthStr = depth != null ? `D${depth}` : 'Complete';
+    const eloLabel = engineElo >= 3600 ? 'Max' : String(engineElo);
+    const sanBest = formatMoveLabel(currentFen, chosenMove);
+    if (humanMeta) {
+      updateEngineCenterState('ready', `${depthStr} · Human ${sanBest}`);
+      ui.setStatus(`Human (${humanMeta.skillLabel} · ${humanMeta.styleLabel}) — ${sanBest}`, 'active');
+    } else if (wasDeep) {
+      updateEngineCenterState('ready', `Deep ${depthStr} · ${sanBest}`);
+      ui.setStatus(`Deep ${depthStr} · ${sanBest}`, 'active');
+    } else if (fromCache) {
+      updateEngineCenterState('ready', `Cached ${depthStr} · ${sanBest}`);
+      ui.setStatus(`Cached ${depthStr} · ${sanBest}`, 'active');
+    } else {
+      updateEngineCenterState('ready', `${depthStr} · ${sanBest}`);
+      ui.setStatus(`${depthStr} · MPV ${settings.multiPV || 3} · ${eloLabel} — ${sanBest}`, 'active');
+    }
+    if (!fromCache) soundApi.playCue('result');
+  }
+
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.type === 'ENGINE_READY' && window.__chessAssistantUI) {
       const s = getSettings();
@@ -5094,131 +6358,34 @@
         return;
       }
 
+      // Background whole-game scan step result handling
+      if (gameScanActive && gameScanReqId != null && data.requestId === gameScanReqId) {
+        const scannedFen = gameScanQueue.shift();
+        if (scannedFen && getEvalCache() && data.lines && data.lines.length > 0) {
+          getEvalCache().set(scannedFen, { elo: 3600, depth: data.lines[0]?.depth || 12, multiPV: 1 }, {
+            bestMove: data.bestMove,
+            lines: data.lines,
+            depth: data.lines[0]?.depth || 12,
+            multiPV: 1,
+          });
+        }
+        runNextGameScanStep(window.__chessAssistantUI.shadowRoot);
+        return;
+      }
+
       // 1) Stale request / FEN rejection
       if (data.requestId != null && data.requestId !== activeRequestId) {
         console.warn('[Chess Assistant] Ignoring stale ENGINE_RESULT requestId:', data.requestId, 'active:', activeRequestId);
         return;
       }
-      if (data.fen && lastFEN && fenPositionKey(data.fen) !== fenPositionKey(lastFEN)) {
+      const targetFen = getActiveAnalysisFEN() || lastFEN;
+      if (data.fen && targetFen && fenPositionKey(data.fen) !== fenPositionKey(targetFen)) {
         console.warn('[Chess Assistant] Ignoring ENGINE_RESULT for mismatched FEN');
         return;
       }
 
-      const ui = window.__chessAssistantUI;
-      const currentFen = lastFEN || data.fen;
-      const playerColor = detectPlayerColor();
-      const boardOrientation = resolveBoardOrientation();
-      const sideToMove = currentFen && currentFen.split(' ')[1] === 'b' ? 'black' : 'white';
-
-      // 2) Confirm My Turn gating hasn't changed while search was in flight
-      if (myMovesOnly && sideToMove !== playerColor) {
-        return;
-      }
-
       clearTimeout(analysisWatchdog); // valid result received
-
-      // ── Handle terminal positions (checkmate / stalemate) ──────────────
-      if (!data.bestMove || data.bestMove === '(none)') {
-        lastLines = null;
-        lastRawLines = null;
-        currentSuggestions = null;
-        ui.updateArrows([], boardOrientation);
-        refreshThreatDetection(ui.shadowRoot, currentFen);
-        refreshSuggestionView(ui.shadowRoot, currentFen);
-
-        const lastScore = data.lines?.[0]?.score;
-        const isCheckmate = lastScore && lastScore.type === 'mate' && lastScore.value === 0;
-        const statusText = isCheckmate ? 'Checkmate' : 'Game Over — No legal moves';
-
-        ui.setStatus(statusText, false);
-        showPVMessage(ui.shadowRoot, statusText);
-        setBestMoveSummary(ui.shadowRoot, {
-          evalText: isCheckmate ? '#' : '½',
-          moveText: isCheckmate ? 'Checkmate' : 'No legal moves',
-          depthText: 'END',
-          tone: 'neutral',
-        });
-        return;
-      }
-
-      // 3) Validate move ownership and legality against the current FEN
-      const validLines = (data.lines || []).filter(
-        (l) => l && l.pv && l.pv[0] && (!currentFen || isMoveLegalForFEN(currentFen, l.pv[0]))
-      );
-      const bestMoveLegal = !currentFen || isMoveLegalForFEN(currentFen, data.bestMove);
-
-      if (!bestMoveLegal && validLines.length === 0) {
-        console.warn('[Chess Assistant] Rejected illegal/stale engine bestMove:', data.bestMove, 'for FEN:', currentFen);
-        return;
-      }
-
-      const fallbackScore = data.score || data.lines?.[0]?.score || { type: 'cp', value: 0 };
-      const fallbackDepth = data.depth || data.lines?.[0]?.depth || analysisDepth;
-      const effectiveBestMove = bestMoveLegal ? data.bestMove : validLines[0].pv[0];
-      const rawLines = validLines.length > 0
-        ? validLines
-        : [{ rank: 1, pv: [effectiveBestMove], score: fallbackScore, depth: fallbackDepth }];
-
-      const settings = getSettings();
-      const isHumanMode = (settings.engineMode || 'engine') === 'human' && !!humanApi();
-      const bestLabelEl = ui.shadowRoot ? ui.shadowRoot.getElementById('ca-best-label') : null;
-
-      let chosenMove = effectiveBestMove;
-      let displayLines = rawLines;
-      let humanMeta = null;
-
-      if (isHumanMode) {
-        const decision = humanApi().selectHumanMove(currentFen, rawLines, {
-          skill: settings.humanSkill,
-          customRating: settings.humanCustomRating,
-          style: settings.humanStyle,
-        });
-        if (decision && decision.selectedMove && (!currentFen || isMoveLegalForFEN(currentFen, decision.selectedMove))) {
-          chosenMove = decision.selectedMove;
-          displayLines = decision.lines && decision.lines.length > 0 ? decision.lines : rawLines;
-          humanMeta = decision.meta;
-        }
-      }
-
-      if (bestLabelEl) {
-        bestLabelEl.textContent = humanMeta ? 'Human Move' : 'Best Move';
-      }
-
-      lastAnalyzedFEN = currentFen || null;
-      lastRawLines = rawLines;
-      lastLines = displayLines || null;
-
-      // Keep vertical eval bar anchored to normalized White-positive position score
-      const positionScore = rawLines?.[0]?.score || displayLines?.[0]?.score;
-      if (positionScore) {
-        ui.updateEval(positionScore);
-      }
-
-      if (suggestionsApi()) {
-        refreshSuggestionView(ui.shadowRoot, currentFen);
-      } else {
-        if (displayLines && displayLines.length > 0) {
-          ui.updateArrows(displayLines, boardOrientation);
-        }
-        if (displayLines) {
-          ui.updatePVLines(displayLines, currentFen);
-        }
-      }
-
-      refreshThreatDetection(ui.shadowRoot, currentFen);
-
-      const depth = displayLines?.[0]?.depth ?? rawLines?.[0]?.depth;
-      const depthStr = depth != null ? `D${depth}` : 'Complete';
-      const eloLabel = engineElo >= 3600 ? 'Max' : String(engineElo);
-      const sanBest = formatMoveLabel(currentFen, chosenMove);
-      if (humanMeta) {
-        updateEngineCenterState('ready', `${depthStr} · Human ${sanBest}`);
-        ui.setStatus(`Human (${humanMeta.skillLabel} · ${humanMeta.styleLabel}) — ${sanBest}`, 'active');
-      } else {
-        updateEngineCenterState('ready', `${depthStr} · ${sanBest}`);
-        ui.setStatus(`${depthStr} · MPV ${settings.multiPV || 3} · ${eloLabel} — ${sanBest}`, 'active');
-      }
-      soundApi.playCue('result');
+      handleEngineAnalysisPayload(data, getSettings(), false);
     }
 
     if (message.type === 'ENGINE_PROGRESS' && window.__chessAssistantUI) {
@@ -5226,29 +6393,31 @@
       const progData = message.data;
       if (!progData) return;
       if (getSettings().puzzleMode && puzzleSession) return;
+      if (gameScanActive && gameScanReqId != null && progData.requestId === gameScanReqId) return;
 
       if (progData.requestId != null && progData.requestId !== activeRequestId) return;
-      if (progData.fen && lastFEN && fenPositionKey(progData.fen) !== fenPositionKey(lastFEN)) return;
-      if (lastFEN) {
-        const sideToMove = lastFEN.split(' ')[1] === 'b' ? 'black' : 'white';
+      const activeTargetFen = getActiveAnalysisFEN() || lastFEN;
+      if (progData.fen && activeTargetFen && fenPositionKey(progData.fen) !== fenPositionKey(activeTargetFen)) return;
+      if (activeTargetFen && !isViewingDetachedAnalysis() && !analysisDeepPending) {
+        const sideToMove = activeTargetFen.split(' ')[1] === 'b' ? 'black' : 'white';
         if (myMovesOnly && sideToMove !== detectPlayerColor()) return;
       }
 
-      if (lastFEN) armWatchdog(lastFEN);
+      if (activeTargetFen) armWatchdog(activeTargetFen);
 
       const settings = getSettings();
-      const isHumanMode = (settings.engineMode || 'engine') === 'human' && !!humanApi();
+      const isHumanMode = !analysisDeepPending && (settings.engineMode || 'engine') === 'human' && !!humanApi();
       const quizLocked = !!settings.suggestionMode && !!settings.suggestionQuizMode && !currentQuizState.revealed;
 
       if (progData.score && !quizLocked) {
         ui.updateEval(progData.score);
       }
       if (progData.score || progData.pv) {
-        const validProgMove = !isHumanMode && !quizLocked && progData.pv && progData.pv[0] && (!lastFEN || isMoveLegalForFEN(lastFEN, progData.pv[0]));
+        const validProgMove = !isHumanMode && !quizLocked && progData.pv && progData.pv[0] && (!activeTargetFen || isMoveLegalForFEN(activeTargetFen, progData.pv[0]));
         const meta = formatScoreMeta(progData.score);
         const moveText = quizLocked
           ? 'Quiz: Pick Best'
-          : (isHumanMode ? 'Thinking…' : (validProgMove ? formatMoveLabel(lastFEN, progData.pv[0]) : 'Calculating'));
+          : (isHumanMode ? 'Thinking…' : (validProgMove ? formatMoveLabel(activeTargetFen, progData.pv[0]) : 'Calculating'));
         setBestMoveSummary(ui.shadowRoot, {
           evalText: quizLocked ? '?' : meta.text,
           moveText,
@@ -5260,7 +6429,7 @@
       ui.setStatus(
         isHumanMode
           ? `Human thinking · D${progData.depth || '?'}…`
-          : `Analyzing D${progData.depth || '?'}/${analysisDepth}…`,
+          : `Analyzing D${progData.depth || '?'}/${(lastAnalyzeRequest && lastAnalyzeRequest.depth) || analysisDepth}…`,
         'active'
       );
     }

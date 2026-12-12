@@ -100,6 +100,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         elo: message.elo,
         multiPV: message.multiPV || 3,
         hashMB: message.hashMB || 16,
+        movetimeMs: message.movetimeMs || null,
         requestId: message.requestId || null,
         tabId,
       };
@@ -200,6 +201,7 @@ chrome.action.onClicked.addListener(async (tab) => {
         'src/engine/human-mode.js',
         'src/engine/threat-detection.js',
         'src/engine/suggestion-mode.js',
+        'src/engine/advanced-analysis.js',
         'src/training/blind-mode.js',
         'src/training/puzzles.js',
         'src/core/storage.js',

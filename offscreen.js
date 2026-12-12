@@ -495,7 +495,10 @@ function startSearch(req) {
 
   const strengthCmds = strengthCommands(req.elo);
   const goDepth = effectiveDepth(req.elo, req.depth);
-  const goCmd = `go depth ${goDepth} movetime ${searchTime(req.elo, goDepth)}`;
+  const goMovetime = req.movetimeMs
+    ? Math.max(1000, Math.min(20000, Math.round(req.movetimeMs)))
+    : searchTime(req.elo, goDepth);
+  const goCmd = `go depth ${goDepth} movetime ${goMovetime}`;
 
   strengthCmds.forEach((c) => sendToEngine(c));
   sendToEngine(`position fen ${req.fen}`);
@@ -523,6 +526,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       elo: message.elo,
       multiPV: message.multiPV || 3,
       hashMB: message.hashMB || 16,
+      movetimeMs: typeof message.movetimeMs === 'number' ? message.movetimeMs : null,
       tabId: message.tabId ?? null,
       requestId: message.requestId ?? null,
     };

@@ -87,6 +87,10 @@
     puzzleMode: false,
     puzzleDifficulty: 'all',
     puzzleTheme: 'all',
+    advancedAnalysis: false,
+    analysisDeepDepth: 22,
+    analysisShowGraph: true,
+    analysisShowInsights: true,
     puzzleStats: {
       solved: 0,
       failed: 0,
@@ -211,6 +215,10 @@
     if (VALID_PUZZLE_THEMES.includes(migrated.puzzleTheme)) {
       out.puzzleTheme = migrated.puzzleTheme;
     }
+    out.advancedAnalysis = typeof migrated.advancedAnalysis === 'boolean' ? migrated.advancedAnalysis : DEFAULTS.advancedAnalysis;
+    out.analysisDeepDepth = Math.round(clamp(migrated.analysisDeepDepth, 20, 24, DEFAULTS.analysisDeepDepth));
+    out.analysisShowGraph = typeof migrated.analysisShowGraph === 'boolean' ? migrated.analysisShowGraph : DEFAULTS.analysisShowGraph;
+    out.analysisShowInsights = typeof migrated.analysisShowInsights === 'boolean' ? migrated.analysisShowInsights : DEFAULTS.analysisShowInsights;
     if (migrated.puzzleStats && typeof migrated.puzzleStats === 'object') {
       const ps = migrated.puzzleStats;
       out.puzzleStats = {
