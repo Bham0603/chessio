@@ -1507,6 +1507,7 @@
     refreshThreatDetection(ui.shadowRoot, fen);
     refreshSuggestionView(ui.shadowRoot, fen);
     refreshAnalysisPanel(ui.shadowRoot);
+    refreshCoachPanel(ui.shadowRoot);
 
     const sideToMove = fen.split(' ')[1] === 'b' ? 'black' : 'white';
     const isMyTurn = sideToMove === playerColor;
@@ -1532,6 +1533,7 @@
       ui.updateArrows([], boardOrientation);
       ui.updatePVLines([], fen);
       refreshSuggestionView(ui.shadowRoot, fen);
+      refreshCoachPanel(ui.shadowRoot);
       ui.setStatus(
         `Waiting (${sideToMove === 'white' ? 'White' : 'Black'} turn · You: ${playerColor === 'white' ? 'White' : 'Black'}) · ${isHumanMode ? modeLabel : `MPV ${multiPV}`}`,
         'idle'
@@ -1553,6 +1555,7 @@
       ui.updateArrows([], boardOrientation);
       ui.updatePVLines([], fen);
       refreshSuggestionView(ui.shadowRoot, fen);
+      refreshCoachPanel(ui.shadowRoot);
       ui.setStatus(`Paused (Manual) · ${isHumanMode ? modeLabel : `MPV ${multiPV} · ${eloLabel}`}`, 'paused');
       updateEngineCenterState('paused');
       showPVMessage(ui.shadowRoot, 'Manual mode — click Analyze (▶)');
@@ -2421,6 +2424,14 @@
     puzzleToggleBtn.title = 'Toggle Puzzle & Tactical Training Mode';
     puzzleToggleBtn.textContent = 'Puzzles';
 
+    const coachToggleBtn = document.createElement('button');
+    coachToggleBtn.type = 'button';
+    coachToggleBtn.className = 'ca-assist-pill';
+    coachToggleBtn.id = 'ca-coach-toggle-btn';
+    coachToggleBtn.title = 'Toggle AI Coach Explanations & Learning Assistant';
+    coachToggleBtn.textContent = 'Coach';
+
+    assistRight.appendChild(coachToggleBtn);
     assistRight.appendChild(blindToggleBtn);
     assistRight.appendChild(puzzleToggleBtn);
 
@@ -2574,6 +2585,10 @@
     analysisPanel.className = 'ca-analysis-panel ca-hidden';
     analysisPanel.id = 'ca-analysis-panel';
 
+    const coachPanel = document.createElement('div');
+    coachPanel.className = 'ca-coach-panel ca-hidden';
+    coachPanel.id = 'ca-coach-panel';
+
     const blindPanel = document.createElement('div');
     blindPanel.className = 'ca-blind-panel ca-hidden';
     blindPanel.id = 'ca-blind-panel';
@@ -2588,6 +2603,7 @@
     footer.appendChild(suggestPanel);
     footer.appendChild(threatPanel);
     footer.appendChild(analysisPanel);
+    footer.appendChild(coachPanel);
     footer.appendChild(blindPanel);
     footer.appendChild(puzzlePanel);
 
@@ -2654,6 +2670,7 @@
     if (initialSettings.blindMode) refreshBlindModeView(shadowRoot);
     if (initialSettings.puzzleMode) startOrRefreshPuzzleMode(shadowRoot, false);
     if (initialSettings.advancedAnalysis && !initialSettings.puzzleMode) refreshAnalysisPanel(shadowRoot);
+    refreshCoachPanel(shadowRoot);
 
     // ── Expose UI API for content script ──────────────────────────────────
     window.__chessAssistantUI = {
@@ -3774,6 +3791,7 @@
         panel.textContent = '';
       }
       refreshAnalysisPanel(shadowRoot);
+      refreshCoachPanel(shadowRoot);
       const bestLabelEl = shadowRoot.getElementById('ca-best-label');
       if (bestLabelEl) {
         bestLabelEl.textContent = settings.engineMode === 'human' ? 'Human Move' : 'Best Move';
@@ -3831,6 +3849,7 @@
     setStatus(shadowRoot, `Puzzle: ${puzzleSession.title} (${puzzleSession.startTurn} to move)`, 'active');
     if (settings.threatDetection) refreshThreatDetection(shadowRoot, puzzleSession.currentFen);
     refreshPuzzlePanel(shadowRoot);
+    refreshCoachPanel(shadowRoot);
   }
 
   function handlePuzzleMoveAttempt(shadowRoot, moveText) {
@@ -4127,6 +4146,7 @@
       gameScanActive = false;
       gameScanReqId = null;
       refreshAnalysisPanel(shadowRoot);
+      refreshCoachPanel(shadowRoot);
       const curFen = getActiveAnalysisFEN();
       if (curFen) analyzeCurrentPosition(false);
       soundApi.showToast(shadowRoot, 'Game scan complete', getSettings().notificationsEnabled);
@@ -4163,6 +4183,7 @@
       activeRequestId++;
       chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
       refreshAnalysisPanel(shadowRoot);
+      refreshCoachPanel(shadowRoot);
       return;
     }
 
@@ -4183,6 +4204,7 @@
     gameScanQueue = fens.filter((f) => !(cache && cache.getByFenAny(f)));
     if (gameScanQueue.length === 0) {
       refreshAnalysisPanel(shadowRoot);
+      refreshCoachPanel(shadowRoot);
       soundApi.showToast(shadowRoot, 'All game positions already evaluated', getSettings().notificationsEnabled);
       return;
     }
@@ -4420,6 +4442,7 @@
     if (!settings.advancedAnalysis || settings.puzzleMode || !anApi) {
       panel.classList.add('ca-hidden');
       panel.textContent = '';
+      refreshCoachPanel(shadowRoot);
       return;
     }
 
@@ -4685,8 +4708,41 @@
       panel.appendChild(insBox);
     }
 
-    // 7. Milestone 9: AI Explanations & Chess Learning Assistant
-    renderCoachCard(panel, shadowRoot, {
+    refreshCoachPanel(shadowRoot);
+  }
+
+  function refreshCoachPanel(shadowRoot) {
+    if (!shadowRoot) return;
+    const coachPanel = shadowRoot.getElementById('ca-coach-panel');
+    if (!coachPanel) return;
+
+    const cApi = coachApi();
+    const chess = chessApi();
+    const settings = getSettings();
+    const shouldShow = (settings.aiCoachEnabled !== false || !!settings.coachModeEnabled) && !settings.puzzleMode;
+    if (!shouldShow || !cApi || !chess) {
+      coachPanel.classList.add('ca-hidden');
+      coachPanel.textContent = '';
+      return;
+    }
+
+    const existingDraft = shadowRoot.getElementById('ca-coach-reason-input')?.value || '';
+    const activeFen = getActiveAnalysisFEN() || lastFEN || chess.START_FEN;
+    const activePly = gameCursor >= 0 ? gameCursor : gameMoves.length;
+    const cache = getEvalCache();
+    const startFen = gameStartFen || chess.START_FEN;
+    const anApi = analysisApi();
+    const summary = (anApi && gameMoves.length > 0)
+      ? anApi.computeGameSummary(startFen, gameMoves, (f) => {
+          const hit = cache ? cache.getByFenAny(f) : null;
+          return hit ? hit.result : null;
+        })
+      : null;
+
+    coachPanel.classList.remove('ca-hidden');
+    coachPanel.textContent = '';
+
+    renderCoachCard(coachPanel, shadowRoot, {
       activeFen,
       activePly,
       summary,
@@ -4694,6 +4750,7 @@
       cache,
       startFen,
       activePlayerColor: detectPlayerColor(),
+      draftReasoning: existingDraft,
     });
   }
 
@@ -4701,9 +4758,11 @@
     const cApi = coachApi();
     const chess = chessApi();
     const settings = ctx.settings || getSettings();
-    if (!cApi || !chess || settings.aiCoachEnabled === false) return;
+    const coachEnabled = settings.aiCoachEnabled !== false;
+    const qaEnabled = !!settings.coachModeEnabled;
+    if (!cApi || !chess || (!coachEnabled && !qaEnabled)) return;
 
-    const { activeFen, activePly, summary, cache, startFen, activePlayerColor } = ctx;
+    const { activeFen, activePly, summary, cache, startFen, activePlayerColor, draftReasoning } = ctx;
     const activeMatchesLast = lastRawLines && lastRawLines.length > 0 &&
       (!lastAnalyzedFEN || fenPositionKey(lastAnalyzedFEN) === fenPositionKey(activeFen));
     const activeCacheHit = cache ? cache.getByFenAny(activeFen) : null;
@@ -4811,7 +4870,7 @@
         };
         if (cCache) cCache.set(cacheParts, nextCoach);
         const ui = window.__chessAssistantUI;
-        if (ui && ui.shadowRoot && getSettings().advancedAnalysis) refreshAnalysisPanel(ui.shadowRoot);
+        if (ui && ui.shadowRoot) refreshCoachPanel(ui.shadowRoot);
       });
     }
 
@@ -4927,6 +4986,7 @@
         inp.className = 'ca-coach-input';
         inp.id = 'ca-coach-reason-input';
         inp.placeholder = 'Your reasoning (e.g., fork, pin, center, safety)…';
+        if (draftReasoning) inp.value = draftReasoning;
         inpRow.appendChild(inp);
 
         const subBtn = document.createElement('button');
@@ -4960,7 +5020,9 @@
       card.appendChild(qBox);
     }
 
-    if (resolvedAction === 'compare' && coachRes && coachRes.ok && Array.isArray(coachRes.candidates) && coachRes.candidates.length >= 2) {
+    const showExplanation = coachEnabled || !!(qaEnabled && coachLastAnswer && coachLastAnswer.ok);
+
+    if (showExplanation && resolvedAction === 'compare' && coachRes && coachRes.ok && Array.isArray(coachRes.candidates) && coachRes.candidates.length >= 2) {
       const cmpRow = document.createElement('div');
       cmpRow.className = 'ca-coach-compare-row';
       const selA = document.createElement('select');
@@ -4993,7 +5055,7 @@
       card.appendChild(cmpRow);
     }
 
-    if (!coachRes || !coachRes.ok) {
+    if (showExplanation && (!coachRes || !coachRes.ok)) {
       const errEl = document.createElement('div');
       errEl.className = 'ca-coach-summary';
       errEl.id = 'ca-coach-summary-text';
@@ -5008,7 +5070,7 @@
         runBtn.textContent = 'Analyze Position Now';
         card.appendChild(runBtn);
       }
-    } else {
+    } else if (showExplanation && coachRes) {
       const sumEl = document.createElement('div');
       sumEl.className = 'ca-coach-summary';
       sumEl.id = 'ca-coach-summary-text';
@@ -5064,7 +5126,8 @@
       }
     }
 
-    if (gameMoves.length > 0) {
+    const liveEnd = gameSource === 'live' ? detectGameCompletion(activeFen).ended : false;
+    if (gameMoves.length > 0 && showExplanation && (settings.advancedAnalysis || liveEnd)) {
       const review = cApi.buildGameReviewPlan({
         startFen,
         moves: gameMoves,
@@ -6237,7 +6300,7 @@
 
     const anNote = document.createElement('div');
     anNote.className = 'ca-setting-note';
-    anNote.textContent = 'Click board squares or +PV to explore variations, inspect moves & Eval Graph, or import/export PGN/FEN offline. Results cache per position to avoid redundant searches.';
+    anNote.textContent = 'Explore variations, Eval Graph, and PGN/FEN offline. Results cache per position.';
     anSec.appendChild(anNote);
     analysisPane.appendChild(anSec);
 
@@ -6246,13 +6309,13 @@
     coachSec.className = 'ca-setting-section';
     const coachTitle = document.createElement('div');
     coachTitle.className = 'ca-setting-title';
-    coachTitle.textContent = 'AI Learning Coach & Privacy';
+    coachTitle.textContent = 'AI Coach & Learning Settings';
     coachSec.appendChild(coachTitle);
 
     const coachEnRow = document.createElement('div');
     coachEnRow.className = 'ca-setting-row';
     const coachEnLbl = document.createElement('span');
-    coachEnLbl.textContent = 'AI Coach Explanations';
+    coachEnLbl.textContent = 'AI Coach';
     const coachEnBtn = document.createElement('button');
     coachEnBtn.type = 'button';
     coachEnBtn.className = 'ca-pill';
@@ -6269,9 +6332,9 @@
     const coachLvPills = document.createElement('div');
     coachLvPills.className = 'ca-pill-group';
     for (const lv of [
-      { id: 'beginner', text: 'Beg' },
-      { id: 'intermediate', text: 'Int' },
-      { id: 'advanced', text: 'Adv' },
+      { id: 'beginner', text: 'Beginner' },
+      { id: 'intermediate', text: 'Intermediate' },
+      { id: 'advanced', text: 'Advanced' },
     ]) {
       const p = document.createElement('button');
       p.type = 'button';
@@ -6287,7 +6350,7 @@
     const coachQaRow = document.createElement('div');
     coachQaRow.className = 'ca-setting-row';
     const coachQaLbl = document.createElement('span');
-    coachQaLbl.textContent = 'Interactive Coach Q&A';
+    coachQaLbl.textContent = 'Coach Mode';
     const coachQaBtn = document.createElement('button');
     coachQaBtn.type = 'button';
     coachQaBtn.className = 'ca-pill';
@@ -6321,7 +6384,7 @@
     const llmRow = document.createElement('div');
     llmRow.className = 'ca-setting-row';
     const llmLbl = document.createElement('span');
-    llmLbl.textContent = 'Optional AI Phrasing';
+    llmLbl.textContent = 'External AI Phrasing';
     const llmBtn = document.createElement('button');
     llmBtn.type = 'button';
     llmBtn.className = 'ca-pill';
@@ -6346,7 +6409,7 @@
 
     const coachNote = document.createElement('div');
     coachNote.className = 'ca-setting-note';
-    coachNote.textContent = 'Explanations are grounded strictly in Stockfish results and work 100% offline. No API keys are stored; optional external phrasing requires explicit consent and sends only sanitized board facts.';
+    coachNote.textContent = 'Explanations are grounded strictly in Stockfish results offline. No API keys stored; external phrasing stays off unless explicitly enabled with consent.';
     coachSec.appendChild(coachNote);
     analysisPane.appendChild(coachSec);
 
@@ -6620,7 +6683,11 @@
       anInsBtn.textContent = settings.analysisShowInsights !== false ? 'Shown' : 'Hidden';
     }
 
-    // Milestone 9: AI Coach & Privacy Drawer controls
+    // Milestone 9: AI Coach & Privacy Drawer & Toolbar controls
+    const coachToolbarBtn = shadowRoot.getElementById('ca-coach-toggle-btn');
+    if (coachToolbarBtn) {
+      coachToolbarBtn.classList.toggle('ca-active-coach', settings.aiCoachEnabled !== false || !!settings.coachModeEnabled);
+    }
     const coachDrawerBtn = shadowRoot.getElementById('ca-coach-drawer-toggle');
     if (coachDrawerBtn) {
       coachDrawerBtn.classList.toggle('ca-active', settings.aiCoachEnabled !== false);
@@ -6633,7 +6700,7 @@
     const coachQaDrawerBtn = shadowRoot.getElementById('ca-coach-qa-drawer-toggle');
     if (coachQaDrawerBtn) {
       coachQaDrawerBtn.classList.toggle('ca-active', !!settings.coachModeEnabled);
-      coachQaDrawerBtn.textContent = settings.coachModeEnabled ? 'Active' : 'Off';
+      coachQaDrawerBtn.textContent = settings.coachModeEnabled ? 'Enabled' : 'Off';
     }
     const curDet = settings.explanationDetail || 'concise';
     shadowRoot.querySelectorAll('[data-drawer-coach-detail]').forEach((btn) => {
@@ -7157,6 +7224,7 @@
       soundApi.playCue('toggle', next);
       startOrRefreshPuzzleMode(shadowRoot, false);
       refreshAnalysisPanel(shadowRoot);
+      refreshCoachPanel(shadowRoot);
     };
 
     // Milestone 7 + Corrective Milestone: Advanced Analysis & Workspace Switcher
@@ -7195,6 +7263,7 @@
       const next = syncAndApply({ advancedAnalysis: targetVal }, toastMsg, true);
       if (prevSetting !== targetVal) soundApi.playCue('toggle', next);
       refreshAnalysisPanel(shadowRoot);
+      refreshCoachPanel(shadowRoot);
       refreshBoardForCurrentContext(shadowRoot);
       if (targetVal && opts.autoScan && gameMoves.length > 0 && !gameScanActive) {
         startOrStopGameScan(shadowRoot);
@@ -7233,6 +7302,7 @@
         const nextVal = !(getSettings().analysisShowGraph !== false);
         syncAndApply({ analysisShowGraph: nextVal }, nextVal ? 'Eval Graph shown' : 'Eval Graph hidden', true);
         refreshAnalysisPanel(shadowRoot);
+      refreshCoachPanel(shadowRoot);
       });
     }
 
@@ -7242,23 +7312,35 @@
         const nextVal = !(getSettings().analysisShowInsights !== false);
         syncAndApply({ analysisShowInsights: nextVal }, nextVal ? 'Insights shown' : 'Insights hidden', true);
         refreshAnalysisPanel(shadowRoot);
+      refreshCoachPanel(shadowRoot);
       });
     }
 
-    // Milestone 9: Drawer AI Coach & Privacy listeners
+    // Milestone 9: Toolbar & Drawer AI Coach & Privacy listeners
+    const coachToolbarToggleBtn = shadowRoot.getElementById('ca-coach-toggle-btn');
+    if (coachToolbarToggleBtn) {
+      coachToolbarToggleBtn.addEventListener('click', () => {
+        const cur = getSettings();
+        const nextVal = !(cur.aiCoachEnabled !== false);
+        const next = syncAndApply({ aiCoachEnabled: nextVal }, nextVal ? 'AI Coach enabled' : 'AI Coach off', true);
+        soundApi.playCue('toggle', next);
+        refreshCoachPanel(shadowRoot);
+      });
+    }
     const coachDrawerToggleBtn = shadowRoot.getElementById('ca-coach-drawer-toggle');
     if (coachDrawerToggleBtn) {
       coachDrawerToggleBtn.addEventListener('click', () => {
         const nextVal = !(getSettings().aiCoachEnabled !== false);
-        syncAndApply({ aiCoachEnabled: nextVal }, nextVal ? 'AI Coach enabled' : 'AI Coach hidden', true);
-        refreshAnalysisPanel(shadowRoot);
+        syncAndApply({ aiCoachEnabled: nextVal }, nextVal ? 'AI Coach enabled' : 'AI Coach off', true);
+        refreshCoachPanel(shadowRoot);
       });
     }
     shadowRoot.querySelectorAll('[data-drawer-coach-level]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const lv = btn.dataset.drawerCoachLevel;
+        coachLastAnswer = null;
         syncAndApply({ learningLevel: lv }, `Level: ${lv}`, true);
-        refreshAnalysisPanel(shadowRoot);
+        refreshCoachPanel(shadowRoot);
       });
     });
     const coachQaDrawerToggleBtn = shadowRoot.getElementById('ca-coach-qa-drawer-toggle');
@@ -7266,15 +7348,15 @@
       coachQaDrawerToggleBtn.addEventListener('click', () => {
         const nextVal = !getSettings().coachModeEnabled;
         coachLastAnswer = null;
-        syncAndApply({ coachModeEnabled: nextVal }, nextVal ? 'Coach Q&A active' : 'Coach Q&A off', true);
-        refreshAnalysisPanel(shadowRoot);
+        syncAndApply({ coachModeEnabled: nextVal }, nextVal ? 'Coach Mode enabled' : 'Coach Mode off', true);
+        refreshCoachPanel(shadowRoot);
       });
     }
     shadowRoot.querySelectorAll('[data-drawer-coach-detail]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const dt = btn.dataset.drawerCoachDetail;
         syncAndApply({ explanationDetail: dt }, `Detail: ${dt}`, true);
-        refreshAnalysisPanel(shadowRoot);
+        refreshCoachPanel(shadowRoot);
       });
     });
     const coachLlmToggleBtn = shadowRoot.getElementById('ca-coach-llm-toggle');
@@ -7308,6 +7390,7 @@
         if (hitId('ca-an-io-btn')) {
           analysisIoOpen = !analysisIoOpen;
           refreshAnalysisPanel(shadowRoot);
+      refreshCoachPanel(shadowRoot);
           return;
         }
         if (hitId('ca-an-live-btn')) {
@@ -7397,41 +7480,57 @@
           const ply = parseInt(rawPly, 10);
           if (!Number.isNaN(ply)) {
             jumpToAnalysisPly(shadowRoot, ply);
+          }
+        }
+      });
+    }
+
+    const coachPanelEl = shadowRoot.getElementById('ca-coach-panel');
+    if (coachPanelEl) {
+      coachPanelEl.addEventListener('click', (e) => {
+        const hitId = (id) => (e.target.closest ? e.target.closest(`#${id}`) : null);
+
+        const plyEl = e.target.closest ? e.target.closest('[data-an-ply]') : null;
+        if (plyEl) {
+          const rawPly = (plyEl.dataset && plyEl.dataset.anPly) || (plyEl.getAttribute && plyEl.getAttribute('data-an-ply'));
+          const ply = parseInt(rawPly, 10);
+          if (!Number.isNaN(ply)) {
+            if (!getSettings().advancedAnalysis) setAdvancedAnalysis(true, { jumpPly: ply });
+            else jumpToAnalysisPly(shadowRoot, ply);
             return;
           }
         }
 
-        // Milestone 9: AI Coach & Game Review controls (all preserve zero duplicate searches)
         const lvEl = e.target.closest ? e.target.closest('[data-coach-level]') : null;
         if (lvEl) {
           const lv = lvEl.dataset.coachLevel;
           syncAndApply({ learningLevel: lv }, null, true);
           coachLastAnswer = null;
-          refreshAnalysisPanel(shadowRoot);
+          refreshCoachPanel(shadowRoot);
           return;
         }
         if (hitId('ca-coach-qa-toggle')) {
           const nextVal = !getSettings().coachModeEnabled;
           coachLastAnswer = null;
           syncAndApply({ coachModeEnabled: nextVal }, null, true);
-          refreshAnalysisPanel(shadowRoot);
+          refreshCoachPanel(shadowRoot);
           return;
         }
         const actEl = e.target.closest ? e.target.closest('[data-coach-action]') : null;
         if (actEl && !actEl.disabled) {
           coachActionMode = actEl.dataset.coachAction;
-          refreshAnalysisPanel(shadowRoot);
+          refreshCoachPanel(shadowRoot);
           return;
         }
         if (hitId('ca-coach-detail-toggle')) {
           const curDet = getSettings().explanationDetail === 'detailed' ? 'concise' : 'detailed';
           syncAndApply({ explanationDetail: curDet }, null, true);
-          refreshAnalysisPanel(shadowRoot);
+          refreshCoachPanel(shadowRoot);
           return;
         }
         if (hitId('ca-coach-expand-btn')) {
           coachExpanded = !coachExpanded;
-          refreshAnalysisPanel(shadowRoot);
+          refreshCoachPanel(shadowRoot);
           return;
         }
         if (hitId('ca-coach-run-engine')) {
@@ -7441,7 +7540,7 @@
         const choiceEl = e.target.closest ? e.target.closest('[data-coach-choice]') : null;
         if (choiceEl) {
           coachSelectedChoiceUci = choiceEl.dataset.coachChoice;
-          anPanelEl.querySelectorAll('[data-coach-choice]').forEach((b) => {
+          coachPanelEl.querySelectorAll('[data-coach-choice]').forEach((b) => {
             b.classList.toggle('ca-active', b.dataset.coachChoice === coachSelectedChoiceUci);
           });
           return;
@@ -7454,7 +7553,7 @@
             reasoningText: reasonText,
           });
           coachExpanded = true;
-          refreshAnalysisPanel(shadowRoot);
+          refreshCoachPanel(shadowRoot);
           return;
         }
         if (hitId('ca-coach-reveal-btn') && coachApi() && coachQuestionState) {
@@ -7464,27 +7563,27 @@
             reasoningText: '',
           });
           coachExpanded = true;
-          refreshAnalysisPanel(shadowRoot);
+          refreshCoachPanel(shadowRoot);
           return;
         }
         const revTabEl = e.target.closest ? e.target.closest('[data-coach-review-tab]') : null;
         if (revTabEl) {
           coachReviewTab = revTabEl.dataset.coachReviewTab;
-          refreshAnalysisPanel(shadowRoot);
+          refreshCoachPanel(shadowRoot);
         }
       });
 
-      anPanelEl.addEventListener('change', (e) => {
+      coachPanelEl.addEventListener('change', (e) => {
         if (e.target && e.target.id === 'ca-coach-cmp-a') {
           coachCompareIdxA = parseInt(e.target.value, 10) || 0;
-          refreshAnalysisPanel(shadowRoot);
+          refreshCoachPanel(shadowRoot);
         } else if (e.target && e.target.id === 'ca-coach-cmp-b') {
           coachCompareIdxB = parseInt(e.target.value, 10) || 0;
-          refreshAnalysisPanel(shadowRoot);
+          refreshCoachPanel(shadowRoot);
         }
       });
 
-      anPanelEl.addEventListener('keydown', (e) => {
+      coachPanelEl.addEventListener('keydown', (e) => {
         if (e.target && e.target.id === 'ca-coach-reason-input') {
           e.stopPropagation();
           if (e.key === 'Enter') {
@@ -7947,6 +8046,7 @@
         refreshThreatDetection(shadowRoot, lastFEN);
         refreshSuggestionView(shadowRoot, lastFEN);
         refreshAnalysisPanel(shadowRoot);
+      refreshCoachPanel(shadowRoot);
         refreshBoardForCurrentContext(shadowRoot);
         soundApi.showToast(shadowRoot, 'Preferences reset', def.notificationsEnabled);
         analyzeCurrentPosition(false);
@@ -8047,6 +8147,12 @@
         );
         if (needsAnalysisRefresh) {
           refreshAnalysisPanel(shadowRoot);
+        }
+        const needsCoachRefresh = !changed || changed.some((k) =>
+          ['aiCoachEnabled', 'learningLevel', 'coachModeEnabled', 'explanationDetail', 'llmProviderEnabled', 'externalAnalysisConsent', 'advancedAnalysis', 'puzzleMode', 'playerColor', 'elo', 'depth'].includes(k)
+        );
+        if (needsCoachRefresh) {
+          refreshCoachPanel(shadowRoot);
         }
         if (!changed || changed.includes('playerColor') || changed.includes('myMovesOnly')) {
           lastEffectiveColor = detectPlayerColor();
