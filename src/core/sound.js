@@ -74,10 +74,15 @@
     }
   }
 
-  function playCue(kind, overrideSettings = null) {
+  function playCue(kind, overrideSettings = null, forcePreview = false) {
     const settings = overrideSettings || getSettings();
-    if (!settings || !settings.soundEnabled) return false;
-    const vol = typeof settings.soundVolume === 'number' ? settings.soundVolume : 0.35;
+    if (!forcePreview && (!settings || !settings.soundEnabled)) return false;
+    const scope = (settings && settings.soundScope) || 'all';
+    if (!forcePreview) {
+      if (scope === 'results' && kind !== 'ready' && kind !== 'result') return false;
+      if (scope === 'actions' && kind !== 'toggle' && kind !== 'notify') return false;
+    }
+    const vol = settings && typeof settings.soundVolume === 'number' ? settings.soundVolume : 0.35;
     if (vol <= 0) return false;
 
     switch (kind) {

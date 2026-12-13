@@ -66,7 +66,12 @@
     // How to detect if the board is flipped (Black's perspective)
     // Chess.com adds a "flipped" class to the board element
     isFlipped: (boardEl) => {
-      return boardEl.classList.contains('flipped');
+      return !!(
+        boardEl &&
+        ((boardEl.classList && boardEl.classList.contains('flipped')) ||
+          (typeof boardEl.hasAttribute === 'function' && boardEl.hasAttribute('flipped')) ||
+          (typeof boardEl.getAttribute === 'function' && boardEl.getAttribute('data-flipped') === 'true'))
+      );
     },
   };
 
@@ -518,6 +523,11 @@
   }
 
   const SAN_TOKEN_RE = /^(?:O-O(?:-O)?|0-0(?:-0)?|[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?[+#!?]*)$/;
+  const MOVE_LIST_ROOTS = 'wc-simple-move-list, wc-move-list, .move-list-component, .vertical-move-list-component, .vertical-move-list, .move-list, [data-cy="move-list"], .analysis-view-movelist, l4x, .tview2, .analyse__moves, rm6';
+
+  function isInsideVariation(el) {
+    return !!(el && typeof el.closest === 'function' && el.closest('.move-variation, .branch, .secondary-moves, wc-move-variation, lines, .lines, interrupt, .comment'));
+  }
 
   /**
    * Read the authoritative ply count from Chess.com / Lichess move lists,
@@ -526,21 +536,19 @@
    */
   function detectPlyFromMoveHistory(site) {
     // 1) Selected/active move node with explicit data-ply (position navigation)
-    const activePlyNodes = queryAllDeep('[data-ply].selected, [data-ply].active, [data-ply].a1t');
+    const activePlyNodes = queryAllDeep('[data-ply].selected, [data-ply].active, [data-ply].a1t').filter((n) => !isInsideVariation(n));
     for (const el of activePlyNodes) {
       const ply = parseInt(el.getAttribute('data-ply'), 10);
       if (!isNaN(ply) && ply > 0) return ply;
     }
 
     // 2) Explicit [data-ply] across move list containers (prefer main-line move lists)
-    const listRoots = queryAllDeep(
-      'wc-simple-move-list, wc-move-list, .vertical-move-list, .move-list, l4x, .tview2'
-    );
+    const listRoots = queryAllDeep(MOVE_LIST_ROOTS);
     const searchRoots = listRoots.length > 0 ? listRoots : [document];
 
     let maxPly = 0;
     for (const root of searchRoots) {
-      const plyEls = queryAllDeep('[data-ply]', root);
+      const plyEls = queryAllDeep('[data-ply]', root).filter((n) => !isInsideVariation(n));
       for (const el of plyEls) {
         const ply = parseInt(el.getAttribute('data-ply'), 10);
         if (!isNaN(ply) && ply > maxPly) maxPly = ply;
@@ -553,30 +561,33 @@
     if (site === 'chesscom') {
       const plySelectors = [
         '.main-line-ply',
+        '.node-highlight-content',
         '.move-text-component',
-        '[data-node] .node-highlight-content',
-        '.node[data-node]',
+        '[data-node]',
         '.white-move, .black-move',
+        '.ply',
       ];
       for (const root of searchRoots) {
         for (const sel of plySelectors) {
-          const nodes = queryAllDeep(sel, root);
+          const nodes = queryAllDeep(sel, root).filter((n) => !isInsideVariation(n));
           if (nodes.length > 0) {
-            // If user navigated to a selected node, stop counting at selected index
             const selIdx = nodes.findIndex((n) => n.classList.contains('selected') || n.closest?.('.selected'));
             return selIdx >= 0 ? selIdx + 1 : nodes.length;
           }
         }
 
         // Fallback: parse raw SAN tokens from move-list text (handles "1. e4 e5 2. Nf3")
-        const rawText = (root.shadowRoot ? root.shadowRoot.textContent : root.textContent) || '';
+        const rawText = ((root.shadowRoot ? root.shadowRoot.textContent : root.textContent) || '')
+          .replace(/\{[^}]*\}/g, ' ')
+          .replace(/\([^)]*\)/g, ' ');
         const tokens = rawText.trim().split(/\s+/).filter((t) => SAN_TOKEN_RE.test(t));
         if (tokens.length > 0) return tokens.length;
       }
     }
 
     if (site === 'lichess') {
-      const lichessMoves = queryAllDeep('l4x kwdb, .tview2 kwdb, l4x move, .tview2 move');
+      const lichessMoves = queryAllDeep('l4x kwdb, .tview2 kwdb, .analyse__moves kwdb, rm6 kwdb, l4x move, .tview2 move')
+        .filter((n) => !isInsideVariation(n));
       if (lichessMoves.length > 0) {
         const activeIdx = lichessMoves.findIndex((el) => el.classList.contains('a1t') || el.classList.contains('active'));
         return activeIdx >= 0 ? activeIdx + 1 : lichessMoves.length;
@@ -584,6 +595,259 @@
     }
 
     return null;
+  }
+
+  /**
+   * Extract ordered SAN move tokens from host Chess.com / Lichess move lists.
+   * Normalizes Unicode figurines (♘->N) AND Chess.com CSS icon-font figurines
+   * ([data-figurine], .icon-font-chess) while excluding sub-variations & badges.
+   */
+  const FIGURINE_CLASS_MAP = {
+    king: 'K',
+    queen: 'Q',
+    rook: 'R',
+    bishop: 'B',
+    knight: 'N',
+  };
+
+  function normalizeFigurineSAN(raw) {
+    if (!raw || typeof raw !== 'string') return '';
+    return raw
+      .trim()
+      .replace(/^\d+\.+/, '')
+      .replace(/♔|♚/g, 'K')
+      .replace(/♕|♛/g, 'Q')
+      .replace(/♖|♜/g, 'R')
+      .replace(/♗|♝/g, 'B')
+      .replace(/♘|♞/g, 'N')
+      .replace(/^0-0-0/, 'O-O-O')
+      .replace(/^0-0/, 'O-O')
+      .replace(/^([KQRBN])\1(?=[a-h1-8x])/, '$1')
+      .replace(/[!?]+$/g, '');
+  }
+
+  function extractTextWithFigurines(node) {
+    if (!node) return '';
+    if (node.nodeType === 3) return node.nodeValue || node.textContent || '';
+
+    const cls = typeof node.className === 'string' ? node.className : '';
+    if (/(^|\s)(move-eval|eval|classification|icon-classification|clock|time|comment|badge|move-variation|secondary-moves)(\s|$)/.test(cls)) {
+      return '';
+    }
+
+    const childNodes = node.childNodes;
+    if (!childNodes || childNodes.length === 0) {
+      let ownFig = typeof node.getAttribute === 'function' ? (node.getAttribute('data-figurine') || '') : '';
+      if (!ownFig && /icon-font-chess|figurine/i.test(cls)) {
+        for (const [k, letter] of Object.entries(FIGURINE_CLASS_MAP)) {
+          if (cls.toLowerCase().includes(k)) { ownFig = letter; break; }
+        }
+      }
+      const txt = node.textContent || '';
+      if (ownFig && ownFig !== 'P' && !txt.trim().startsWith(ownFig)) {
+        return `${ownFig}${txt}`;
+      }
+      return txt;
+    }
+
+    let ownFig = typeof node.getAttribute === 'function' ? (node.getAttribute('data-figurine') || '') : '';
+    if (!ownFig && /icon-font-chess|figurine/i.test(cls)) {
+      for (const [k, letter] of Object.entries(FIGURINE_CLASS_MAP)) {
+        if (cls.toLowerCase().includes(k)) { ownFig = letter; break; }
+      }
+    }
+
+    let combined = '';
+    for (let i = 0; i < childNodes.length; i++) {
+      combined += extractTextWithFigurines(childNodes[i]);
+    }
+    if (ownFig && ownFig !== 'P' && !combined.trim().startsWith(ownFig)) {
+      return `${ownFig}${combined}`;
+    }
+    return combined;
+  }
+
+  function parseCandidateSANToken(el) {
+    const raw = extractTextWithFigurines(el);
+    if (!raw) return null;
+    for (const part of raw.trim().split(/\s+/)) {
+      const clean = normalizeFigurineSAN(part);
+      if (SAN_TOKEN_RE.test(clean)) return clean;
+    }
+    return null;
+  }
+
+  function extractHostInitialFEN(site) {
+    const chess = chessApi();
+    if (!chess) return null;
+    const fenSelectors = site === 'chesscom'
+      ? ['[data-initial-fen]', '[data-setup-fen]', 'input.copy-fen-input', 'input[aria-label*="FEN" i]']
+      : ['[data-initial-fen]', 'input.copyable[value*="/"]', '.analyse__underboard input[value*="/"]'];
+    for (const sel of fenSelectors) {
+      const el = document.querySelector?.(sel);
+      if (!el) continue;
+      const cand = (el.getAttribute?.('data-initial-fen') || el.getAttribute?.('data-setup-fen') || el.value || '').trim();
+      if (cand && chess.parseFEN(cand)) return chess.generateFEN(chess.parseFEN(cand));
+    }
+    return null;
+  }
+
+  function extractHostSANMoves(site) {
+    const listRoots = queryAllDeep(MOVE_LIST_ROOTS);
+    const searchRoots = listRoots.length > 0 ? listRoots : [document];
+    const tokens = [];
+
+    if (site === 'chesscom') {
+      const plySelectors = [
+        '.main-line-ply',
+        '.node-highlight-content',
+        '.move-text-component',
+        '[data-node]',
+        '[data-ply]',
+        '.white-move, .black-move',
+        '.ply',
+      ];
+      for (const root of searchRoots) {
+        let foundNodes = [];
+        for (const sel of plySelectors) {
+          const nodes = queryAllDeep(sel, root).filter((n) => !isInsideVariation(n));
+          if (nodes.length > 0) {
+            foundNodes = nodes;
+            break;
+          }
+        }
+        if (foundNodes.length > 0) {
+          for (const n of foundNodes) {
+            const san = parseCandidateSANToken(n);
+            if (san) tokens.push(san);
+          }
+          if (tokens.length > 0) return tokens;
+        }
+        const rawText = ((root.shadowRoot ? root.shadowRoot.textContent : root.textContent) || '')
+          .replace(/\{[^}]*\}/g, ' ')
+          .replace(/\([^)]*\)/g, ' ');
+        for (const part of rawText.trim().split(/\s+/)) {
+          const clean = normalizeFigurineSAN(part);
+          if (SAN_TOKEN_RE.test(clean)) tokens.push(clean);
+        }
+        if (tokens.length > 0) return tokens;
+      }
+    }
+
+    if (site === 'lichess') {
+      const lichessMoves = queryAllDeep('l4x kwdb, .tview2 kwdb, .analyse__moves kwdb, rm6 kwdb, l4x move, .tview2 move')
+        .filter((n) => !isInsideVariation(n));
+      for (const el of lichessMoves) {
+        const san = parseCandidateSANToken(el);
+        if (san) tokens.push(san);
+      }
+      if (tokens.length > 0) return tokens;
+    }
+
+    return tokens;
+  }
+
+  function detectHostResultTag(site) {
+    const pathUrl = (typeof window !== 'undefined' && window.location && window.location.pathname) || '';
+    const isReviewUrl = site === 'chesscom'
+      ? /\/(analysis\/game|game\/(live|daily|computer))\//.test(pathUrl)
+      : /\/([a-zA-Z0-9]{8}|study)\b/.test(pathUrl);
+
+    const selectors = site === 'chesscom'
+      ? '.game-over-header, .game-over-modal-content, .game-over-header-component, .result-row, .game-result, .review-panel, .game-review-header, [data-cy="game-over"]'
+      : '.result-wrap, .rcontrols .result, l4x result, .tview2 result, .status';
+
+    const nodes = queryAllDeep(selectors);
+    let combined = '';
+    for (const n of nodes) {
+      combined += ` ${n.textContent || ''}`;
+    }
+    const text = combined.trim();
+    if (!text && !/\/analysis\/game\//.test(pathUrl)) {
+      return null;
+    }
+
+    if (/\b1-0\b/.test(text) || /white\s+won|white\s+wins/i.test(text)) {
+      return { ended: true, result: '1-0', winner: 'white', reason: 'game_over', isReviewUrl };
+    }
+    if (/\b0-1\b/.test(text) || /black\s+won|black\s+wins/i.test(text)) {
+      return { ended: true, result: '0-1', winner: 'black', reason: 'game_over', isReviewUrl };
+    }
+    if (/\b(1\/2-1\/2|½-½)\b/.test(text) || /\bdraw\b|\bstalemate\b|\bagreement\b|\brepetition\b/i.test(text)) {
+      return { ended: true, result: '1/2-1/2', winner: 'draw', reason: 'draw', isReviewUrl };
+    }
+    if (nodes.length > 0 || /\/analysis\/game\//.test(pathUrl)) {
+      return { ended: true, result: '*', winner: null, reason: /\/analysis\/game\//.test(pathUrl) ? 'review' : 'game_over', isReviewUrl };
+    }
+    return null;
+  }
+
+  function detectGameCompletion(fen) {
+    const chess = chessApi();
+    const targetFen = fen || lastFEN;
+    const hostTag = detectHostResultTag(detectSite());
+    if (chess && targetFen) {
+      const state = chess.parseFEN(targetFen);
+      if (state) {
+        if (chess.isCheckmate(state)) {
+          const winner = state.turn === 'b' ? 'white' : 'black';
+          const result = winner === 'white' ? '1-0' : '0-1';
+          return {
+            ended: true,
+            terminal: true,
+            reason: 'checkmate',
+            winner,
+            result,
+            label: `Checkmate — ${winner === 'white' ? 'White' : 'Black'} wins (${result})`,
+          };
+        }
+        if (chess.isStalemate(state)) {
+          return {
+            ended: true,
+            terminal: true,
+            reason: 'stalemate',
+            winner: 'draw',
+            result: '1/2-1/2',
+            label: 'Stalemate — Draw (½-½)',
+          };
+        }
+        if (chess.isInsufficientMaterial(state)) {
+          return {
+            ended: true,
+            terminal: true,
+            reason: 'insufficient',
+            winner: 'draw',
+            result: '1/2-1/2',
+            label: 'Draw — Insufficient Material (½-½)',
+          };
+        }
+      }
+    }
+    if (hostTag && hostTag.ended) {
+      const who = hostTag.winner === 'white'
+        ? 'White wins (1-0)'
+        : hostTag.winner === 'black'
+          ? 'Black wins (0-1)'
+          : hostTag.winner === 'draw'
+            ? 'Draw (½-½)'
+            : 'Completed Game';
+      return {
+        ended: true,
+        terminal: false,
+        reason: hostTag.reason,
+        winner: hostTag.winner,
+        result: hostTag.result,
+        label: who,
+      };
+    }
+    return {
+      ended: false,
+      terminal: false,
+      reason: null,
+      winner: null,
+      result: '*',
+      label: null,
+    };
   }
 
   /**
@@ -808,7 +1072,7 @@
 
     if (site === 'lichess') {
       const boardEl = document.querySelector(LICHESS_CONFIG.boardSelector);
-      const wrap = boardEl ? boardEl.closest('.cg-wrap') : null;
+      const wrap = boardEl ? boardEl.closest('.cg-wrap, .orientation-black') : null;
       if ((wrap && wrap.classList.contains('orientation-black')) || LICHESS_CONFIG.isFlipped()) {
         return 'black';
       }
@@ -827,11 +1091,16 @@
     if (site === 'chesscom') {
       // Check bottom player component color indicators if present on Chess.com
       const bottomPlayer = document.querySelector(
-        '.board-layout-bottom .clock-component, .player-bottom .clock-component'
+        '.board-layout-bottom .clock-component, .player-bottom .clock-component, .clock-bottom, .board-layout-bottom [data-color]'
       );
       if (bottomPlayer) {
-        if (bottomPlayer.classList.contains('clock-black')) return 'black';
-        if (bottomPlayer.classList.contains('clock-white')) return 'white';
+        const dc = typeof bottomPlayer.getAttribute === 'function' ? bottomPlayer.getAttribute('data-color') : '';
+        if ((bottomPlayer.classList && bottomPlayer.classList.contains('clock-black')) || dc === 'black') {
+          return 'black';
+        }
+        if ((bottomPlayer.classList && bottomPlayer.classList.contains('clock-white')) || dc === 'white') {
+          return 'white';
+        }
       }
     }
     return autoDetectBoardOrientation();
@@ -884,10 +1153,15 @@
   // Each depth level above 18 adds 1.5s of engine time → add the same to the
   // watchdog plus a comfortable buffer.
   function getWatchdogTimeout() {
-    const d = analysisDepth || 18;
+    if (lastAnalyzeRequest && lastAnalyzeRequest.movetimeMs) {
+      return Math.max(10000, lastAnalyzeRequest.movetimeMs + 6000);
+    }
+    const d = (lastAnalyzeRequest && lastAnalyzeRequest.depth) || analysisDepth || 18;
     if (d <= 18) return 7000;
     return 7000 + (d - 18) * 2000;
   }
+
+  let lastAnalyzeRequest = null;
 
   function armWatchdog(fen, isRetry) {
     clearTimeout(analysisWatchdog);
@@ -903,9 +1177,18 @@
       watchdogRetries++;
       if (ui) ui.setStatus('Engine slow — retrying…', true);
       console.warn(`[Chess Assistant] Engine silent — retry ${watchdogRetries}/${MAX_WATCHDOG_RETRIES}`);
+      const retryReq = lastAnalyzeRequest && lastAnalyzeRequest.fen === fen
+        ? lastAnalyzeRequest
+        : { depth: analysisDepth, elo: engineElo };
       chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId });
       chrome.runtime.sendMessage({
-        type: 'ANALYZE_FEN', fen, depth: analysisDepth, elo: engineElo, requestId: activeRequestId,
+        type: 'ANALYZE_FEN',
+        fen,
+        depth: retryReq.depth,
+        elo: retryReq.elo,
+        multiPV: retryReq.multiPV,
+        hashMB: retryReq.hashMB,
+        requestId: activeRequestId,
       });
       armWatchdog(fen, true); // keep watching, preserving the retry count
     }, getWatchdogTimeout());
@@ -913,6 +1196,49 @@
 
   let myMovesOnly = true;
   let lastLines = null;
+  let lastRawLines = null;
+  let lastAnalyzedFEN = null;
+  let currentThreatReport = null;
+  let currentSuggestions = null;
+  let selectedSuggestionIdx = 0;
+  let selectedThreatId = null;
+  let currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
+  let blindDrill = null;
+  let blindLastResult = null;
+  let blindStats = { total: 0, correct: 0, streak: 0 };
+  let blindPeekTimer = null;
+  let blindPeekUntil = 0;
+  let puzzleCatalogIdx = 0;
+  let puzzleSession = null;
+  let puzzleSelectedSq = null;
+  let puzzleCustomOpen = false;
+  let puzzleCustomPendingReqId = null;
+  let puzzlePendingCandidateMove = null;
+  let evalCacheInstance = null;
+  let gameSource = 'live'; // 'live' | 'pgn' | 'fen'
+  let gameStartFen = null;
+  let gameHeaders = {};
+  let gameMoves = [];
+  let gameCursor = -1; // -1 = live tail, 0..gameMoves.length = explicit ply
+  let gameExtractionStatus = 'start'; // 'start' | 'ok' | 'partial' | 'unavailable'
+  let variationExplorer = null;
+  let varSelectedSq = null;
+  let analysisIoOpen = false;
+  let analysisDeepPending = false;
+  let gameScanActive = false;
+  let gameScanQueue = [];
+  let gameScanReqId = null;
+  // Milestone 9: AI Coach & Learning Assistant state
+  let coachCacheInstance = null;
+  let coachActionMode = 'auto'; // 'auto' | 'position' | 'move' | 'compare'
+  let coachReviewTab = 'summary'; // 'summary' | 'moments' | 'plan'
+  let coachCompareIdxA = 0;
+  let coachCompareIdxB = 1;
+  let coachExpanded = false;
+  let coachQuestionState = null;
+  let coachLastAnswer = null;
+  let coachSelectedChoiceUci = null;
+  let coachGenerationId = 0;
   let activeRequestId = 0;
   let engineState = 'initializing';
   let observedBoardEl = null;
@@ -946,6 +1272,138 @@
   let lastEffectiveColor = null;
   let lastEffectiveOrientation = null;
 
+  function syncLiveGameHistory(liveFen, prevLiveFen = null) {
+    const chess = chessApi();
+    if (!liveFen || !chess) return;
+    if (gameSource !== 'live') return;
+
+    const site = detectSite();
+    const completion = detectGameCompletion(liveFen);
+    const hostHeaders = {
+      Event: site === 'chesscom'
+        ? (completion.ended ? 'Chess.com Completed Game' : 'Chess.com Live')
+        : site === 'lichess'
+          ? (completion.ended ? 'Lichess Completed Game' : 'Lichess Game')
+          : 'Chessio Live',
+    };
+    if (completion.result && completion.result !== '*') {
+      hostHeaders.Result = completion.result;
+    }
+
+    const hostSans = extractHostSANMoves(site);
+    if (hostSans.length > 0) {
+      const tokenText = hostSans.join(' ');
+      let parsed = chess.parsePGN(tokenText);
+      if ((!parsed || !parsed.moves || parsed.moves.length === 0)) {
+        const altStart = extractHostInitialFEN(site);
+        if (altStart && !chess.samePosition(altStart, chess.START_FEN, false)) {
+          parsed = chess.parsePGN(`[SetUp "1"]\n[FEN "${altStart}"]\n\n${tokenText}`);
+        }
+      }
+      if (parsed && parsed.moves && parsed.moves.length > 0) {
+        if (chess.samePosition(parsed.finalFen, liveFen, false)) {
+          gameStartFen = parsed.startFen;
+          gameHeaders = { ...hostHeaders };
+          gameMoves = parsed.moves;
+          if (gameCursor > gameMoves.length) gameCursor = -1;
+          gameExtractionStatus = parsed.ok ? 'ok' : 'partial';
+          return;
+        }
+        // Handle host board navigation (selected move inside full move list)
+        const navIdx = parsed.moves.findIndex((m) => chess.samePosition(m.fenAfter, liveFen, false));
+        if (navIdx >= 0) {
+          gameStartFen = parsed.startFen;
+          gameHeaders = { ...hostHeaders };
+          gameMoves = parsed.moves;
+          gameCursor = navIdx + 1;
+          gameExtractionStatus = parsed.ok ? 'ok' : 'partial';
+          return;
+        }
+        // Handle host board sitting on move 0 while review list is populated
+        if (chess.samePosition(parsed.startFen, liveFen, false)) {
+          gameStartFen = parsed.startFen;
+          gameHeaders = { ...hostHeaders };
+          gameMoves = parsed.moves;
+          gameCursor = 0;
+          gameExtractionStatus = parsed.ok ? 'ok' : 'partial';
+          return;
+        }
+      }
+    }
+
+    if (chess.samePosition(liveFen, chess.START_FEN, false)) {
+      gameStartFen = chess.START_FEN;
+      gameHeaders = { ...hostHeaders };
+      gameMoves = [];
+      gameCursor = -1;
+      gameExtractionStatus = 'start';
+      return;
+    }
+
+    // Fallback incremental transition matching when DOM SAN list is absent
+    const anchorPrev = gameMoves.length > 0 ? gameMoves[gameMoves.length - 1].fenAfter : (prevLiveFen || gameStartFen);
+    if (anchorPrev && !chess.samePosition(anchorPrev, liveFen, false)) {
+      const legal = chess.generateLegalMoves(anchorPrev);
+      let matchedMove = null;
+      for (const m of legal) {
+        const res = chess.makeMove(anchorPrev, m.uci);
+        if (res && chess.samePosition(res.fen, liveFen, false)) {
+          matchedMove = res;
+          break;
+        }
+      }
+      if (matchedMove) {
+        const st = chess.parseFEN(anchorPrev);
+        gameMoves.push({
+          ply: gameMoves.length + 1,
+          fullmove: st ? st.fullmove : 1,
+          color: st && st.turn === 'b' ? 'black' : 'white',
+          san: matchedMove.san,
+          uci: matchedMove.uci,
+          from: matchedMove.move.from,
+          to: matchedMove.move.to,
+          captured: matchedMove.move.captured || null,
+          isCastle: matchedMove.move.isCastle || null,
+          promo: matchedMove.move.promo || null,
+          fenBefore: anchorPrev,
+          fenAfter: matchedMove.fen,
+        });
+        gameHeaders = { ...hostHeaders };
+        gameExtractionStatus = 'ok';
+        return;
+      }
+    }
+
+    if (gameMoves.length === 0) {
+      gameStartFen = liveFen;
+      gameHeaders = { ...hostHeaders };
+      gameExtractionStatus = 'unavailable';
+    } else if (completion.result && completion.result !== '*') {
+      gameHeaders = { ...gameHeaders, ...hostHeaders };
+    }
+  }
+
+  function isViewingDetachedAnalysis() {
+    const settings = getSettings();
+    if (!settings.advancedAnalysis) return false;
+    if (gameSource !== 'live') return true;
+    if (variationExplorer && !variationExplorer.isAtAnchor()) return true;
+    if (gameCursor >= 0 && gameCursor < gameMoves.length) return true;
+    return false;
+  }
+
+  function getActiveAnalysisFEN() {
+    const settings = getSettings();
+    if (settings.advancedAnalysis) {
+      if (variationExplorer) return variationExplorer.currentFen();
+      if (gameCursor === 0 && gameStartFen) return gameStartFen;
+      if (gameCursor > 0 && gameMoves[gameCursor - 1]) return gameMoves[gameCursor - 1].fenAfter;
+      if (gameSource !== 'live' && gameMoves.length > 0) return gameMoves[gameMoves.length - 1].fenAfter;
+      if (gameSource !== 'live' && gameStartFen) return gameStartFen;
+    }
+    return lastFEN;
+  }
+
   function processNewPosition(fen) {
     const curPlayerColor = detectPlayerColor();
     const curOrientation = resolveBoardOrientation();
@@ -955,89 +1413,223 @@
 
     if (!posChanged && !colorChanged && !orientChanged) return;
 
+    const prevLiveFen = lastFEN;
     lastFEN = fen;
     lastEffectiveColor = curPlayerColor;
     lastEffectiveOrientation = curOrientation;
 
+    if (colorChanged && window.__chessAssistantUI && window.__chessAssistantUI.shadowRoot) {
+      syncSettingsDrawerUI(window.__chessAssistantUI.shadowRoot, getSettings());
+    }
+
     if (posChanged) {
-      lastLines = null;
+      if (!isViewingDetachedAnalysis()) {
+        resetCoachTransientState();
+      }
+      syncLiveGameHistory(fen, prevLiveFen);
       console.log('[Chessio] New position detected:', fen);
+      if (getSettings().puzzleMode && puzzleSession) {
+        return; // Keep active puzzle board undisturbed while recording latest live FEN
+      }
+      if (isViewingDetachedAnalysis()) {
+        if (window.__chessAssistantUI && window.__chessAssistantUI.shadowRoot) {
+          refreshAnalysisPanel(window.__chessAssistantUI.shadowRoot);
+        }
+        return; // Preserve user's historical move or variation branch
+      }
+      lastLines = null;
+      lastRawLines = null;
+      lastAnalyzedFEN = null;
+      currentThreatReport = null;
+      currentSuggestions = null;
+      selectedSuggestionIdx = 0;
+      selectedThreatId = null;
+      varSelectedSq = null;
+      currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
       analyzeCurrentPosition(false);
     } else if (colorChanged) {
       console.log('[Chessio] Auto player color updated:', curPlayerColor);
+      if (getSettings().puzzleMode && puzzleSession) return;
       analyzeCurrentPosition(false);
     } else if (orientChanged && window.__chessAssistantUI) {
-      window.__chessAssistantUI.updateBoard(fen, curOrientation);
-      if (lastLines) {
-        window.__chessAssistantUI.updateArrows(lastLines, curOrientation);
+      if (getSettings().puzzleMode && puzzleSession) return;
+      const shownFen = getActiveAnalysisFEN() || fen;
+      window.__chessAssistantUI.updateBoard(shownFen, curOrientation);
+      const orientLines = getArrowsLinesForView();
+      if (orientLines) {
+        window.__chessAssistantUI.updateArrows(orientLines, curOrientation);
       }
     }
   }
 
-  function analyzeCurrentPosition(forceRun = false) {
-    const fen = lastFEN;
+  function analyzeCurrentPosition(forceRun = false, opts = {}) {
+    const fen = getActiveAnalysisFEN();
     if (!fen || !window.__chessAssistantUI) return;
 
     const ui = window.__chessAssistantUI;
     const settings = getSettings();
+    if (settings.puzzleMode && puzzleSession && !forceRun) {
+      return;
+    }
+    const isDetached = isViewingDetachedAnalysis();
+    const completion = (!isDetached && gameSource === 'live') ? detectGameCompletion(fen) : { ended: false };
+    const isReviewContext = isDetached || settings.advancedAnalysis || gameSource !== 'live' || !!completion.ended;
     const playerColor = detectPlayerColor();
     const boardOrientation = resolveBoardOrientation();
-    const multiPV = settings.multiPV || 3;
+    const isHumanMode = !opts.deep && (settings.engineMode || 'engine') === 'human' && !!humanApi();
+    const hApi = humanApi();
+    const skillProfile = isHumanMode ? hApi.getSkillProfile(settings.humanSkill, settings.humanCustomRating) : null;
+    const styleProfile = isHumanMode ? hApi.getStyleProfile(settings.humanStyle) : null;
+    const baseMultiPV = settings.multiPV || 3;
+    const multiPV = isHumanMode
+      ? Math.max(5, baseMultiPV)
+      : ((settings.suggestionMode || opts.deep) ? Math.max(3, baseMultiPV) : baseMultiPV);
     const hashMB = settings.hashMB || 16;
     const autoAnalysis = settings.autoAnalysis !== false;
-    const eloLabel = engineElo >= 3600 ? 'Max' : String(engineElo);
+    const deepDepth = Math.max(settings.analysisDeepDepth || 22, analysisDepth);
+    const effectiveDepth = opts.deep
+      ? deepDepth
+      : (isHumanMode ? Math.min(analysisDepth, skillProfile.depthCap) : analysisDepth);
+    const effectiveElo = (isHumanMode || opts.deep) ? 3600 : engineElo;
+    const movetimeMs = opts.deep ? Math.min(18000, 4000 + Math.max(0, deepDepth - 18) * 2000) : null;
+    const eloLabel = effectiveElo >= 3600 ? 'Max' : String(effectiveElo);
+    const modeLabel = isHumanMode ? `Human (${skillProfile.label} · ${styleProfile.label})` : `${eloLabel}`;
+
+    const bestLabelEl = ui.shadowRoot ? ui.shadowRoot.getElementById('ca-best-label') : null;
+    if (bestLabelEl) {
+      bestLabelEl.textContent = getSettings().puzzleMode ? 'Puzzle' : (isHumanMode ? 'Human Move' : 'Best Move');
+    }
 
     lastEffectiveColor = playerColor;
     lastEffectiveOrientation = boardOrientation;
 
     ui.updateBoard(fen, boardOrientation);
+    refreshThreatDetection(ui.shadowRoot, fen);
+    refreshSuggestionView(ui.shadowRoot, fen);
+    refreshAnalysisPanel(ui.shadowRoot);
 
     const sideToMove = fen.split(' ')[1] === 'b' ? 'black' : 'white';
     const isMyTurn = sideToMove === playerColor;
 
+    // Cancel any active whole-game background scan if user triggers manual/board analysis
+    if (!opts.fromScan && gameScanActive) {
+      gameScanActive = false;
+      gameScanQueue = [];
+      gameScanReqId = null;
+      refreshAnalysisPanel(ui.shadowRoot);
+    }
+
     activeRequestId++;
 
-    if (myMovesOnly && !isMyTurn && !forceRun) {
+    if (!isReviewContext && myMovesOnly && !isMyTurn && !forceRun && !opts.deep) {
       clearTimeout(analysisWatchdog);
+      analysisDeepPending = false;
       lastLines = null;
+      lastRawLines = null;
+      currentSuggestions = null;
+      lastAnalyzeRequest = null;
       chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
       ui.updateArrows([], boardOrientation);
       ui.updatePVLines([], fen);
-      ui.setStatus(`Waiting (opponent turn) · MPV ${multiPV}`, 'idle');
+      refreshSuggestionView(ui.shadowRoot, fen);
+      ui.setStatus(
+        `Waiting (${sideToMove === 'white' ? 'White' : 'Black'} turn · You: ${playerColor === 'white' ? 'White' : 'Black'}) · ${isHumanMode ? modeLabel : `MPV ${multiPV}`}`,
+        'idle'
+      );
       updateEngineCenterState('ready', 'Opponent turn');
       showPVMessage(ui.shadowRoot, 'Opponent to move…');
       setBestMoveSummary(ui.shadowRoot, { evalText: '—', moveText: 'Opponent turn', depthText: 'WAIT', tone: 'neutral' });
       return;
     }
 
-    if (!autoAnalysis && !forceRun) {
+    if (!autoAnalysis && !forceRun && !opts.deep) {
       clearTimeout(analysisWatchdog);
+      analysisDeepPending = false;
       lastLines = null;
+      lastRawLines = null;
+      currentSuggestions = null;
+      lastAnalyzeRequest = null;
       chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
       ui.updateArrows([], boardOrientation);
       ui.updatePVLines([], fen);
-      ui.setStatus(`Paused (Manual) · MPV ${multiPV} · ${eloLabel}`, 'paused');
+      refreshSuggestionView(ui.shadowRoot, fen);
+      ui.setStatus(`Paused (Manual) · ${isHumanMode ? modeLabel : `MPV ${multiPV} · ${eloLabel}`}`, 'paused');
       updateEngineCenterState('paused');
       showPVMessage(ui.shadowRoot, 'Manual mode — click Analyze (▶)');
-      setBestMoveSummary(ui.shadowRoot, { evalText: '—', moveText: 'Paused', depthText: `D${analysisDepth}`, tone: 'neutral' });
+      setBestMoveSummary(ui.shadowRoot, { evalText: '—', moveText: 'Paused', depthText: `D${effectiveDepth}`, tone: 'neutral' });
       return;
     }
 
+    // Authoritative terminal checkmate/stalemate handling (instant & accurate even before Stockfish)
+    const terminalScore = analysisApi() && typeof analysisApi().resolveTerminalScore === 'function'
+      ? analysisApi().resolveTerminalScore(fen)
+      : null;
+    if (terminalScore) {
+      clearTimeout(analysisWatchdog);
+      analysisDeepPending = false;
+      lastAnalyzeRequest = null;
+      chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
+      handleEngineAnalysisPayload({
+        bestMove: '(none)',
+        fen,
+        lines: [{ rank: 1, depth: 0, score: terminalScore, pv: [] }],
+        terminal: true,
+      }, settings, false);
+      return;
+    }
+
+    // Check position eval cache first to avoid duplicate Stockfish searches
+    const cache = getEvalCache();
+    if (cache && !opts.deep && !opts.forceFresh) {
+      const hit = cache.lookupBestAvailable(fen, { elo: effectiveElo, multiPV, minDepth: effectiveDepth });
+      if (hit && hit.result) {
+        clearTimeout(analysisWatchdog);
+        analysisDeepPending = false;
+        lastAnalyzeRequest = null;
+        chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
+        handleEngineAnalysisPayload({ ...hit.result, fen }, settings, true);
+        return;
+      }
+    }
+
     lastLines = null;
+    analysisDeepPending = !!opts.deep;
     ui.updateArrows([], boardOrientation);
-    ui.setStatus(`Analyzing D${analysisDepth} · MPV ${multiPV} · ${eloLabel}`, 'active');
-    updateEngineCenterState('analyzing', `D${analysisDepth}`);
-    showPVMessage(ui.shadowRoot, 'Analyzing position...');
-    setBestMoveSummary(ui.shadowRoot, { evalText: '…', moveText: 'Calculating', depthText: `D${analysisDepth}`, tone: 'neutral' });
+    ui.setStatus(
+      opts.deep
+        ? `Deep analyzing D${effectiveDepth} · MPV ${multiPV}…`
+        : isHumanMode
+          ? `Human thinking · ${skillProfile.label} (~${skillProfile.rating}) · ${styleProfile.label}`
+          : `Analyzing D${effectiveDepth} · MPV ${multiPV} · ${eloLabel}`,
+      'active'
+    );
+    updateEngineCenterState('analyzing', opts.deep ? `Deep D${effectiveDepth}` : (isHumanMode ? `Human · D${effectiveDepth}` : `D${effectiveDepth}`));
+    showPVMessage(ui.shadowRoot, opts.deep ? `Deep evaluating to D${effectiveDepth}…` : (isHumanMode ? 'Evaluating human candidates…' : 'Analyzing position...'));
+    setBestMoveSummary(ui.shadowRoot, {
+      evalText: '…',
+      moveText: opts.deep ? `Deep D${effectiveDepth}…` : (isHumanMode ? 'Thinking…' : 'Calculating'),
+      depthText: `D${effectiveDepth}`,
+      tone: 'neutral',
+    });
 
     const reqId = activeRequestId;
+    lastAnalyzeRequest = {
+      fen,
+      depth: effectiveDepth,
+      elo: effectiveElo,
+      multiPV,
+      hashMB,
+      movetimeMs,
+      deep: !!opts.deep,
+    };
     chrome.runtime.sendMessage({
       type: 'ANALYZE_FEN',
       fen: fen,
-      depth: analysisDepth,
-      elo: engineElo,
+      depth: effectiveDepth,
+      elo: effectiveElo,
       multiPV,
       hashMB,
+      movetimeMs,
       requestId: reqId,
     });
     armWatchdog(fen);
@@ -1045,12 +1637,17 @@
 
   function stopCurrentAnalysis() {
     clearTimeout(analysisWatchdog);
+    analysisDeepPending = false;
+    gameScanActive = false;
+    gameScanQueue = [];
+    gameScanReqId = null;
     activeRequestId++;
     chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
     const ui = window.__chessAssistantUI;
     if (ui) {
       ui.setStatus('Stopped by user', 'idle');
       updateEngineCenterState('stopped');
+      if (ui.shadowRoot) refreshAnalysisPanel(ui.shadowRoot);
     }
   }
 
@@ -1124,7 +1721,11 @@
         (m) =>
           m.type === 'childList' ||
           (m.type === 'attributes' &&
-            (m.attributeName === 'class' || m.attributeName === 'style' || m.attributeName === 'transform'))
+            (m.attributeName === 'class' ||
+              m.attributeName === 'style' ||
+              m.attributeName === 'transform' ||
+              m.attributeName === 'flipped' ||
+              m.attributeName === 'data-flipped'))
       );
       if (hasRelevantChange) onBoardChange();
     };
@@ -1133,7 +1734,7 @@
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['class', 'style', 'transform'],
+      attributeFilter: ['class', 'style', 'transform', 'flipped', 'data-flipped'],
     };
 
     boardObserver = new MutationObserver(observerCallback);
@@ -1165,28 +1766,115 @@
   const soundApi = ns.sound || { playCue: () => {}, showToast: () => {} };
   const shortcutsApi = ns.shortcuts || null;
 
+  function humanApi() {
+    return (window.__chessio && window.__chessio.human) || null;
+  }
+
+  function threatsApi() {
+    return (window.__chessio && window.__chessio.threats) || null;
+  }
+
+  function suggestionsApi() {
+    return (window.__chessio && window.__chessio.suggestions) || null;
+  }
+
+  function blindApi() {
+    return (window.__chessio && window.__chessio.blind) || null;
+  }
+
+  function puzzlesApi() {
+    return (window.__chessio && window.__chessio.puzzles) || null;
+  }
+
+  function analysisApi() {
+    return (window.__chessio && window.__chessio.analysis) || null;
+  }
+
+  function coachApi() {
+    return (window.__chessio && window.__chessio.coach) || null;
+  }
+
+  function getEvalCache() {
+    if (!evalCacheInstance && analysisApi()) {
+      evalCacheInstance = analysisApi().createEvalCache(128);
+    }
+    return evalCacheInstance;
+  }
+
+  function getCoachCache() {
+    if (!coachCacheInstance && coachApi()) {
+      coachCacheInstance = coachApi().createExplanationCache(96);
+    }
+    return coachCacheInstance;
+  }
+
+  function resetCoachTransientState() {
+    coachGenerationId++;
+    coachQuestionState = null;
+    coachLastAnswer = null;
+    coachSelectedChoiceUci = null;
+    coachCompareIdxA = 0;
+    coachCompareIdxB = 1;
+  }
+
   function getSettings() {
     return storageApi ? storageApi.get() : {
       layoutMode: 'full',
       dock: 'top-right',
       position: { x: null, y: null },
       width: 336,
+      height: null,
+      panelDensity: 'comfortable',
       minimized: false,
       visible: true,
       pinned: false,
       theme: 'smoked-obsidian',
+      accentColor: 'emerald',
       opacity: 0.86,
       blur: 20,
+      boardTheme: 'auto',
+      boardShowCoords: true,
+      showArrows: true,
+      arrowStyle: 'classic',
+      arrowOpacity: 0.94,
       elo: 3600,
       depth: 18,
       multiPV: 3,
       hashMB: 16,
       autoAnalysis: true,
       myMovesOnly: true,
+      engineMode: 'engine',
+      humanSkill: 'intermediate',
+      humanCustomRating: 1200,
+      humanStyle: 'balanced',
+      suggestionMode: false,
+      showExplanations: true,
+      suggestionQuizMode: false,
+      threatDetection: false,
+      threatOverlays: { checksAndMates: true, hanging: true, tactics: true, attacked: true },
+      blindMode: false,
+      blindPreset: 'hide_all',
+      blindHideCoords: false,
+      blindHideArrows: false,
+      puzzleMode: false,
+      puzzleDifficulty: 'all',
+      puzzleTheme: 'all',
+      advancedAnalysis: false,
+      analysisDeepDepth: 22,
+      analysisShowGraph: true,
+      analysisShowInsights: true,
+      aiCoachEnabled: true,
+      learningLevel: 'intermediate',
+      coachModeEnabled: false,
+      explanationDetail: 'concise',
+      llmProviderEnabled: false,
+      externalAnalysisConsent: false,
+      puzzleStats: { solved: 0, failed: 0, streak: 0, bestStreak: 0, solvedIds: [], recent: [] },
       playerColor: 'auto',
       boardOrientation: 'auto',
       soundEnabled: false,
       soundVolume: 0.35,
+      soundScope: 'all',
       notificationsEnabled: true,
       shortcuts: {
         togglePanel: 'Ctrl+Shift+A',
@@ -1196,6 +1884,9 @@
         pinPanel: 'Alt+P',
         analyzeNow: 'Alt+A',
         stopAnalysis: 'Alt+S',
+        toggleSuggest: 'Alt+Q',
+        toggleThreats: 'Alt+T',
+        toggleAnalysis: 'Alt+G',
       },
     };
   }
@@ -1207,27 +1898,62 @@
     return getSettings();
   }
 
+  function applyResponsiveBands(container, widthPx, heightPx) {
+    if (!container || !container.dataset) return;
+    const vw = (typeof window !== 'undefined' && window.innerWidth) || 1280;
+    const vh = (typeof window !== 'undefined' && window.innerHeight) || 800;
+    const effW = widthPx || 336;
+    const effH = heightPx || null;
+    container.dataset.widthBand = effW <= 305 ? 'narrow' : (effW >= 450 ? 'wide' : 'normal');
+    container.dataset.heightBand = ((effH && effH <= 400) || vh <= 520)
+      ? 'short'
+      : ((effH && effH >= 600) ? 'tall' : 'normal');
+    container.dataset.hasHeight = effH ? 'true' : 'false';
+    void vw;
+  }
+
   function clampHostToViewport(host, container) {
     if (!host) return;
     const margin = 8;
-    const maxW = Math.max(280, window.innerWidth - margin * 2);
-    if (container) {
-      const currentW = parseInt(getComputedStyle(container).getPropertyValue('--ca-panel-width'), 10) || 336;
-      if (currentW > maxW) {
-        container.style.setProperty('--ca-panel-width', `${maxW}px`);
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    const maxW = Math.max(280, vw - margin * 2);
+    const maxH = Math.max(260, vh - margin * 2);
+    const settings = getSettings();
+
+    if (container && container.style) {
+      const compW = typeof getComputedStyle === 'function'
+        ? parseInt(getComputedStyle(container).getPropertyValue('--ca-panel-width'), 10)
+        : 0;
+      const rawW = compW || settings.width || 336;
+      const clampedW = Math.min(rawW, maxW);
+      if (rawW > maxW) {
+        container.style.setProperty('--ca-panel-width', `${clampedW}px`);
       }
+
+      const compH = typeof getComputedStyle === 'function'
+        ? parseInt(getComputedStyle(container).getPropertyValue('--ca-panel-height'), 10)
+        : 0;
+      const rawH = (!Number.isNaN(compH) && compH > 0) ? compH : settings.height;
+      let clampedH = null;
+      if (typeof rawH === 'number' && !Number.isNaN(rawH)) {
+        clampedH = Math.min(rawH, maxH);
+        if (rawH > maxH && !settings.minimized) {
+          container.style.setProperty('--ca-panel-height', `${clampedH}px`);
+        }
+      }
+      applyResponsiveBands(container, clampedW, clampedH);
     }
 
-    const rect = host.getBoundingClientRect();
+    const rect = host.getBoundingClientRect ? host.getBoundingClientRect() : { width: 0, height: 0 };
     if (rect.width === 0 || rect.height === 0) return;
 
-    const settings = getSettings();
     if (settings.dock !== 'free') return;
 
     let left = rect.left;
     let top = rect.top;
-    const maxLeft = Math.max(margin, window.innerWidth - rect.width - margin);
-    const maxTop = Math.max(margin, window.innerHeight - rect.height - margin);
+    const maxLeft = Math.max(margin, vw - rect.width - margin);
+    const maxTop = Math.max(margin, vh - rect.height - margin);
     left = Math.min(maxLeft, Math.max(margin, left));
     top = Math.min(maxTop, Math.max(margin, top));
 
@@ -1278,6 +2004,9 @@
     if (!shadowRoot || !container) return;
 
     container.dataset.theme = settings.theme || 'smoked-obsidian';
+    container.dataset.accent = settings.accentColor || 'emerald';
+    container.dataset.boardTheme = settings.boardTheme || 'auto';
+    container.dataset.density = settings.panelDensity || 'comfortable';
     container.style.setProperty('--ca-opacity', String(settings.opacity));
     container.style.setProperty('--ca-blur', `${settings.blur}px`);
     if (host) {
@@ -1290,21 +2019,47 @@
     }
 
     const maxW = Math.max(280, window.innerWidth - 16);
+    const maxH = Math.max(260, window.innerHeight - 16);
     const safeWidth = Math.min(settings.width || 336, maxW);
-    container.style.setProperty('--ca-panel-width', `${safeWidth}px`);
+    const safeHeight = (!settings.minimized && typeof settings.height === 'number' && !Number.isNaN(settings.height))
+      ? Math.max(260, Math.min(settings.height, maxH))
+      : null;
 
+    container.style.setProperty('--ca-panel-width', `${safeWidth}px`);
+    container.style.setProperty('--ca-panel-height', safeHeight ? `${safeHeight}px` : 'auto');
+    applyResponsiveBands(container, safeWidth, safeHeight);
+
+    const isAnalysisWs = !!settings.advancedAnalysis && !settings.puzzleMode;
+    container.classList.toggle('ca-workspace-analysis', isAnalysisWs);
     container.classList.toggle('ca-compact', settings.layoutMode === 'compact');
     container.classList.toggle('ca-pinned', !!settings.pinned);
     container.classList.toggle('ca-minimized', !!settings.minimized);
 
+    const wsLiveBtn = shadowRoot.getElementById('ca-ws-live-btn');
+    const wsAnBtn = shadowRoot.getElementById('ca-ws-analysis-btn');
+    if (wsLiveBtn) wsLiveBtn.classList.toggle('ca-active', !isAnalysisWs);
+    if (wsAnBtn) wsAnBtn.classList.toggle('ca-active', isAnalysisWs);
+
+    const wsBar = shadowRoot.getElementById('ca-workspace-bar');
+    const mainScroll = shadowRoot.getElementById('ca-main-scroll');
     const toolbar = shadowRoot.getElementById('ca-toolbar');
     const body = shadowRoot.getElementById('ca-body');
     const footer = shadowRoot.getElementById('ca-footer');
+    const statusEl = shadowRoot.getElementById('ca-status');
     const drawer = shadowRoot.getElementById('ca-settings-drawer');
+    if (wsBar) wsBar.style.display = settings.minimized ? 'none' : '';
+    if (mainScroll) mainScroll.style.display = settings.minimized ? 'none' : '';
     if (toolbar) toolbar.style.display = settings.minimized ? 'none' : '';
     if (body) body.style.display = settings.minimized ? 'none' : '';
     if (footer) footer.style.display = settings.minimized ? 'none' : '';
-    if (drawer && settings.minimized) drawer.classList.remove('ca-open');
+    if (statusEl) statusEl.style.display = settings.minimized ? 'none' : '';
+    if (drawer) {
+      if (settings.minimized) drawer.classList.remove('ca-open');
+      const drawerOpen = drawer.classList.contains('ca-open') && !settings.minimized;
+      container.classList.toggle('ca-drawer-open', drawerOpen);
+      const settingsBtnEl = shadowRoot.getElementById('ca-settings-btn');
+      if (settingsBtnEl) settingsBtnEl.classList.toggle('ca-btn-active', drawerOpen);
+    }
 
     const minBtn = shadowRoot.getElementById('ca-minimize-btn');
     if (minBtn) {
@@ -1484,6 +2239,34 @@
     header.appendChild(headerTitle);
     header.appendChild(headerControls);
 
+    // ── Workspace Bar (Prominent Live Engine <-> Analysis Switcher) ────────
+    const workspaceBar = document.createElement('div');
+    workspaceBar.className = 'ca-workspace-bar';
+    workspaceBar.id = 'ca-workspace-bar';
+
+    const wsLiveBtn = document.createElement('button');
+    wsLiveBtn.type = 'button';
+    wsLiveBtn.className = 'ca-ws-tab ca-active';
+    wsLiveBtn.id = 'ca-ws-live-btn';
+    wsLiveBtn.dataset.workspaceTab = 'live';
+    wsLiveBtn.textContent = 'Live Engine';
+
+    const wsAnalysisBtn = document.createElement('button');
+    wsAnalysisBtn.type = 'button';
+    wsAnalysisBtn.className = 'ca-ws-tab';
+    wsAnalysisBtn.id = 'ca-ws-analysis-btn';
+    wsAnalysisBtn.dataset.workspaceTab = 'analysis';
+    const wsAnLabel = document.createElement('span');
+    wsAnLabel.textContent = 'Analysis';
+    const wsAnBadge = document.createElement('span');
+    wsAnBadge.className = 'ca-ws-badge ca-hidden';
+    wsAnBadge.id = 'ca-ws-analysis-badge';
+    wsAnalysisBtn.appendChild(wsAnLabel);
+    wsAnalysisBtn.appendChild(wsAnBadge);
+
+    workspaceBar.appendChild(wsLiveBtn);
+    workspaceBar.appendChild(wsAnalysisBtn);
+
     // ── Secondary Analysis Control Strip ──────────────────────────────────
     const toolbar = document.createElement('div');
     toolbar.className = 'ca-toolbar';
@@ -1582,8 +2365,71 @@
     toolbarRight.appendChild(colorSwitch);
     toolbarRight.appendChild(myMovesBtn);
 
+    const assistBar = document.createElement('div');
+    assistBar.className = 'ca-assist-bar';
+    assistBar.id = 'ca-assist-bar';
+
+    const assistLeft = document.createElement('div');
+    assistLeft.className = 'ca-toolbar-group';
+
+    const suggestToggleBtn = document.createElement('button');
+    suggestToggleBtn.type = 'button';
+    suggestToggleBtn.className = 'ca-assist-pill';
+    suggestToggleBtn.id = 'ca-suggest-toggle-btn';
+    suggestToggleBtn.title = 'Toggle Suggestion Mode (explore candidate moves & explanations)';
+    suggestToggleBtn.textContent = 'Suggest';
+
+    const threatsToggleBtn = document.createElement('button');
+    threatsToggleBtn.type = 'button';
+    threatsToggleBtn.className = 'ca-assist-pill';
+    threatsToggleBtn.id = 'ca-threats-toggle-btn';
+    threatsToggleBtn.title = 'Toggle Threat Detection (highlight hanging, attacked, and tactical squares)';
+    const threatsBtnLabel = document.createElement('span');
+    threatsBtnLabel.textContent = 'Threats';
+    const threatsCountBadge = document.createElement('span');
+    threatsCountBadge.className = 'ca-assist-count ca-hidden';
+    threatsCountBadge.id = 'ca-threats-count';
+    threatsCountBadge.textContent = '0';
+    threatsToggleBtn.appendChild(threatsBtnLabel);
+    threatsToggleBtn.appendChild(threatsCountBadge);
+
+    const analysisToggleBtn = document.createElement('button');
+    analysisToggleBtn.type = 'button';
+    analysisToggleBtn.className = 'ca-assist-pill';
+    analysisToggleBtn.id = 'ca-analysis-toggle-btn';
+    analysisToggleBtn.title = 'Toggle Advanced Analysis (Graph, Move History, Variations, Opening/Endgame, PGN/FEN)';
+    analysisToggleBtn.textContent = 'Analysis';
+
+    assistLeft.appendChild(suggestToggleBtn);
+    assistLeft.appendChild(threatsToggleBtn);
+    assistLeft.appendChild(analysisToggleBtn);
+
+    const assistRight = document.createElement('div');
+    assistRight.className = 'ca-toolbar-group';
+
+    const blindToggleBtn = document.createElement('button');
+    blindToggleBtn.type = 'button';
+    blindToggleBtn.className = 'ca-assist-pill';
+    blindToggleBtn.id = 'ca-blind-toggle-btn';
+    blindToggleBtn.title = 'Toggle Blind Mode (mask pieces & run visualization/coordinate drills)';
+    blindToggleBtn.textContent = 'Blind';
+
+    const puzzleToggleBtn = document.createElement('button');
+    puzzleToggleBtn.type = 'button';
+    puzzleToggleBtn.className = 'ca-assist-pill';
+    puzzleToggleBtn.id = 'ca-puzzle-toggle-btn';
+    puzzleToggleBtn.title = 'Toggle Puzzle & Tactical Training Mode';
+    puzzleToggleBtn.textContent = 'Puzzles';
+
+    assistRight.appendChild(blindToggleBtn);
+    assistRight.appendChild(puzzleToggleBtn);
+
+    assistBar.appendChild(assistLeft);
+    assistBar.appendChild(assistRight);
+
     toolbar.appendChild(toolbarLeft);
     toolbar.appendChild(toolbarRight);
+    toolbar.appendChild(assistBar);
 
     // ── Body (Mini-Board + Eval Bar) ──────────────────────────────────────
     const body = document.createElement('div');
@@ -1655,6 +2501,7 @@
     bestInfo.className = 'ca-best-move-info';
     const bestLabel = document.createElement('span');
     bestLabel.className = 'ca-best-label';
+    bestLabel.id = 'ca-best-label';
     bestLabel.textContent = 'Best Move';
     const bestValue = document.createElement('span');
     bestValue.className = 'ca-best-move-value';
@@ -1700,8 +2547,12 @@
     pvInitMsg.textContent = 'Waiting for position...';
     pvLinesEl.appendChild(pvInitMsg);
 
+    const gameOverBanner = document.createElement('div');
+    gameOverBanner.className = 'ca-gameover-banner ca-hidden';
+    gameOverBanner.id = 'ca-gameover-banner';
+
     const statusBar = document.createElement('div');
-    statusBar.className = 'ca-status';
+    statusBar.className = 'ca-status ca-status-bar-shell';
     statusBar.id = 'ca-status';
     const statusDot = document.createElement('span');
     statusDot.className = 'ca-status-dot';
@@ -1711,9 +2562,34 @@
     statusBar.appendChild(statusDot);
     statusBar.appendChild(statusText);
 
+    const suggestPanel = document.createElement('div');
+    suggestPanel.className = 'ca-suggest-panel ca-hidden';
+    suggestPanel.id = 'ca-suggest-panel';
+
+    const threatPanel = document.createElement('div');
+    threatPanel.className = 'ca-threat-panel ca-hidden';
+    threatPanel.id = 'ca-threat-panel';
+
+    const analysisPanel = document.createElement('div');
+    analysisPanel.className = 'ca-analysis-panel ca-hidden';
+    analysisPanel.id = 'ca-analysis-panel';
+
+    const blindPanel = document.createElement('div');
+    blindPanel.className = 'ca-blind-panel ca-hidden';
+    blindPanel.id = 'ca-blind-panel';
+
+    const puzzlePanel = document.createElement('div');
+    puzzlePanel.className = 'ca-puzzle-panel ca-hidden';
+    puzzlePanel.id = 'ca-puzzle-panel';
+
+    footer.appendChild(gameOverBanner);
     footer.appendChild(bestCard);
     footer.appendChild(pvLinesEl);
-    footer.appendChild(statusBar);
+    footer.appendChild(suggestPanel);
+    footer.appendChild(threatPanel);
+    footer.appendChild(analysisPanel);
+    footer.appendChild(blindPanel);
+    footer.appendChild(puzzlePanel);
 
     const settingsDrawer = buildSettingsDrawer();
 
@@ -1721,18 +2597,40 @@
     toastEl.className = 'ca-toast';
     toastEl.id = 'ca-toast';
 
+    const mainScroll = document.createElement('div');
+    mainScroll.className = 'ca-main-scroll';
+    mainScroll.id = 'ca-main-scroll';
+
+    const mainGrid = document.createElement('div');
+    mainGrid.className = 'ca-main-grid';
+    mainGrid.id = 'ca-main-grid';
+    mainGrid.appendChild(body);
+    mainGrid.appendChild(footer);
+
+    mainScroll.appendChild(settingsDrawer);
+    mainScroll.appendChild(toolbar);
+    mainScroll.appendChild(mainGrid);
+
     const resizeHandle = document.createElement('div');
     resizeHandle.className = 'ca-resize-handle';
     resizeHandle.id = 'ca-resize-handle';
-    resizeHandle.title = 'Drag to resize panel';
+    resizeHandle.dataset.resizeDir = 'se';
+    resizeHandle.title = 'Drag corner to resize width & height';
 
     // ── Assemble ──────────────────────────────────────────────────────────
     container.appendChild(header);
-    container.appendChild(toolbar);
-    container.appendChild(settingsDrawer);
-    container.appendChild(body);
-    container.appendChild(footer);
+    container.appendChild(workspaceBar);
+    container.appendChild(mainScroll);
+    container.appendChild(statusBar);
     container.appendChild(toastEl);
+
+    for (const dir of ['n', 's', 'w', 'e', 'nw', 'ne', 'sw']) {
+      const edge = document.createElement('div');
+      edge.className = `ca-resize-edge ca-resize-edge-${dir}`;
+      edge.dataset.resizeDir = dir;
+      edge.title = 'Drag to resize panel';
+      container.appendChild(edge);
+    }
     container.appendChild(resizeHandle);
     shadowRoot.appendChild(container);
 
@@ -1753,6 +2651,9 @@
 
     // ── Wire up event listeners ───────────────────────────────────────────
     setupUIEventListeners(shadowRoot, container);
+    if (initialSettings.blindMode) refreshBlindModeView(shadowRoot);
+    if (initialSettings.puzzleMode) startOrRefreshPuzzleMode(shadowRoot, false);
+    if (initialSettings.advancedAnalysis && !initialSettings.puzzleMode) refreshAnalysisPanel(shadowRoot);
 
     // ── Expose UI API for content script ──────────────────────────────────
     window.__chessAssistantUI = {
@@ -1792,6 +2693,21 @@
     const boardEl = shadowRoot.getElementById('ca-board');
     if (!boardEl) return;
 
+    const settings = getSettings();
+    const bApi = blindApi();
+    const resolvedPlayer = detectPlayerColor();
+    const isPeeking = blindPeekUntil > Date.now();
+    const hideBlindCoords = !!(bApi && settings.blindMode && settings.blindHideCoords && !isPeeking);
+    boardEl.classList.toggle('ca-blind-hide-coords', hideBlindCoords);
+    boardEl.classList.toggle('ca-board-hide-coords', settings.boardShowCoords === false);
+
+    const interactive = !!(
+      (settings.puzzleMode && puzzleSession && puzzleSession.status !== 'solved') ||
+      (settings.blindMode && blindDrill && blindDrill.subKind !== 'identify_square') ||
+      (settings.advancedAnalysis && !settings.puzzleMode)
+    );
+    boardEl.classList.toggle('ca-board-interactive', interactive);
+
     // Parse FEN position part (before the space)
     const positionPart = fen.split(' ')[0];
     const ranks = positionPart.split('/');
@@ -1827,13 +2743,19 @@
         const square = squares[squareIdx];
         if (!square) continue;
 
+        const sqName = String.fromCharCode(97 + col) + String(8 - row);
+        square.dataset.sq = sqName;
+
         const piece = rankData[col] || null;
-        square.textContent = piece ? (PIECE_UNICODE[piece] || '') : '';
+        const hidePiece = !!(piece && bApi && settings.blindMode && !isPeeking && bApi.shouldHidePiece(piece, settings, resolvedPlayer));
+        square.textContent = (piece && !hidePiece) ? (PIECE_UNICODE[piece] || '') : '';
         square.className = `ca-square ${
           (displayRow + displayCol) % 2 === 0 ? 'ca-light' : 'ca-dark'
         }`;
-        if (piece) {
+        if (piece && !hidePiece) {
           square.classList.add(piece === piece.toUpperCase() ? 'ca-white-piece' : 'ca-black-piece');
+        } else if (hidePiece) {
+          square.classList.add('ca-blind-masked');
         }
 
         // Edge coordinate labels (updated automatically when flipped)
@@ -1849,6 +2771,8 @@
         }
       }
     }
+
+    applyBoardHighlights(shadowRoot);
   }
 
   /**
@@ -1866,8 +2790,16 @@
     let percentage, displayText;
 
     if (score.type === 'mate') {
-      // Mate score — snap to the extreme
-      if (score.value > 0) {
+      // Mate score — snap to the extreme (preserving winner on mate 0)
+      if (score.value === 0) {
+        if (score.winner === 'black') {
+          percentage = 0;
+          displayText = '#';
+        } else {
+          percentage = 100;
+          displayText = '#';
+        }
+      } else if (score.value > 0) {
         percentage = 100;
         displayText = `M${score.value}`;
       } else {
@@ -1902,6 +2834,26 @@
     }
   }
 
+  function getArrowPalette(settings) {
+    const accentHex = {
+      emerald: '#4ade80',
+      sky: '#38bdf8',
+      silver: '#e2e8f0',
+      amber: '#fbbf24',
+      violet: '#c084fc',
+      rose: '#fb7185',
+    };
+    const style = (settings && settings.arrowStyle) || 'classic';
+    if (style === 'monochrome') {
+      return ['#f8fafc', '#cbd5e1', '#94a3b8', '#64748b', '#475569'];
+    }
+    if (style === 'accent') {
+      const main = accentHex[(settings && settings.accentColor) || 'emerald'] || '#4ade80';
+      return [main, '#e2e8f0', '#94a3b8', '#64748b', '#475569'];
+    }
+    return ['#4ade80', '#eab308', '#fb923c', '#60a5fa', '#c084fc'];
+  }
+
   function updateArrows(shadowRoot, lines, playerColor) {
     const svg = shadowRoot.getElementById('ca-arrows');
     if (!svg) return;
@@ -1909,18 +2861,26 @@
     // Clear all existing arrows
     svg.replaceChildren();
 
+    const settings = getSettings();
+    if (settings.showArrows === false) return;
+    if (settings.blindMode && settings.blindHideArrows && !(blindPeekUntil > Date.now())) {
+      return;
+    }
+
     if (!lines || lines.length === 0) return;
 
     const squareSize = 280 / 8; // 35px per square
     const isFlipped  = playerColor === 'black';
+    const palette = getArrowPalette(settings);
+    const baseOp = typeof settings.arrowOpacity === 'number' ? settings.arrowOpacity : 0.94;
 
-    // Arrow visual styles for up to 5 MultiPV lines (smoked-glass palette)
+    // Arrow visual styles for up to 5 MultiPV lines
     const arrowStyles = [
-      { color: '#4ade80', shaft: 5.5, headSize: 13, opacity: 0.94 }, // #1 best
-      { color: '#eab308', shaft: 3.5, headSize: 10, opacity: 0.80 }, // #2
-      { color: '#fb923c', shaft: 2.5, headSize:  8, opacity: 0.65 }, // #3
-      { color: '#60a5fa', shaft: 2.2, headSize:  7, opacity: 0.55 }, // #4
-      { color: '#c084fc', shaft: 2.0, headSize: 6.5, opacity: 0.50 }, // #5
+      { color: palette[0], shaft: 5.5, headSize: 13, opacity: baseOp },
+      { color: palette[1], shaft: 3.5, headSize: 10, opacity: Number((baseOp * 0.85).toFixed(2)) },
+      { color: palette[2], shaft: 2.5, headSize:  8, opacity: Number((baseOp * 0.70).toFixed(2)) },
+      { color: palette[3], shaft: 2.2, headSize:  7, opacity: Number((baseOp * 0.58).toFixed(2)) },
+      { color: palette[4], shaft: 2.0, headSize: 6.5, opacity: Number((baseOp * 0.52).toFixed(2)) },
     ];
 
     /**
@@ -2077,6 +3037,62 @@
     pvContainer.appendChild(msgEl);
   }
 
+  function showTerminalAnalysisCard(shadowRoot, completion) {
+    const pvContainer = shadowRoot.getElementById('ca-pv-lines');
+    if (!pvContainer) return;
+    pvContainer.textContent = '';
+
+    const card = document.createElement('div');
+    card.className = 'ca-terminal-card';
+    card.id = 'ca-terminal-card';
+
+    const msg = document.createElement('div');
+    if (gameMoves.length > 0) {
+      msg.textContent = `${completion.label || 'Game Over'}. Terminal position — step backward or scan to analyze earlier moves (${gameMoves.length} plies captured).`;
+    } else {
+      msg.textContent = `${completion.label || 'Game Over'}. Host move history could not be automatically extracted; paste PGN to analyze move-by-move.`;
+    }
+    card.appendChild(msg);
+
+    const actions = document.createElement('div');
+    actions.className = 'ca-training-actions';
+
+    if (gameMoves.length > 0) {
+      const prevBtn = document.createElement('button');
+      prevBtn.type = 'button';
+      prevBtn.className = 'ca-mini-action ca-active';
+      prevBtn.dataset.termAction = 'prev-move';
+      prevBtn.textContent = '◀ Prev Move';
+      actions.appendChild(prevBtn);
+
+      if (!getSettings().advancedAnalysis) {
+        const revBtn = document.createElement('button');
+        revBtn.type = 'button';
+        revBtn.className = 'ca-mini-action';
+        revBtn.dataset.termAction = 'open-analysis';
+        revBtn.textContent = 'Open Analysis';
+        actions.appendChild(revBtn);
+      }
+
+      const scanBtn = document.createElement('button');
+      scanBtn.type = 'button';
+      scanBtn.className = 'ca-mini-action';
+      scanBtn.dataset.termAction = 'scan-game';
+      scanBtn.textContent = gameScanActive ? `Scanning (${gameScanQueue.length})…` : 'Scan Game';
+      actions.appendChild(scanBtn);
+    } else {
+      const impBtn = document.createElement('button');
+      impBtn.type = 'button';
+      impBtn.className = 'ca-mini-action ca-active';
+      impBtn.dataset.termAction = 'import-pgn';
+      impBtn.textContent = 'Import PGN / FEN';
+      actions.appendChild(impBtn);
+    }
+
+    card.appendChild(actions);
+    pvContainer.appendChild(card);
+  }
+
   /**
    * Update the PV lines display in the footer.
    */
@@ -2092,10 +3108,27 @@
     const pvContainer = shadowRoot.getElementById('ca-pv-lines');
     if (!pvContainer) return;
 
-    const rankColors = ['#4ade80', '#eab308', '#fb923c', '#60a5fa', '#c084fc'];
+    const settings = getSettings();
+    const rankColors = getArrowPalette(settings);
     const api = chessApi();
+    const isSuggest = !!settings.suggestionMode && currentSuggestions && Array.isArray(currentSuggestions.candidates);
+    const quizLocked = isSuggest && !!settings.suggestionQuizMode && !currentQuizState.revealed;
 
     pvContainer.textContent = '';
+
+    if (quizLocked) {
+      setBestMoveSummary(shadowRoot, {
+        evalText: '?',
+        moveText: 'Quiz: Pick Best',
+        depthText: lines?.[0]?.depth != null ? `D${lines[0].depth}` : `D${analysisDepth}`,
+        tone: 'neutral',
+      });
+      const qMsg = document.createElement('div');
+      qMsg.className = 'ca-pv-line ca-pv-loading';
+      qMsg.textContent = 'Quiz active — pick the strongest candidate below';
+      pvContainer.appendChild(qMsg);
+      return;
+    }
 
     if (lines && lines.length > 0) {
       const top = lines[0];
@@ -2116,6 +3149,11 @@
       const line = lines[i];
       const pvEl = document.createElement('div');
       pvEl.className = 'ca-pv-line';
+      if (isSuggest) {
+        pvEl.classList.add('ca-pv-selectable');
+        pvEl.dataset.candidateIdx = String(i);
+        if (i === selectedSuggestionIdx) pvEl.classList.add('ca-pv-selected');
+      }
 
       const scoreMeta = formatScoreMeta(line.score);
       let scoreClass = 'ca-pv-score';
@@ -2141,8 +3179,1991 @@
       pvEl.appendChild(rankSpan);
       pvEl.appendChild(scoreSpan);
       pvEl.appendChild(movesSpan);
+
+      if (isSuggest && currentSuggestions.candidates[i]) {
+        const cand = currentSuggestions.candidates[i];
+        const tag = document.createElement('span');
+        tag.className = 'ca-pv-tag';
+        if (cand.tone === 'best') tag.classList.add('ca-tag-best');
+        else if (cand.tone === 'warn') tag.classList.add('ca-tag-warn');
+        else if (cand.tone === 'blunder') tag.classList.add('ca-tag-blunder');
+        tag.textContent = cand.tag;
+        pvEl.appendChild(tag);
+      }
+
       pvContainer.appendChild(pvEl);
     }
+  }
+
+  // ===========================================================================
+  // MILESTONE 5 — Suggestion Mode & Threat Detection Rendering
+  // ===========================================================================
+
+  function getVisibleThreats(report, settings) {
+    if (!report || !Array.isArray(report.threats)) return [];
+    const ov = (settings && settings.threatOverlays) || {
+      checksAndMates: true,
+      hanging: true,
+      tactics: true,
+      attacked: true,
+    };
+    return report.threats.filter((t) => {
+      if (!t || t.validated === false) return false;
+      if (t.type === 'check' || t.type === 'checkmate' || t.type === 'mate_threat') {
+        return ov.checksAndMates !== false;
+      }
+      if (t.type === 'hanging_piece') {
+        return ov.hanging !== false;
+      }
+      if (t.type === 'attacked_piece') {
+        return ov.attacked !== false;
+      }
+      return ov.tactics !== false;
+    });
+  }
+
+  function applyBoardHighlights(shadowRoot) {
+    const boardEl = shadowRoot ? shadowRoot.getElementById('ca-board') : null;
+    if (!boardEl) return;
+
+    const settings = getSettings();
+    const squares = boardEl.querySelectorAll('.ca-square');
+    squares.forEach((sqEl) => {
+      sqEl.classList.remove(
+        'ca-sq-cand-from',
+        'ca-sq-cand-to',
+        'ca-sq-threat-critical',
+        'ca-sq-threat-high',
+        'ca-sq-threat-medium',
+        'ca-sq-threat-low',
+        'ca-sq-puzzle-selected',
+        'ca-sq-var-selected',
+        'ca-sq-blind-correct',
+        'ca-sq-blind-miss'
+      );
+      sqEl.title = '';
+      const oldPip = sqEl.querySelector('.ca-threat-pip');
+      if (oldPip) oldPip.remove();
+    });
+
+    // 1) Candidate highlight in Suggestion Mode
+    const quizLocked = !!settings.suggestionQuizMode && !currentQuizState.revealed;
+    if (settings.suggestionMode && !quizLocked && currentSuggestions && currentSuggestions.candidates.length > 0) {
+      const idx = Math.min(selectedSuggestionIdx, currentSuggestions.candidates.length - 1);
+      const uci = currentSuggestions.candidates[idx]?.uci;
+      if (uci && uci.length >= 4) {
+        const fromSq = uci.slice(0, 2);
+        const toSq = uci.slice(2, 4);
+        const fromEl = boardEl.querySelector(`[data-sq="${fromSq}"]`);
+        const toEl = boardEl.querySelector(`[data-sq="${toSq}"]`);
+        if (fromEl) fromEl.classList.add('ca-sq-cand-from');
+        if (toEl) toEl.classList.add('ca-sq-cand-to');
+      }
+    }
+
+    // 2) Threat Detection square highlights & tooltips
+    if (settings.threatDetection && currentThreatReport && currentThreatReport.valid) {
+      const sevOrder = { critical: 4, high: 3, medium: 2, low: 1 };
+      const visibleThreats = getVisibleThreats(currentThreatReport, settings);
+      const perSquare = {};
+
+      const markSq = (sqName, t) => {
+        if (!sqName) return;
+        const prev = perSquare[sqName];
+        if (!prev || (sevOrder[t.severity] || 0) > (sevOrder[prev.severity] || 0)) {
+          perSquare[sqName] = t;
+        }
+      };
+
+      for (const t of visibleThreats) {
+        if (t.id === selectedThreatId && Array.isArray(t.squares)) {
+          for (const s of t.squares) markSq(s, t);
+        } else {
+          markSq(t.targetSquare, t);
+          if (t.type === 'fork' || t.type === 'pin' || t.type === 'skewer' || t.type === 'discovered_attack') {
+            if (Array.isArray(t.squares)) {
+              for (const s of t.squares) markSq(s, t);
+            }
+          }
+        }
+      }
+
+      for (const sqName of Object.keys(perSquare)) {
+        const t = perSquare[sqName];
+        const sqEl = boardEl.querySelector(`[data-sq="${sqName}"]`);
+        if (!sqEl) continue;
+        sqEl.classList.add(`ca-sq-threat-${t.severity || 'medium'}`);
+        sqEl.title = `${t.categoryLabel}: ${t.explanation}`;
+        const pip = document.createElement('span');
+        pip.className = `ca-threat-pip ca-sev-${t.severity || 'medium'}`;
+        sqEl.appendChild(pip);
+      }
+    }
+
+    // 3) Milestone 6 & 7: Puzzle / Variation source square selection & Blind Drill highlight
+    if (settings.puzzleMode && puzzleSelectedSq) {
+      const pEl = boardEl.querySelector(`[data-sq="${puzzleSelectedSq}"]`);
+      if (pEl) pEl.classList.add('ca-sq-puzzle-selected');
+    } else if (settings.advancedAnalysis && varSelectedSq) {
+      const vEl = boardEl.querySelector(`[data-sq="${varSelectedSq}"]`);
+      if (vEl) vEl.classList.add('ca-sq-var-selected');
+    }
+    if (settings.blindMode && blindLastResult) {
+      if (blindLastResult.targetSq) {
+        const tEl = boardEl.querySelector(`[data-sq="${blindLastResult.targetSq}"]`);
+        if (tEl) tEl.classList.add('ca-sq-blind-correct');
+      }
+      if (!blindLastResult.correct && blindLastResult.clickedSq) {
+        const mEl = boardEl.querySelector(`[data-sq="${blindLastResult.clickedSq}"]`);
+        if (mEl) mEl.classList.add('ca-sq-blind-miss');
+      }
+    }
+  }
+
+  function refreshThreatDetection(shadowRoot, fen = (lastFEN || lastAnalyzedFEN)) {
+    if (!shadowRoot) return;
+    const settings = getSettings();
+    const panel = shadowRoot.getElementById('ca-threat-panel');
+    const countEl = shadowRoot.getElementById('ca-threats-count');
+    const tApi = threatsApi();
+
+    if (!settings.threatDetection || !tApi || !fen) {
+      currentThreatReport = null;
+      selectedThreatId = null;
+      if (panel) {
+        panel.classList.add('ca-hidden');
+        panel.textContent = '';
+      }
+      if (countEl) countEl.classList.add('ca-hidden');
+      applyBoardHighlights(shadowRoot);
+      return;
+    }
+
+    currentThreatReport = tApi.analyzePosition(fen);
+    const visibleThreats = getVisibleThreats(currentThreatReport, settings);
+
+    if (countEl) {
+      countEl.textContent = String(visibleThreats.length);
+      countEl.classList.toggle('ca-hidden', visibleThreats.length === 0);
+    }
+
+    if (!panel) {
+      applyBoardHighlights(shadowRoot);
+      return;
+    }
+
+    panel.classList.remove('ca-hidden');
+    panel.textContent = '';
+
+    const sub = document.createElement('div');
+    sub.className = 'ca-panel-subhead';
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = currentThreatReport.inCheck ? 'Threat Radar (In Check)' : 'Threat Detection';
+
+    const countsWrap = document.createElement('div');
+    countsWrap.className = 'ca-threat-counts';
+    for (const [sev, label] of [
+      ['critical', 'C'],
+      ['high', 'H'],
+      ['medium', 'M'],
+      ['low', 'L'],
+    ]) {
+      const n = visibleThreats.filter((t) => t.severity === sev).length;
+      if (n > 0) {
+        const chip = document.createElement('span');
+        chip.className = `ca-sev-chip ca-sev-${sev}`;
+        chip.textContent = `${n}${label}`;
+        countsWrap.appendChild(chip);
+      }
+    }
+    sub.appendChild(titleSpan);
+    sub.appendChild(countsWrap);
+    panel.appendChild(sub);
+
+    const listEl = document.createElement('div');
+    listEl.className = 'ca-threat-list';
+
+    if (visibleThreats.length === 0) {
+      const emptyMsg = document.createElement('div');
+      emptyMsg.className = 'ca-explain-text';
+      emptyMsg.textContent = currentThreatReport.terminal
+        ? (currentThreatReport.checkmate ? 'Checkmate — game over.' : 'Stalemate — no legal moves.')
+        : 'No active threats matching current overlay filters.';
+      listEl.appendChild(emptyMsg);
+    } else {
+      for (const t of visibleThreats.slice(0, 6)) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ca-threat-item';
+        btn.dataset.threatId = t.id;
+        if (t.id === selectedThreatId) btn.classList.add('ca-selected');
+
+        const badge = document.createElement('span');
+        badge.className = `ca-sev-chip ca-sev-${t.severity}`;
+        badge.textContent = t.severity.slice(0, 4).toUpperCase();
+
+        const desc = document.createElement('span');
+        desc.className = 'ca-threat-desc';
+        desc.textContent = `${t.categoryLabel}: ${t.explanation}`;
+
+        btn.appendChild(badge);
+        btn.appendChild(desc);
+        listEl.appendChild(btn);
+      }
+    }
+
+    panel.appendChild(listEl);
+    applyBoardHighlights(shadowRoot);
+  }
+
+  function getArrowsLinesForView() {
+    const settings = getSettings();
+    if (!lastLines || lastLines.length === 0) return lastLines;
+    if (!settings.suggestionMode) return lastLines;
+    if (settings.suggestionQuizMode && !currentQuizState.revealed) return [];
+    if (!currentSuggestions || !currentSuggestions.candidates || currentSuggestions.candidates.length === 0) {
+      return lastLines;
+    }
+
+    const idx = Math.min(selectedSuggestionIdx, currentSuggestions.candidates.length - 1);
+    const chosen = currentSuggestions.candidates[idx];
+    if (!chosen || idx === 0) return lastLines;
+
+    // Emphasize user-selected alternative candidate + optional reply preview
+    const altLine = {
+      rank: 1,
+      score: chosen.score,
+      pv: chosen.pvUci,
+      depth: chosen.depth,
+    };
+    const best = currentSuggestions.candidates[0];
+    const bestLine = best ? { rank: 2, score: best.score, pv: best.pvUci, depth: best.depth } : null;
+    return bestLine && best.uci !== chosen.uci ? [altLine, bestLine] : [altLine];
+  }
+
+  function buildQuizOrder(fen, candidates) {
+    if (!candidates || candidates.length === 0) return [];
+    const pool = candidates.slice(0, Math.min(4, candidates.length)).map((c) => c.uci);
+    // Deterministic rotate/shuffle based on FEN characters so #1 isn't always first button
+    let seed = 0;
+    for (let i = 0; i < fen.length; i++) seed = (seed * 31 + fen.charCodeAt(i)) >>> 0;
+    for (let i = pool.length - 1; i > 0; i--) {
+      seed = (1664525 * seed + 1013904223) >>> 0;
+      const j = seed % (i + 1);
+      const tmp = pool[i];
+      pool[i] = pool[j];
+      pool[j] = tmp;
+    }
+    return pool;
+  }
+
+  function refreshSuggestionView(shadowRoot, fen = (lastFEN || lastAnalyzedFEN)) {
+    if (!shadowRoot) return;
+    const settings = getSettings();
+    const panel = shadowRoot.getElementById('ca-suggest-panel');
+    const sApi = suggestionsApi();
+
+    if (!settings.suggestionMode || !sApi || !fen) {
+      currentSuggestions = null;
+      if (panel) {
+        panel.classList.add('ca-hidden');
+        panel.textContent = '';
+      }
+      if (lastLines && lastLines.length > 0) {
+        updatePVLines(shadowRoot, lastLines, fen);
+        updateArrows(shadowRoot, lastLines, resolveBoardOrientation());
+      }
+      applyBoardHighlights(shadowRoot);
+      return;
+    }
+
+    const sourceLines = (settings.engineMode === 'human' && lastRawLines && lastRawLines.length > 0)
+      ? lastRawLines
+      : (lastRawLines || lastLines);
+
+    if (!sourceLines || sourceLines.length === 0) {
+      currentSuggestions = null;
+      if (panel) {
+        panel.classList.remove('ca-hidden');
+        panel.textContent = '';
+        const note = document.createElement('div');
+        note.className = 'ca-explain-text';
+        note.textContent = 'Suggestion Mode ready — run analysis to inspect candidate lines & explanations.';
+        panel.appendChild(note);
+      }
+      applyBoardHighlights(shadowRoot);
+      return;
+    }
+
+    currentSuggestions = sApi.buildSuggestions(fen, sourceLines, { maxCandidates: 5 });
+    if (!currentSuggestions || !currentSuggestions.valid || currentSuggestions.candidates.length === 0) {
+      if (panel) {
+        panel.classList.add('ca-hidden');
+        panel.textContent = '';
+      }
+      applyBoardHighlights(shadowRoot);
+      return;
+    }
+
+    if (selectedSuggestionIdx >= currentSuggestions.candidates.length) {
+      selectedSuggestionIdx = 0;
+    }
+
+    // Re-render PV lines using Suggestion metadata (or Quiz lock)
+    const displayLinesForPV = settings.engineMode === 'human'
+      ? currentSuggestions.candidates.map((c) => ({ rank: c.rank, score: c.score, pv: c.pvUci, depth: c.depth }))
+      : lastLines;
+    updatePVLines(shadowRoot, displayLinesForPV, fen);
+    updateArrows(shadowRoot, getArrowsLinesForView(), resolveBoardOrientation());
+
+    if (panel) {
+      panel.classList.remove('ca-hidden');
+      panel.textContent = '';
+
+      const sub = document.createElement('div');
+      sub.className = 'ca-panel-subhead';
+
+      const selectedCand = currentSuggestions.candidates[selectedSuggestionIdx];
+      const titleSpan = document.createElement('span');
+      const isQuizLocked = !!settings.suggestionQuizMode && !currentQuizState.revealed;
+      titleSpan.textContent = isQuizLocked
+        ? 'Practice · Find Best Move'
+        : `#${selectedCand.rank} ${selectedCand.san} (${selectedCand.evalText} · ${selectedCand.deltaText})`;
+
+      const quizBtn = document.createElement('button');
+      quizBtn.type = 'button';
+      quizBtn.className = `ca-mini-action${settings.suggestionQuizMode ? ' ca-active' : ''}`;
+      quizBtn.id = 'ca-quiz-toggle-btn';
+      quizBtn.textContent = settings.suggestionQuizMode ? 'Quiz: On' : 'Quiz';
+      quizBtn.title = 'Practice identifying the best candidate before revealing';
+
+      sub.appendChild(titleSpan);
+      sub.appendChild(quizBtn);
+      panel.appendChild(sub);
+
+      if (isQuizLocked) {
+        if (currentQuizState.shuffledUcis.length === 0) {
+          currentQuizState.shuffledUcis = buildQuizOrder(fen, currentSuggestions.candidates);
+        }
+        const optWrap = document.createElement('div');
+        optWrap.className = 'ca-quiz-options';
+        for (const uci of currentQuizState.shuffledUcis) {
+          const cand = currentSuggestions.candidates.find((c) => c.uci === uci);
+          if (!cand) continue;
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'ca-mini-action';
+          btn.dataset.quizGuessUci = cand.uci;
+          btn.textContent = cand.san;
+          optWrap.appendChild(btn);
+        }
+        const revBtn = document.createElement('button');
+        revBtn.type = 'button';
+        revBtn.className = 'ca-mini-action';
+        revBtn.id = 'ca-quiz-reveal-btn';
+        revBtn.textContent = 'Reveal';
+        optWrap.appendChild(revBtn);
+        panel.appendChild(optWrap);
+      } else {
+        if (currentQuizState.guessResult) {
+          const qBox = document.createElement('div');
+          qBox.className = 'ca-quiz-feedback';
+          qBox.textContent = `${currentQuizState.guessResult.verdict} ${currentQuizState.guessResult.feedback}`;
+          panel.appendChild(qBox);
+        }
+        if (settings.showExplanations !== false && selectedCand.explanation) {
+          const rText = document.createElement('div');
+          rText.className = 'ca-explain-text';
+          rText.textContent = selectedCand.explanation.reasons.join(' ') || selectedCand.explanation.summary;
+          panel.appendChild(rText);
+
+          if (selectedCand.explanation.weaknesses && selectedCand.explanation.weaknesses.length > 0) {
+            const wText = document.createElement('div');
+            wText.className = 'ca-explain-weakness';
+            wText.textContent = selectedCand.explanation.weaknesses.join(' ');
+            panel.appendChild(wText);
+          }
+        }
+      }
+    }
+
+    applyBoardHighlights(shadowRoot);
+  }
+
+  // ===========================================================================
+  // MILESTONE 6 — Blind Mode & Puzzle Training UI Rendering
+  // ===========================================================================
+
+  function puzzleBoardOrient() {
+    const orient = getSettings().boardOrientation || 'auto';
+    if (orient === 'white' || orient === 'black') return orient;
+    return puzzleSession ? puzzleSession.startTurn : resolveBoardOrientation();
+  }
+
+  function getActiveTrainingFen() {
+    if (getSettings().puzzleMode && puzzleSession) {
+      return puzzleSession.currentFen;
+    }
+    return getActiveAnalysisFEN() || lastFEN || lastAnalyzedFEN || (chessApi() ? chessApi().START_FEN : null);
+  }
+
+  function refreshBoardForCurrentContext(shadowRoot) {
+    if (!shadowRoot) return;
+    const settings = getSettings();
+    if (settings.puzzleMode && puzzleSession) {
+      updateMiniBoard(shadowRoot, puzzleSession.currentFen, puzzleBoardOrient());
+      updateArrows(shadowRoot, [], puzzleBoardOrient());
+    } else {
+      const f = getActiveAnalysisFEN() || lastFEN || lastAnalyzedFEN;
+      if (f) {
+        const orient = resolveBoardOrientation();
+        updateMiniBoard(shadowRoot, f, orient);
+        updateArrows(shadowRoot, getArrowsLinesForView() || [], orient);
+      }
+    }
+  }
+
+  function triggerBlindPeek(shadowRoot, durationMs = 2000) {
+    clearTimeout(blindPeekTimer);
+    blindPeekUntil = Date.now() + durationMs;
+    refreshBoardForCurrentContext(shadowRoot);
+    blindPeekTimer = setTimeout(() => {
+      blindPeekUntil = 0;
+      refreshBoardForCurrentContext(shadowRoot);
+    }, durationMs);
+  }
+
+  function startBlindDrill(shadowRoot, kind) {
+    const bApi = blindApi();
+    if (!bApi || !shadowRoot) return;
+    blindLastResult = null;
+    if (kind === 'coordinate') {
+      blindDrill = bApi.generateCoordinateDrill();
+    } else if (kind === 'recall') {
+      blindDrill = bApi.generateRecallDrill(getActiveTrainingFen());
+    } else if (kind === 'visualize') {
+      blindDrill = bApi.generateVisualizationDrill(getActiveTrainingFen(), 2);
+    } else {
+      blindDrill = null;
+    }
+    refreshBoardForCurrentContext(shadowRoot);
+    refreshBlindModeView(shadowRoot);
+  }
+
+  function refreshBlindModeView(shadowRoot) {
+    if (!shadowRoot) return;
+    const settings = getSettings();
+    const panel = shadowRoot.getElementById('ca-blind-panel');
+    const bApi = blindApi();
+
+    if (!settings.blindMode || !bApi) {
+      blindDrill = null;
+      blindLastResult = null;
+      if (panel) {
+        panel.classList.add('ca-hidden');
+        panel.textContent = '';
+      }
+      refreshBoardForCurrentContext(shadowRoot);
+      return;
+    }
+
+    if (!panel) {
+      refreshBoardForCurrentContext(shadowRoot);
+      return;
+    }
+
+    panel.classList.remove('ca-hidden');
+    panel.textContent = '';
+
+    const sub = document.createElement('div');
+    sub.className = 'ca-panel-subhead';
+    const titleSpan = document.createElement('span');
+    const pct = blindStats.total > 0 ? `${Math.round((blindStats.correct / blindStats.total) * 100)}%` : '—';
+    titleSpan.textContent = `Blindfold · ${blindStats.correct}/${blindStats.total} (${pct})`;
+
+    const rightBtns = document.createElement('div');
+    rightBtns.className = 'ca-training-actions';
+    const peekBtn = document.createElement('button');
+    peekBtn.type = 'button';
+    peekBtn.className = 'ca-mini-action';
+    peekBtn.id = 'ca-blind-peek-btn';
+    peekBtn.textContent = 'Peek 2s';
+    rightBtns.appendChild(peekBtn);
+    sub.appendChild(titleSpan);
+    sub.appendChild(rightBtns);
+    panel.appendChild(sub);
+
+    const drillBar = document.createElement('div');
+    drillBar.className = 'ca-training-actions';
+    for (const d of [
+      { id: 'free', label: 'Free' },
+      { id: 'coordinate', label: 'Coords' },
+      { id: 'recall', label: 'Recall' },
+      { id: 'visualize', label: 'Visualize' },
+    ]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      const isCur = (d.id === 'free' && !blindDrill) || (blindDrill && blindDrill.kind === d.id);
+      btn.className = `ca-mini-action${isCur ? ' ca-active' : ''}`;
+      btn.dataset.blindDrillKind = d.id;
+      btn.textContent = d.label;
+      drillBar.appendChild(btn);
+    }
+    panel.appendChild(drillBar);
+
+    if (blindDrill) {
+      const promptEl = document.createElement('div');
+      promptEl.className = 'ca-explain-text';
+      promptEl.textContent = blindDrill.prompt;
+      panel.appendChild(promptEl);
+
+      if (blindDrill.subKind === 'identify_square' && Array.isArray(blindDrill.choices)) {
+        const optWrap = document.createElement('div');
+        optWrap.className = 'ca-quiz-options';
+        for (const ch of blindDrill.choices) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'ca-mini-action';
+          btn.dataset.blindChoice = ch;
+          btn.textContent = ch;
+          optWrap.appendChild(btn);
+        }
+        panel.appendChild(optWrap);
+      }
+
+      if (blindLastResult) {
+        const fb = document.createElement('div');
+        fb.className = `ca-training-feedback ${blindLastResult.correct ? 'ca-ok' : 'ca-err'}`;
+        fb.textContent = blindLastResult.feedback;
+        panel.appendChild(fb);
+
+        const nextRow = document.createElement('div');
+        nextRow.className = 'ca-training-actions';
+        const nextBtn = document.createElement('button');
+        nextBtn.type = 'button';
+        nextBtn.className = 'ca-mini-action ca-active';
+        nextBtn.id = 'ca-blind-next-drill';
+        nextBtn.textContent = 'Next Drill';
+        nextRow.appendChild(nextBtn);
+        panel.appendChild(nextRow);
+      }
+    } else {
+      const note = document.createElement('div');
+      note.className = 'ca-training-meta';
+      note.textContent = `Mask: ${settings.blindPreset.replace('_', ' ')}${settings.blindHideCoords ? ' · Coords hidden' : ''}. Pick a drill above or play blindfold.`;
+      panel.appendChild(note);
+    }
+
+    refreshBoardForCurrentContext(shadowRoot);
+  }
+
+  function startOrRefreshPuzzleMode(shadowRoot, advanceNext = false) {
+    if (!shadowRoot) return;
+    const settings = getSettings();
+    const pApi = puzzlesApi();
+
+    if (!settings.puzzleMode || !pApi) {
+      puzzleSession = null;
+      puzzleSelectedSq = null;
+      puzzleCustomOpen = false;
+      puzzleCustomPendingReqId = null;
+      puzzlePendingCandidateMove = null;
+      const panel = shadowRoot.getElementById('ca-puzzle-panel');
+      if (panel) {
+        panel.classList.add('ca-hidden');
+        panel.textContent = '';
+      }
+      refreshAnalysisPanel(shadowRoot);
+      const bestLabelEl = shadowRoot.getElementById('ca-best-label');
+      if (bestLabelEl) {
+        bestLabelEl.textContent = settings.engineMode === 'human' ? 'Human Move' : 'Best Move';
+      }
+      if (lastFEN) {
+        analyzeCurrentPosition(false);
+      }
+      return;
+    }
+
+    let pool = pApi.filterCatalog(settings.puzzleDifficulty, settings.puzzleTheme);
+    if (pool.length === 0) pool = pApi.CATALOG;
+
+    if (!puzzleSession || advanceNext) {
+      const solvedIds = (settings.puzzleStats && settings.puzzleStats.solvedIds) || [];
+      const currentInPool = puzzleSession && !puzzleSession.isCustom && pool.some((p) => p.id === puzzleSession.id);
+      if (advanceNext && currentInPool) {
+        const start = (puzzleCatalogIdx + 1) % pool.length;
+        let nextIdx = start;
+        for (let offset = 0; offset < pool.length; offset++) {
+          const idx = (start + offset) % pool.length;
+          if (!solvedIds.includes(pool[idx].id)) {
+            nextIdx = idx;
+            break;
+          }
+        }
+        puzzleCatalogIdx = nextIdx;
+      } else {
+        const firstUnsolved = pool.findIndex((p) => !solvedIds.includes(p.id));
+        puzzleCatalogIdx = firstUnsolved >= 0 ? firstUnsolved : 0;
+      }
+
+      const chosen = pool[puzzleCatalogIdx] || pool[0];
+      puzzleSession = pApi.createSession(chosen);
+      puzzleSelectedSq = null;
+      puzzleCustomPendingReqId = null;
+      puzzlePendingCandidateMove = null;
+    }
+
+    // Stop host search so it doesn't clutter puzzle state
+    clearTimeout(analysisWatchdog);
+    activeRequestId++;
+    chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
+
+    const bestLabelEl = shadowRoot.getElementById('ca-best-label');
+    if (bestLabelEl) bestLabelEl.textContent = 'Puzzle';
+    setBestMoveSummary(shadowRoot, {
+      evalText: puzzleSession.startTurn === 'white' ? '♔' : '♚',
+      moveText: puzzleSession.title,
+      depthText: (pApi.THEMES[puzzleSession.theme] || puzzleSession.theme).slice(0, 10),
+      tone: 'neutral',
+    });
+    updateArrows(shadowRoot, [], puzzleBoardOrient());
+    updateMiniBoard(shadowRoot, puzzleSession.currentFen, puzzleBoardOrient());
+    setStatus(shadowRoot, `Puzzle: ${puzzleSession.title} (${puzzleSession.startTurn} to move)`, 'active');
+    if (settings.threatDetection) refreshThreatDetection(shadowRoot, puzzleSession.currentFen);
+    refreshPuzzlePanel(shadowRoot);
+  }
+
+  function handlePuzzleMoveAttempt(shadowRoot, moveText) {
+    const pApi = puzzlesApi();
+    if (!shadowRoot || !pApi || !puzzleSession || !moveText) return;
+
+    const settings = getSettings();
+    // For open custom FEN without predefined solution or cached engine move, ask Stockfish first!
+    if (puzzleSession.isCustom && (!puzzleSession.solution || puzzleSession.solution.length === 0) && !puzzleSession.customEngineBestMove) {
+      const checkRes = chessApi() ? chessApi().makeMove(puzzleSession.currentFen, moveText) : null;
+      if (!checkRes && !/^[a-h][1-8][a-h][1-8]$/i.test(moveText.trim())) {
+        puzzleSession = { ...puzzleSession, lastFeedback: `Illegal move "${moveText}".` };
+        refreshPuzzlePanel(shadowRoot);
+        return;
+      }
+      puzzlePendingCandidateMove = moveText;
+      activeRequestId++;
+      puzzleCustomPendingReqId = activeRequestId;
+      puzzleSession = { ...puzzleSession, lastFeedback: `Checking "${moveText}" with Stockfish…` };
+      refreshPuzzlePanel(shadowRoot);
+      chrome.runtime.sendMessage({
+        type: 'ANALYZE_FEN',
+        fen: puzzleSession.currentFen,
+        depth: 14,
+        elo: 3600,
+        multiPV: 1,
+        hashMB: 16,
+        requestId: puzzleCustomPendingReqId,
+      }).catch(() => {});
+      return;
+    }
+
+    const res = pApi.submitMove(puzzleSession, moveText, {
+      engineBestMove: puzzleSession.customEngineBestMove || null,
+    });
+    puzzleSession = res.session;
+    puzzleSelectedSq = null;
+
+    if (res.solved) {
+      const nextStats = pApi.applyResultToStats(settings.puzzleStats, puzzleSession, true);
+      updateSettings({ puzzleStats: nextStats }, true);
+      syncSettingsDrawerUI(shadowRoot, getSettings());
+      soundApi.playCue('result');
+    } else if (res.wrongMove && !puzzleSession._recordedFail) {
+      puzzleSession._recordedFail = true;
+      const nextStats = pApi.applyResultToStats(settings.puzzleStats, puzzleSession, false);
+      updateSettings({ puzzleStats: nextStats }, true);
+      syncSettingsDrawerUI(shadowRoot, getSettings());
+    }
+
+    updateMiniBoard(shadowRoot, puzzleSession.currentFen, puzzleBoardOrient());
+    if (getSettings().threatDetection) refreshThreatDetection(shadowRoot, puzzleSession.currentFen);
+    refreshPuzzlePanel(shadowRoot);
+  }
+
+  function refreshPuzzlePanel(shadowRoot) {
+    if (!shadowRoot) return;
+    const settings = getSettings();
+    const panel = shadowRoot.getElementById('ca-puzzle-panel');
+    const pApi = puzzlesApi();
+
+    if (!settings.puzzleMode || !pApi || !puzzleSession) {
+      if (panel) {
+        panel.classList.add('ca-hidden');
+        panel.textContent = '';
+      }
+      return;
+    }
+
+    panel.classList.remove('ca-hidden');
+    panel.textContent = '';
+
+    const sub = document.createElement('div');
+    sub.className = 'ca-panel-subhead';
+    const themeTitle = pApi.THEMES[puzzleSession.theme] || puzzleSession.theme || 'Custom';
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = `${themeTitle} · ${puzzleSession.difficulty}`;
+
+    const topActions = document.createElement('div');
+    topActions.className = 'ca-training-actions';
+    for (const b of [
+      { id: 'ca-puzzle-from-board', text: 'From Board', title: 'Load current live game board into Puzzle Trainer' },
+      { id: 'ca-puzzle-custom-btn', text: 'Custom', active: puzzleCustomOpen, title: 'Load any custom FEN puzzle' },
+      { id: 'ca-puzzle-next-btn', text: 'Next', title: 'Load next puzzle matching filters' },
+    ]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `ca-mini-action${b.active ? ' ca-active' : ''}`;
+      btn.id = b.id;
+      btn.title = b.title;
+      btn.textContent = b.text;
+      topActions.appendChild(btn);
+    }
+    sub.appendChild(titleSpan);
+    sub.appendChild(topActions);
+    panel.appendChild(sub);
+
+    if (puzzleCustomOpen) {
+      const cBox = document.createElement('div');
+      cBox.className = 'ca-puzzle-custom-box';
+      const fenIn = document.createElement('input');
+      fenIn.type = 'text';
+      fenIn.className = 'ca-text-input';
+      fenIn.id = 'ca-puzzle-fen-input';
+      fenIn.placeholder = 'Paste FEN string...';
+      fenIn.value = puzzleSession.isCustom ? puzzleSession.fen : '';
+
+      const solIn = document.createElement('input');
+      solIn.type = 'text';
+      solIn.className = 'ca-text-input';
+      solIn.id = 'ca-puzzle-sol-input';
+      solIn.placeholder = 'Optional solution (e.g. Rd8# or empty to verify w/ engine)';
+
+      const loadRow = document.createElement('div');
+      loadRow.className = 'ca-training-actions';
+      const loadBtn = document.createElement('button');
+      loadBtn.type = 'button';
+      loadBtn.className = 'ca-mini-action ca-active';
+      loadBtn.id = 'ca-puzzle-load-fen-btn';
+      loadBtn.textContent = 'Load FEN';
+      loadRow.appendChild(loadBtn);
+
+      cBox.appendChild(fenIn);
+      cBox.appendChild(solIn);
+      cBox.appendChild(loadRow);
+      panel.appendChild(cBox);
+    }
+
+    const fbClass = puzzleSession.status === 'solved'
+      ? ' ca-ok'
+      : puzzleSession.status === 'failed'
+        ? ' ca-err'
+        : '';
+    const fb = document.createElement('div');
+    fb.className = `ca-training-feedback${fbClass}`;
+    fb.id = 'ca-puzzle-feedback';
+    fb.textContent = puzzleSession.lastFeedback;
+    panel.appendChild(fb);
+
+    // Move form (works in BOTH Full and Compact Mode!) + control actions
+    const form = document.createElement('form');
+    form.className = 'ca-puzzle-form';
+    form.id = 'ca-puzzle-form';
+    const moveIn = document.createElement('input');
+    moveIn.type = 'text';
+    moveIn.className = 'ca-text-input';
+    moveIn.id = 'ca-puzzle-move-input';
+    moveIn.placeholder = puzzleSession.status === 'solved' ? 'Solved! Click Next' : 'Click board squares or type SAN (e.g. Rd8#)';
+    moveIn.disabled = puzzleSession.status === 'solved';
+
+    const playBtn = document.createElement('button');
+    playBtn.type = 'submit';
+    playBtn.className = 'ca-mini-action ca-active';
+    playBtn.id = 'ca-puzzle-play-btn';
+    playBtn.textContent = 'Play';
+    playBtn.disabled = puzzleSession.status === 'solved';
+
+    form.appendChild(moveIn);
+    form.appendChild(playBtn);
+    panel.appendChild(form);
+
+    const ctlRow = document.createElement('div');
+    ctlRow.className = 'ca-panel-subhead';
+    const ctlBtns = document.createElement('div');
+    ctlBtns.className = 'ca-training-actions';
+    for (const c of [
+      { id: 'ca-puzzle-hint-btn', text: 'Hint' },
+      { id: 'ca-puzzle-sol-btn', text: 'Solution' },
+      { id: 'ca-puzzle-reset-btn', text: 'Retry' },
+    ]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ca-mini-action';
+      btn.id = c.id;
+      btn.textContent = c.text;
+      ctlBtns.appendChild(btn);
+    }
+    const stats = settings.puzzleStats || { solved: 0, streak: 0, bestStreak: 0 };
+    const statSpan = document.createElement('span');
+    statSpan.className = 'ca-training-meta';
+    statSpan.id = 'ca-puzzle-stats-bar';
+    statSpan.textContent = `Solved ${stats.solved || 0} · Streak ${stats.streak || 0} (Best ${stats.bestStreak || 0})`;
+
+    ctlRow.appendChild(ctlBtns);
+    ctlRow.appendChild(statSpan);
+    panel.appendChild(ctlRow);
+
+    applyBoardHighlights(shadowRoot);
+  }
+
+  // ===========================================================================
+  // MILESTONE 7 — Advanced Analysis, Eval Graph, Variations & PGN/FEN
+  // ===========================================================================
+
+  function getTimelineAnchorFen(ply = gameCursor) {
+    if (ply === 0) return gameStartFen || lastFEN || (chessApi() ? chessApi().START_FEN : null);
+    if (ply > 0 && gameMoves[ply - 1]) return gameMoves[ply - 1].fenAfter;
+    if (gameMoves.length > 0) return gameMoves[gameMoves.length - 1].fenAfter;
+    return gameStartFen || lastFEN || (chessApi() ? chessApi().START_FEN : null);
+  }
+
+  function ensureVariationExplorer() {
+    if (!variationExplorer && analysisApi()) {
+      const ply = gameCursor >= 0 ? gameCursor : gameMoves.length;
+      const anchor = getTimelineAnchorFen(ply);
+      if (anchor) variationExplorer = analysisApi().createVariationExplorer(anchor);
+    }
+    return variationExplorer;
+  }
+
+  function jumpToAnalysisPly(shadowRoot, ply) {
+    if (!shadowRoot) return;
+    const maxPly = gameMoves.length;
+    const clamped = Math.max(0, Math.min(maxPly, ply));
+    gameCursor = (gameSource === 'live' && clamped === maxPly) ? -1 : clamped;
+    variationExplorer = null;
+    varSelectedSq = null;
+    lastLines = null;
+    lastRawLines = null;
+    selectedSuggestionIdx = 0;
+    selectedThreatId = null;
+    currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
+    resetCoachTransientState();
+    analyzeCurrentPosition(gameCursor !== -1 || !!variationExplorer);
+  }
+
+  function playVariationMove(shadowRoot, uciOrSan) {
+    const exp = ensureVariationExplorer();
+    if (!exp) return false;
+    const node = exp.playMove(uciOrSan);
+    if (!node) return false;
+    varSelectedSq = null;
+    lastLines = null;
+    lastRawLines = null;
+    selectedSuggestionIdx = 0;
+    selectedThreatId = null;
+    currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
+    resetCoachTransientState();
+    analyzeCurrentPosition(true);
+    return true;
+  }
+
+  function resetVariationExplorer(shadowRoot) {
+    if (!variationExplorer) return;
+    variationExplorer.reset();
+    variationExplorer = null;
+    varSelectedSq = null;
+    lastLines = null;
+    lastRawLines = null;
+    resetCoachTransientState();
+    analyzeCurrentPosition(true);
+  }
+
+  function stepNextPVMove(shadowRoot) {
+    const idx = Math.min(selectedSuggestionIdx || 0, (lastLines?.length || 1) - 1);
+    const pvMove = lastLines && lastLines[idx] && lastLines[idx].pv && lastLines[idx].pv[0];
+    if (pvMove) {
+      playVariationMove(shadowRoot, pvMove);
+    }
+  }
+
+  function triggerDeepAnalysis(shadowRoot) {
+    if (getSettings().puzzleMode && puzzleSession) return;
+    analyzeCurrentPosition(true, { deep: true, forceFresh: true });
+  }
+
+  function runNextGameScanStep(shadowRoot) {
+    if (!gameScanActive) return;
+    const cache = getEvalCache();
+    const anApi = analysisApi();
+    while (gameScanQueue.length > 0) {
+      const fen = gameScanQueue[0];
+      if (cache && cache.getByFenAny(fen)) {
+        gameScanQueue.shift();
+        continue;
+      }
+      const termScore = anApi && typeof anApi.resolveTerminalScore === 'function'
+        ? anApi.resolveTerminalScore(fen)
+        : null;
+      if (termScore && cache) {
+        cache.set(fen, { elo: 3600, depth: 0, multiPV: 1 }, {
+          bestMove: '(none)',
+          lines: [{ rank: 1, depth: 0, score: termScore, pv: [] }],
+          depth: 0,
+          multiPV: 1,
+        });
+        gameScanQueue.shift();
+        continue;
+      }
+      break;
+    }
+
+    if (gameScanQueue.length === 0) {
+      gameScanActive = false;
+      gameScanReqId = null;
+      refreshAnalysisPanel(shadowRoot);
+      const curFen = getActiveAnalysisFEN();
+      if (curFen) analyzeCurrentPosition(false);
+      soundApi.showToast(shadowRoot, 'Game scan complete', getSettings().notificationsEnabled);
+      return;
+    }
+
+    const nextFen = gameScanQueue[0];
+    clearTimeout(analysisWatchdog);
+    activeRequestId++;
+    gameScanReqId = activeRequestId;
+    const settings = getSettings();
+    const ui = window.__chessAssistantUI;
+    if (ui) {
+      ui.setStatus(`Scanning game (${gameScanQueue.length} pos left)…`, 'active');
+    }
+    refreshAnalysisPanel(shadowRoot);
+    chrome.runtime.sendMessage({
+      type: 'ANALYZE_FEN',
+      fen: nextFen,
+      depth: 12,
+      elo: 3600,
+      multiPV: 1,
+      hashMB: settings.hashMB || 16,
+      movetimeMs: 1400,
+      requestId: gameScanReqId,
+    });
+  }
+
+  function startOrStopGameScan(shadowRoot) {
+    if (gameScanActive) {
+      gameScanActive = false;
+      gameScanQueue = [];
+      gameScanReqId = null;
+      activeRequestId++;
+      chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
+      refreshAnalysisPanel(shadowRoot);
+      return;
+    }
+
+    const fens = [];
+    const seen = new Set();
+    const addFen = (f) => {
+      if (!f) return;
+      const k = fenPositionKey(f);
+      if (!seen.has(k)) {
+        seen.add(k);
+        fens.push(f);
+      }
+    };
+    addFen(gameStartFen || (chessApi() ? chessApi().START_FEN : null));
+    for (const m of gameMoves) addFen(m.fenAfter);
+
+    const cache = getEvalCache();
+    gameScanQueue = fens.filter((f) => !(cache && cache.getByFenAny(f)));
+    if (gameScanQueue.length === 0) {
+      refreshAnalysisPanel(shadowRoot);
+      soundApi.showToast(shadowRoot, 'All game positions already evaluated', getSettings().notificationsEnabled);
+      return;
+    }
+    gameScanActive = true;
+    runNextGameScanStep(shadowRoot);
+  }
+
+  function loadImportedPGNOrFEN(shadowRoot, rawText, forcedKind = null) {
+    const chess = chessApi();
+    if (!chess || !rawText || !rawText.trim()) {
+      return { ok: false, error: 'Please paste a PGN or FEN string.' };
+    }
+    const text = rawText.trim();
+    gameScanActive = false;
+    gameScanQueue = [];
+    gameScanReqId = null;
+    variationExplorer = null;
+    varSelectedSq = null;
+    lastLines = null;
+    lastRawLines = null;
+    resetCoachTransientState();
+
+    if (forcedKind === 'fen' || (!forcedKind && chess.parseFEN(text))) {
+      const parsedFen = chess.parseFEN(text);
+      if (!parsedFen) return { ok: false, error: 'Invalid FEN format.' };
+      gameSource = 'fen';
+      gameStartFen = chess.generateFEN(parsedFen);
+      gameHeaders = { Event: 'Imported FEN' };
+      gameMoves = [];
+      gameCursor = 0;
+      analysisIoOpen = false;
+      analyzeCurrentPosition(true);
+      return { ok: true, kind: 'fen' };
+    }
+
+    const pgnRes = chess.parsePGN(text);
+    if (!pgnRes || (!pgnRes.ok && pgnRes.moves.length === 0)) {
+      return { ok: false, error: (pgnRes && pgnRes.error) || 'Could not parse PGN.' };
+    }
+    gameSource = 'pgn';
+    gameStartFen = pgnRes.startFen;
+    gameHeaders = pgnRes.headers || {};
+    gameMoves = pgnRes.moves;
+    gameCursor = pgnRes.moves.length;
+    analysisIoOpen = false;
+    analyzeCurrentPosition(true);
+    return { ok: pgnRes.ok, error: pgnRes.error, kind: 'pgn', moveCount: pgnRes.moves.length };
+  }
+
+  function returnToLiveGame(shadowRoot) {
+    gameScanActive = false;
+    gameScanQueue = [];
+    gameScanReqId = null;
+    gameSource = 'live';
+    gameCursor = -1;
+    variationExplorer = null;
+    varSelectedSq = null;
+    lastLines = null;
+    lastRawLines = null;
+    resetCoachTransientState();
+    if (lastFEN) syncLiveGameHistory(lastFEN, null);
+    analyzeCurrentPosition(false);
+  }
+
+  function buildEvalGraphSVG(summary, activePly) {
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('class', 'ca-eval-graph-svg');
+    svg.setAttribute('viewBox', '0 0 280 54');
+    svg.setAttribute('preserveAspectRatio', 'none');
+
+    const pts = summary && Array.isArray(summary.points) ? summary.points : [];
+    const W = 280;
+    const H = 54;
+    const midY = H / 2;
+
+    const midLine = document.createElementNS(SVG_NS, 'line');
+    midLine.setAttribute('x1', '0');
+    midLine.setAttribute('x2', String(W));
+    midLine.setAttribute('y1', String(midY));
+    midLine.setAttribute('y2', String(midY));
+    midLine.setAttribute('stroke', 'rgba(255,255,255,0.16)');
+    midLine.setAttribute('stroke-width', '1');
+    midLine.setAttribute('stroke-dasharray', '3 3');
+    svg.appendChild(midLine);
+
+    if (pts.length === 0) return svg;
+
+    const maxIdx = Math.max(1, pts.length - 1);
+    const coords = pts.map((p, idx) => {
+      const x = pts.length === 1 ? W / 2 : 6 + (idx / maxIdx) * (W - 12);
+      const norm = Math.max(-1, Math.min(1, (p.whiteCP || 0) / 800));
+      const y = midY - norm * (midY - 5);
+      return { x: Number(x.toFixed(1)), y: Number(y.toFixed(1)), p };
+    });
+
+    // Area fill under evaluation curve relative to 0.0 midline
+    const areaPts = [
+      `${coords[0].x},${midY}`,
+      ...coords.map((c) => `${c.x},${c.y}`),
+      `${coords[coords.length - 1].x},${midY}`,
+    ].join(' ');
+    const poly = document.createElementNS(SVG_NS, 'polygon');
+    poly.setAttribute('points', areaPts);
+    poly.setAttribute('fill', 'rgba(226, 232, 240, 0.14)');
+    svg.appendChild(poly);
+
+    if (coords.length > 1) {
+      const line = document.createElementNS(SVG_NS, 'polyline');
+      line.setAttribute('points', coords.map((c) => `${c.x},${c.y}`).join(' '));
+      line.setAttribute('fill', 'none');
+      line.setAttribute('stroke', '#cbd5e1');
+      line.setAttribute('stroke-width', '1.5');
+      svg.appendChild(line);
+    }
+
+    const toneFill = {
+      best: '#4ade80',
+      strong: '#38bdf8',
+      good: '#94a3b8',
+      warn: '#fbbf24',
+      blunder: '#f87171',
+    };
+
+    for (const c of coords) {
+      const isCur = c.p.ply === activePly;
+      if (isCur) {
+        const guide = document.createElementNS(SVG_NS, 'line');
+        guide.setAttribute('x1', String(c.x));
+        guide.setAttribute('x2', String(c.x));
+        guide.setAttribute('y1', '2');
+        guide.setAttribute('y2', String(H - 2));
+        guide.setAttribute('stroke', 'rgba(56, 189, 248, 0.5)');
+        guide.setAttribute('stroke-width', '1');
+        svg.appendChild(guide);
+      }
+
+      const dot = document.createElementNS(SVG_NS, 'circle');
+      dot.setAttribute('class', 'ca-eval-graph-pt');
+      dot.setAttribute('cx', String(c.x));
+      dot.setAttribute('cy', String(c.y));
+      dot.setAttribute('r', isCur ? '3.8' : (c.p.evaluated ? '2.5' : '1.8'));
+      const qTone = c.p.classification ? c.p.classification.tone : null;
+      dot.setAttribute('fill', isCur ? '#38bdf8' : (toneFill[qTone] || (c.p.evaluated ? '#e2e8f0' : 'rgba(255,255,255,0.28)')));
+      dot.dataset.anPly = String(c.p.ply);
+      dot.setAttribute('data-an-ply', String(c.p.ply));
+      const ttl = document.createElementNS(SVG_NS, 'title');
+      ttl.textContent = `${c.p.ply === 0 ? 'Start' : c.p.san}: ${c.p.evalText}${c.p.classification ? ` (${c.p.classification.label})` : ''}`;
+      dot.appendChild(ttl);
+      svg.appendChild(dot);
+    }
+
+    return svg;
+  }
+
+  function refreshGameOverBanner(shadowRoot) {
+    if (!shadowRoot) return;
+    const settings = getSettings();
+    const activeFen = getActiveAnalysisFEN() || lastFEN;
+    const completion = gameSource === 'live' ? detectGameCompletion(activeFen) : { ended: false };
+
+    const wsBadge = shadowRoot.getElementById('ca-ws-analysis-badge');
+    if (wsBadge) {
+      if (gameMoves.length > 0) {
+        const moveNum = Math.ceil(gameMoves.length / 2);
+        wsBadge.textContent = completion.ended ? `Review · ${moveNum}m` : `${moveNum}m`;
+        wsBadge.classList.toggle('ca-ws-review', !!completion.ended);
+        wsBadge.classList.remove('ca-hidden');
+      } else if (completion.ended) {
+        wsBadge.textContent = 'Review';
+        wsBadge.classList.add('ca-ws-review');
+        wsBadge.classList.remove('ca-hidden');
+      } else {
+        wsBadge.classList.add('ca-hidden');
+      }
+    }
+
+    const banner = shadowRoot.getElementById('ca-gameover-banner');
+    if (!banner) return;
+
+    const showBanner = !!completion.ended && !settings.advancedAnalysis && !settings.puzzleMode;
+    if (!showBanner) {
+      banner.classList.add('ca-hidden');
+      banner.textContent = '';
+      return;
+    }
+
+    banner.classList.remove('ca-hidden');
+    banner.textContent = '';
+
+    const txt = document.createElement('span');
+    txt.className = 'ca-gameover-banner-text';
+    txt.textContent = gameMoves.length > 0
+      ? `${completion.label || 'Game Complete'} · ${gameMoves.length} plies captured`
+      : `${completion.label || 'Game Complete'} — move history unavailable automatically`;
+    banner.appendChild(txt);
+
+    const btns = document.createElement('div');
+    btns.className = 'ca-gameover-banner-actions';
+
+    if (gameMoves.length > 0) {
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'ca-mini-action ca-active';
+      openBtn.dataset.goAction = 'open-analysis';
+      openBtn.textContent = 'Analyze Game';
+      btns.appendChild(openBtn);
+
+      const scanBtn = document.createElement('button');
+      scanBtn.type = 'button';
+      scanBtn.className = 'ca-mini-action';
+      scanBtn.dataset.goAction = 'scan-game';
+      scanBtn.textContent = 'Scan';
+      btns.appendChild(scanBtn);
+    } else {
+      const impBtn = document.createElement('button');
+      impBtn.type = 'button';
+      impBtn.className = 'ca-mini-action ca-active';
+      impBtn.dataset.goAction = 'import-pgn';
+      impBtn.textContent = 'Import PGN';
+      btns.appendChild(impBtn);
+    }
+    banner.appendChild(btns);
+  }
+
+  function refreshAnalysisPanel(shadowRoot) {
+    if (!shadowRoot) return;
+    refreshGameOverBanner(shadowRoot);
+
+    const panel = shadowRoot.getElementById('ca-analysis-panel');
+    if (!panel) return;
+
+    const settings = getSettings();
+    const anApi = analysisApi();
+    if (!settings.advancedAnalysis || settings.puzzleMode || !anApi) {
+      panel.classList.add('ca-hidden');
+      panel.textContent = '';
+      return;
+    }
+
+    panel.classList.remove('ca-hidden');
+    panel.textContent = '';
+
+    const activeFen = getActiveAnalysisFEN() || (chessApi() ? chessApi().START_FEN : null);
+    const completion = gameSource === 'live' ? detectGameCompletion(lastFEN || activeFen) : { ended: false };
+    const activePly = gameCursor >= 0 ? gameCursor : gameMoves.length;
+    const historyUpToPly = gameMoves.slice(0, activePly);
+    const ins = activeFen ? anApi.analyzePositionalInsights(activeFen, historyUpToPly) : null;
+
+    // 1. Subhead: Opening / Phase tag + Deep / Scan / I/O / Live / Exit controls
+    const headRow = document.createElement('div');
+    headRow.className = 'ca-analysis-phase-row';
+
+    const openingTag = document.createElement('span');
+    openingTag.className = 'ca-analysis-opening-tag';
+    openingTag.id = 'ca-analysis-phase-label';
+    if (ins) {
+      const opText = ins.opening ? `${ins.opening.eco} ${ins.opening.name}` : (ins.endgameType || ins.phaseLabel);
+      openingTag.textContent = ins.opening ? `${opText} · ${ins.phaseLabel}` : opText;
+      openingTag.title = openingTag.textContent;
+    } else {
+      openingTag.textContent = 'Advanced Analysis';
+    }
+
+    const headBtns = document.createElement('div');
+    headBtns.className = 'ca-training-actions';
+    const deepBtn = document.createElement('button');
+    deepBtn.type = 'button';
+    deepBtn.className = `ca-mini-action${analysisDeepPending ? ' ca-active' : ''}`;
+    deepBtn.id = 'ca-an-deep-btn';
+    deepBtn.textContent = `Deep D${settings.analysisDeepDepth || 22}`;
+    deepBtn.title = 'Run deeper Stockfish evaluation on this position';
+    headBtns.appendChild(deepBtn);
+
+    const scanBtn = document.createElement('button');
+    scanBtn.type = 'button';
+    scanBtn.className = `ca-mini-action${gameScanActive ? ' ca-active' : ''}`;
+    scanBtn.id = 'ca-an-scan-btn';
+    scanBtn.textContent = gameScanActive ? `Stop (${gameScanQueue.length})` : 'Scan';
+    scanBtn.title = 'Evaluate uncached game moves to populate Eval Graph & ACPL';
+    headBtns.appendChild(scanBtn);
+
+    const ioBtn = document.createElement('button');
+    ioBtn.type = 'button';
+    ioBtn.className = `ca-mini-action${analysisIoOpen ? ' ca-active' : ''}`;
+    ioBtn.id = 'ca-an-io-btn';
+    ioBtn.textContent = 'PGN/FEN';
+    headBtns.appendChild(ioBtn);
+
+    if (isViewingDetachedAnalysis()) {
+      const liveBtn = document.createElement('button');
+      liveBtn.type = 'button';
+      liveBtn.className = 'ca-mini-action ca-active';
+      liveBtn.id = 'ca-an-live-btn';
+      liveBtn.textContent = 'Live';
+      liveBtn.title = 'Return to live game position';
+      headBtns.appendChild(liveBtn);
+    }
+
+    const exitBtn = document.createElement('button');
+    exitBtn.type = 'button';
+    exitBtn.className = 'ca-mini-action';
+    exitBtn.id = 'ca-an-exit-btn';
+    exitBtn.textContent = '← Exit';
+    exitBtn.title = 'Exit Analysis workspace and return to Live Engine';
+    headBtns.appendChild(exitBtn);
+
+    headRow.appendChild(openingTag);
+    headRow.appendChild(headBtns);
+    panel.appendChild(headRow);
+
+    // 2. Collapsible PGN / FEN Import & Export Box
+    if (analysisIoOpen) {
+      const ioBox = document.createElement('div');
+      ioBox.className = 'ca-analysis-io';
+      ioBox.id = 'ca-analysis-io-box';
+
+      const ta = document.createElement('textarea');
+      ta.className = 'ca-textarea-input';
+      ta.id = 'ca-analysis-io-input';
+      ta.placeholder = 'Paste PGN or FEN to analyze move-by-move…';
+      ioBox.appendChild(ta);
+
+      const ioActions = document.createElement('div');
+      ioActions.className = 'ca-training-actions';
+      for (const b of [
+        { id: 'ca-an-load-pgn', text: 'Load PGN', active: true },
+        { id: 'ca-an-load-fen', text: 'Load FEN' },
+        { id: 'ca-an-copy-pgn', text: 'Copy PGN' },
+        { id: 'ca-an-copy-fen', text: 'Copy FEN' },
+      ]) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `ca-mini-action${b.active ? ' ca-active' : ''}`;
+        btn.id = b.id;
+        btn.textContent = b.text;
+        ioActions.appendChild(btn);
+      }
+      ioBox.appendChild(ioActions);
+      panel.appendChild(ioBox);
+    }
+
+    // 3. Navigation & Variation Controls
+    const navRow = document.createElement('div');
+    navRow.className = 'ca-analysis-nav';
+
+    const navBtns = document.createElement('div');
+    navBtns.className = 'ca-training-actions';
+    for (const n of [
+      { id: 'ca-an-first', text: '|<' },
+      { id: 'ca-an-prev', text: '◀' },
+      { id: 'ca-an-next', text: '▶' },
+      { id: 'ca-an-last', text: '>|' },
+      { id: 'ca-an-step-pv', text: '+PV' },
+    ]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ca-mini-action';
+      btn.id = n.id;
+      btn.textContent = n.text;
+      navBtns.appendChild(btn);
+    }
+
+    if (variationExplorer && !variationExplorer.isAtAnchor()) {
+      const resetVarBtn = document.createElement('button');
+      resetVarBtn.type = 'button';
+      resetVarBtn.className = 'ca-mini-action ca-active';
+      resetVarBtn.id = 'ca-an-reset-var';
+      resetVarBtn.textContent = 'Reset Var';
+      navBtns.appendChild(resetVarBtn);
+    }
+
+    const posStatus = document.createElement('span');
+    posStatus.className = 'ca-analysis-nav-pos';
+    posStatus.id = 'ca-an-pos-label';
+    if (variationExplorer && !variationExplorer.isAtAnchor()) {
+      const vSans = variationExplorer.getLineMoves().slice(0, variationExplorer.getCursor()).map((m) => m.san);
+      posStatus.textContent = `Var: ${vSans.slice(-3).join(' ')}`;
+    } else {
+      posStatus.textContent = `Ply ${activePly}/${gameMoves.length}`;
+    }
+
+    navRow.appendChild(navBtns);
+    navRow.appendChild(posStatus);
+    panel.appendChild(navRow);
+
+    // 4. Compute Timeline Summary & Eval Graph
+    const cache = getEvalCache();
+    const startFen = gameStartFen || (chessApi() ? chessApi().START_FEN : activeFen);
+    const summary = anApi.computeGameSummary(startFen, gameMoves, (f) => {
+      const hit = cache ? cache.getByFenAny(f) : null;
+      return hit ? hit.result : null;
+    });
+
+    if (settings.analysisShowGraph !== false && summary.points.length > 0) {
+      const gWrap = document.createElement('div');
+      gWrap.className = 'ca-eval-graph-wrap';
+      gWrap.id = 'ca-analysis-graph';
+      gWrap.appendChild(buildEvalGraphSVG(summary, activePly));
+      panel.appendChild(gWrap);
+    }
+
+    // 5. Interactive Move List Chips
+    if (gameMoves.length > 0) {
+      const mvWrap = document.createElement('div');
+      mvWrap.className = 'ca-analysis-moves';
+      mvWrap.id = 'ca-analysis-moves';
+
+      for (const mv of summary.analyzedMoves) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'ca-move-chip';
+        chip.dataset.anPly = String(mv.ply);
+        if (mv.ply === activePly && (!variationExplorer || variationExplorer.isAtAnchor())) {
+          chip.classList.add('ca-active');
+        }
+        if (mv.classification) {
+          if (mv.classification.key === 'best') chip.classList.add('ca-q-best');
+          else if (mv.classification.key === 'inaccuracy') chip.classList.add('ca-q-inaccuracy');
+          else if (mv.classification.key === 'mistake') chip.classList.add('ca-q-mistake');
+          else if (mv.classification.key === 'blunder') chip.classList.add('ca-q-blunder');
+        }
+        const prefix = mv.color === 'white' ? `${mv.fullmove}. ` : '';
+        const sym = mv.classification && mv.classification.symbol && mv.classification.key !== 'best'
+          ? mv.classification.symbol
+          : '';
+        chip.textContent = `${prefix}${mv.san}${sym}`;
+        chip.title = mv.classification
+          ? `${mv.san}: ${mv.classification.label} (−${mv.classification.cpLoss} cp${mv.bestSanBefore ? `, best ${mv.bestSanBefore}` : ''})`
+          : mv.san;
+        mvWrap.appendChild(chip);
+      }
+      panel.appendChild(mvWrap);
+    } else {
+      const emptyBox = document.createElement('div');
+      emptyBox.className = 'ca-analysis-empty';
+      emptyBox.id = 'ca-analysis-empty-state';
+      if (completion.ended || gameExtractionStatus === 'unavailable') {
+        emptyBox.textContent = `${completion.label || 'Game ended'}, but full move history could not be automatically extracted from this page. Click PGN/FEN above to paste PGN and review every move.`;
+      } else {
+        emptyBox.textContent = 'No moves recorded yet. Play moves on the board, open a completed game review, or click PGN/FEN to import.';
+      }
+      panel.appendChild(emptyBox);
+    }
+
+    if (completion.ended && gameMoves.length > 0) {
+      const doneNote = document.createElement('div');
+      doneNote.className = 'ca-insight-compare';
+      doneNote.id = 'ca-analysis-complete-note';
+      doneNote.textContent = `${completion.label || 'Completed Game'} · ${gameMoves.length} plies ready (${summary.evaluatedPlies}/${summary.totalPlies} evaluated)`;
+      panel.appendChild(doneNote);
+    }
+
+    // 6. Opening / Endgame Insights, Accuracy Summary & Variation Comparison
+    if (settings.analysisShowInsights !== false && ins) {
+      const insBox = document.createElement('div');
+      insBox.className = 'ca-analysis-insights';
+      insBox.id = 'ca-analysis-insights';
+
+      for (const line of ins.insights) {
+        const p = document.createElement('div');
+        p.className = 'ca-insight-line';
+        p.textContent = line;
+        insBox.appendChild(p);
+      }
+
+      if (summary.evaluatedPlies > 0 && (summary.whiteAccuracy != null || summary.blackAccuracy != null)) {
+        const met = document.createElement('div');
+        met.className = 'ca-analysis-metrics';
+        const wText = summary.whiteAccuracy != null ? `W Acc ${summary.whiteAccuracy}% (${summary.whiteACPL} ACPL)` : 'W —';
+        const bText = summary.blackAccuracy != null ? `B Acc ${summary.blackAccuracy}% (${summary.blackACPL} ACPL)` : 'B —';
+        const wEl = document.createElement('span');
+        wEl.textContent = wText;
+        const bEl = document.createElement('span');
+        bEl.textContent = bText;
+        met.appendChild(wEl);
+        met.appendChild(bEl);
+        insBox.appendChild(met);
+      }
+
+      if (variationExplorer && !variationExplorer.isAtAnchor()) {
+        const aHit = cache ? cache.getByFenAny(variationExplorer.anchorFen) : null;
+        const eHit = cache ? cache.getByFenAny(activeFen) : null;
+        const cmp = anApi.comparePositions(
+          variationExplorer.anchorFen,
+          aHit?.result?.lines?.[0]?.score || null,
+          activeFen,
+          eHit?.result?.lines?.[0]?.score || (lastRawLines?.[0]?.score || null),
+          variationExplorer.currentNode()?.san || ''
+        );
+        if (cmp) {
+          const cmpEl = document.createElement('div');
+          cmpEl.className = 'ca-insight-compare';
+          cmpEl.id = 'ca-analysis-compare';
+          cmpEl.textContent = `Compare vs Anchor (${cmp.anchorEvalText} → ${cmp.exploredEvalText}): ${cmp.summary}`;
+          insBox.appendChild(cmpEl);
+        }
+      }
+
+      panel.appendChild(insBox);
+    }
+
+    // 7. Milestone 9: AI Explanations & Chess Learning Assistant
+    renderCoachCard(panel, shadowRoot, {
+      activeFen,
+      activePly,
+      summary,
+      settings,
+      cache,
+      startFen,
+      activePlayerColor: detectPlayerColor(),
+    });
+  }
+
+  function renderCoachCard(panel, shadowRoot, ctx) {
+    const cApi = coachApi();
+    const chess = chessApi();
+    const settings = ctx.settings || getSettings();
+    if (!cApi || !chess || settings.aiCoachEnabled === false) return;
+
+    const { activeFen, activePly, summary, cache, startFen, activePlayerColor } = ctx;
+    const activeMatchesLast = lastRawLines && lastRawLines.length > 0 &&
+      (!lastAnalyzedFEN || fenPositionKey(lastAnalyzedFEN) === fenPositionKey(activeFen));
+    const activeCacheHit = cache ? cache.getByFenAny(activeFen) : null;
+    const activeLines = activeMatchesLast ? lastRawLines : (activeCacheHit?.result?.lines || null);
+
+    // Resolve played move context when inspecting a game ply or exploration variation move
+    let moveCtx = null;
+    if (variationExplorer && !variationExplorer.isAtAnchor()) {
+      const vc = variationExplorer.getCursor();
+      const vMoves = variationExplorer.getLineMoves();
+      const curNode = vMoves[vc - 1];
+      if (curNode) {
+        const fenBefore = vc <= 1 ? variationExplorer.anchorFen : (vMoves[vc - 2]?.fen || variationExplorer.anchorFen);
+        const beforeRes = cache ? cache.getByFenAny(fenBefore)?.result : null;
+        const afterRes = activeLines ? { lines: activeLines } : (cache ? cache.getByFenAny(activeFen)?.result : null);
+        moveCtx = { fenBefore, uciOrSan: curNode.uci || curNode.san, san: curNode.san, beforeRes, afterRes };
+      }
+    } else if (activePly > 0 && gameMoves[activePly - 1]) {
+      const mv = gameMoves[activePly - 1];
+      const beforeRes = cache ? cache.getByFenAny(mv.fenBefore)?.result : null;
+      const afterRes = activeLines ? { lines: activeLines } : (cache ? cache.getByFenAny(mv.fenAfter)?.result : null);
+      moveCtx = { fenBefore: mv.fenBefore, uciOrSan: mv.uci || mv.san, san: mv.san, beforeRes, afterRes };
+    }
+
+    let resolvedAction = coachActionMode;
+    if (resolvedAction === 'auto') {
+      const isForcedSingle = !!(moveCtx && moveCtx.fenBefore && chess.generateLegalMoves(moveCtx.fenBefore).length === 1);
+      resolvedAction = (moveCtx && (moveCtx.beforeRes || isForcedSingle)) ? 'move' : 'position';
+    }
+    if (resolvedAction === 'move' && !moveCtx) resolvedAction = 'position';
+
+    const level = settings.learningLevel || 'intermediate';
+    const detail = settings.explanationDetail || 'concise';
+    const cCache = getCoachCache();
+
+    const sigLines = (arr) => (Array.isArray(arr) && arr[0])
+      ? `${arr.length}:${arr[0].pv?.[0] || ''}:${arr[0].depth || 0}:${arr[0].score?.value ?? ''}`
+      : 'none';
+
+    const cacheParts = {
+      kind: resolvedAction,
+      fen: activeFen,
+      playedUci: moveCtx ? `${moveCtx.fenBefore}|${moveCtx.uciOrSan}` : '-',
+      evalSig: `${sigLines(activeLines)}|${sigLines(moveCtx?.beforeRes?.lines)}|${sigLines(moveCtx?.afterRes?.lines)}`,
+      level,
+      detail,
+      pairKey: `${coachCompareIdxA}-${coachCompareIdxB}`,
+      playerColor: activePlayerColor,
+    };
+
+    let coachRes = cCache ? cCache.get(cacheParts) : null;
+    if (!coachRes) {
+      if (resolvedAction === 'move' && moveCtx) {
+        coachRes = cApi.explainMove({
+          fenBefore: moveCtx.fenBefore,
+          playedUciOrSan: moveCtx.uciOrSan,
+          engineLinesBefore: moveCtx.beforeRes?.lines || null,
+          engineLinesAfter: moveCtx.afterRes?.lines || null,
+          bestMoveBefore: moveCtx.beforeRes?.bestMove || null,
+          playerColor: activePlayerColor,
+          learningLevel: level,
+          detail,
+        });
+      } else if (resolvedAction === 'compare') {
+        const cmpCount = Array.isArray(activeLines) ? activeLines.length : 0;
+        const safeA = Math.min(Math.max(0, coachCompareIdxA), Math.max(0, cmpCount - 1));
+        const safeB = Math.min(Math.max(0, coachCompareIdxB === safeA && cmpCount > 1 ? (safeA === 0 ? 1 : 0) : coachCompareIdxB), Math.max(0, cmpCount - 1));
+        coachCompareIdxA = safeA;
+        coachCompareIdxB = safeB;
+        coachRes = cApi.compareCandidates({
+          fen: activeFen,
+          engineLines: activeLines,
+          primaryIdx: safeA,
+          secondaryIdx: safeB,
+          learningLevel: level,
+          detail,
+        });
+      } else {
+        coachRes = cApi.explainPosition({
+          fen: activeFen,
+          engineLines: activeLines,
+          historyMoves: gameMoves.slice(0, activePly),
+          playerColor: activePlayerColor,
+          learningLevel: level,
+          detail,
+        });
+      }
+      if (cCache && coachRes) cCache.set(cacheParts, coachRes);
+    }
+
+    // Optional Layer 2 LLM enhancement ONLY if user explicitly enabled AND consented AND an endpoint exists
+    const extEndpoint = window.__chessio && window.__chessio.coachBackendEndpoint;
+    if (settings.llmProviderEnabled && settings.externalAnalysisConsent && extEndpoint && coachRes && coachRes.ok && !coachRes.llmEnhanced) {
+      const genAtStart = coachGenerationId;
+      cApi.enhanceExplanationWithLLM(coachRes, {
+        settings,
+        backendEndpoint: extEndpoint,
+        fetchImpl: typeof fetch === 'function' ? fetch.bind(window) : null,
+      }).then((enhancedResp) => {
+        if (genAtStart !== coachGenerationId || !enhancedResp || !enhancedResp.usedExternalLLM || !enhancedResp.result) return;
+        const nextCoach = {
+          ...enhancedResp.result,
+          shortSummary: enhancedResp.result.llmSummary || enhancedResp.result.shortSummary,
+          llmEnhanced: true,
+        };
+        if (cCache) cCache.set(cacheParts, nextCoach);
+        const ui = window.__chessAssistantUI;
+        if (ui && ui.shadowRoot && getSettings().advancedAnalysis) refreshAnalysisPanel(ui.shadowRoot);
+      });
+    }
+
+    const card = document.createElement('div');
+    card.className = 'ca-coach-card';
+    card.id = 'ca-coach-card';
+
+    const head = document.createElement('div');
+    head.className = 'ca-coach-head';
+
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'ca-coach-title-wrap';
+    const titleEl = document.createElement('span');
+    titleEl.className = 'ca-coach-title';
+    titleEl.textContent = 'AI Coach';
+    titleWrap.appendChild(titleEl);
+
+    const badgeEl = document.createElement('span');
+    const tone = (coachRes && coachRes.classification && coachRes.classification.tone) || 'info';
+    badgeEl.className = `ca-coach-badge ca-tone-${tone}`;
+    badgeEl.id = 'ca-coach-badge';
+    badgeEl.textContent = (coachRes && coachRes.classification && coachRes.classification.badgeLabel)
+      || (coachRes && coachRes.missingEngine ? 'Needs Engine' : 'Ready');
+    titleWrap.appendChild(badgeEl);
+    head.appendChild(titleWrap);
+
+    const headCtrl = document.createElement('div');
+    headCtrl.className = 'ca-coach-controls';
+    for (const lv of [
+      { id: 'beginner', text: 'Beg', title: 'Beginner explanations' },
+      { id: 'intermediate', text: 'Int', title: 'Intermediate explanations' },
+      { id: 'advanced', text: 'Adv', title: 'Advanced explanations' },
+    ]) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `ca-coach-btn${level === lv.id ? ' ca-active' : ''}`;
+      b.dataset.coachLevel = lv.id;
+      b.textContent = lv.text;
+      b.title = lv.title;
+      headCtrl.appendChild(b);
+    }
+
+    const qaBtn = document.createElement('button');
+    qaBtn.type = 'button';
+    qaBtn.className = `ca-coach-btn${settings.coachModeEnabled ? ' ca-active' : ''}`;
+    qaBtn.id = 'ca-coach-qa-toggle';
+    qaBtn.textContent = 'Coach';
+    qaBtn.title = 'Interactive Coach Q&A mode';
+    headCtrl.appendChild(qaBtn);
+    head.appendChild(headCtrl);
+    card.appendChild(head);
+
+    const actionsRow = document.createElement('div');
+    actionsRow.className = 'ca-coach-actions';
+    for (const act of [
+      { id: 'position', text: 'Explain Position', disabled: false },
+      { id: 'move', text: 'Explain Move', disabled: !moveCtx },
+      { id: 'compare', text: 'Compare Moves', disabled: false },
+    ]) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `ca-coach-btn${resolvedAction === act.id ? ' ca-active' : ''}`;
+      b.dataset.coachAction = act.id;
+      b.textContent = act.text;
+      if (act.disabled) {
+        b.disabled = true;
+        b.title = 'Select a played move in timeline first';
+      }
+      actionsRow.appendChild(b);
+    }
+    const detailBtn = document.createElement('button');
+    detailBtn.type = 'button';
+    detailBtn.className = `ca-coach-btn${detail === 'detailed' ? ' ca-active' : ''}`;
+    detailBtn.id = 'ca-coach-detail-toggle';
+    detailBtn.textContent = detail === 'detailed' ? 'Detailed' : 'Concise';
+    actionsRow.appendChild(detailBtn);
+    card.appendChild(actionsRow);
+
+    if (settings.coachModeEnabled) {
+      if (!coachQuestionState || coachQuestionState.fen !== activeFen || coachQuestionState.learningLevel !== level) {
+        coachQuestionState = cApi.createCoachQuestion({
+          fen: activeFen,
+          engineLines: activeLines,
+          learningLevel: level,
+        });
+      }
+      const qBox = document.createElement('div');
+      qBox.className = 'ca-coach-question-box';
+      qBox.id = 'ca-coach-question-box';
+
+      if (coachQuestionState && coachQuestionState.ok) {
+        const qPrompt = document.createElement('div');
+        qPrompt.className = 'ca-coach-q-prompt';
+        qPrompt.textContent = coachQuestionState.prompt;
+        qBox.appendChild(qPrompt);
+
+        const choicesRow = document.createElement('div');
+        choicesRow.className = 'ca-coach-q-choices';
+        for (const ch of coachQuestionState.choiceCandidates) {
+          const cb = document.createElement('button');
+          cb.type = 'button';
+          cb.className = `ca-coach-btn${coachSelectedChoiceUci === ch.uci ? ' ca-active' : ''}`;
+          cb.dataset.coachChoice = ch.uci;
+          cb.textContent = ch.san;
+          choicesRow.appendChild(cb);
+        }
+        qBox.appendChild(choicesRow);
+
+        const inpRow = document.createElement('div');
+        inpRow.className = 'ca-coach-input-row';
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.className = 'ca-coach-input';
+        inp.id = 'ca-coach-reason-input';
+        inp.placeholder = 'Your reasoning (e.g., fork, pin, center, safety)…';
+        inpRow.appendChild(inp);
+
+        const subBtn = document.createElement('button');
+        subBtn.type = 'button';
+        subBtn.className = 'ca-coach-btn ca-active';
+        subBtn.id = 'ca-coach-submit-btn';
+        subBtn.textContent = 'Check';
+        inpRow.appendChild(subBtn);
+
+        const revBtn = document.createElement('button');
+        revBtn.type = 'button';
+        revBtn.className = 'ca-coach-btn';
+        revBtn.id = 'ca-coach-reveal-btn';
+        revBtn.textContent = 'Reveal';
+        inpRow.appendChild(revBtn);
+        qBox.appendChild(inpRow);
+
+        if (coachLastAnswer && coachLastAnswer.ok) {
+          const fb = document.createElement('div');
+          fb.className = 'ca-coach-feedback';
+          fb.id = 'ca-coach-feedback';
+          fb.textContent = `${coachLastAnswer.verdict}: ${coachLastAnswer.understoodText} ${coachLastAnswer.correctionText}`.trim();
+          qBox.appendChild(fb);
+        }
+      } else {
+        const qMiss = document.createElement('div');
+        qMiss.className = 'ca-coach-q-prompt';
+        qMiss.textContent = (coachQuestionState && coachQuestionState.error) || 'Analyze this position with Stockfish first to start Coach Q&A.';
+        qBox.appendChild(qMiss);
+      }
+      card.appendChild(qBox);
+    }
+
+    if (resolvedAction === 'compare' && coachRes && coachRes.ok && Array.isArray(coachRes.candidates) && coachRes.candidates.length >= 2) {
+      const cmpRow = document.createElement('div');
+      cmpRow.className = 'ca-coach-compare-row';
+      const selA = document.createElement('select');
+      selA.className = 'ca-coach-select';
+      selA.id = 'ca-coach-cmp-a';
+      const selB = document.createElement('select');
+      selB.className = 'ca-coach-select';
+      selB.id = 'ca-coach-cmp-b';
+
+      coachRes.candidates.forEach((cand, idx) => {
+        const label = `#${cand.rank} ${cand.san} (${cand.evalText})`;
+        const oA = document.createElement('option');
+        oA.value = String(idx);
+        oA.textContent = label;
+        if (idx === coachCompareIdxA) oA.selected = true;
+        selA.appendChild(oA);
+
+        const oB = document.createElement('option');
+        oB.value = String(idx);
+        oB.textContent = label;
+        if (idx === coachCompareIdxB) oB.selected = true;
+        selB.appendChild(oB);
+      });
+
+      const vsEl = document.createElement('span');
+      vsEl.textContent = 'vs';
+      cmpRow.appendChild(selA);
+      cmpRow.appendChild(vsEl);
+      cmpRow.appendChild(selB);
+      card.appendChild(cmpRow);
+    }
+
+    if (!coachRes || !coachRes.ok) {
+      const errEl = document.createElement('div');
+      errEl.className = 'ca-coach-summary';
+      errEl.id = 'ca-coach-summary-text';
+      errEl.textContent = (coachRes && coachRes.error) || 'Run Stockfish analysis to generate an explanation.';
+      card.appendChild(errEl);
+
+      if (coachRes && coachRes.missingEngine) {
+        const runBtn = document.createElement('button');
+        runBtn.type = 'button';
+        runBtn.className = 'ca-coach-btn ca-active';
+        runBtn.id = 'ca-coach-run-engine';
+        runBtn.textContent = 'Analyze Position Now';
+        card.appendChild(runBtn);
+      }
+    } else {
+      const sumEl = document.createElement('div');
+      sumEl.className = 'ca-coach-summary';
+      sumEl.id = 'ca-coach-summary-text';
+      sumEl.textContent = coachRes.shortSummary;
+      card.appendChild(sumEl);
+
+      if (coachRes.sections || coachRes.bestSan || coachRes.evalText || coachRes.evalBeforeText) {
+        const metaRow = document.createElement('div');
+        metaRow.className = 'ca-coach-eval-meta';
+        const leftMeta = document.createElement('span');
+        leftMeta.textContent = coachRes.evalBeforeText && coachRes.evalAfterText
+          ? `Engine eval: ${coachRes.evalBeforeText} → ${coachRes.evalAfterText}`
+          : (coachRes.kind === 'compare' && coachRes.primary && coachRes.secondary
+            ? `Edge: ${coachRes.bestSan || '—'} (${coachRes.primary.evalText} vs ${coachRes.secondary.evalText})`
+            : `Engine eval: ${coachRes.evalText || (coachRes.terminal ? 'Terminal' : 'Verified')} · Best ${coachRes.bestSan || '—'}`);
+        metaRow.appendChild(leftMeta);
+
+        const expBtn = document.createElement('button');
+        expBtn.type = 'button';
+        expBtn.className = 'ca-coach-btn';
+        expBtn.id = 'ca-coach-expand-btn';
+        const showFull = detail === 'detailed' || coachExpanded;
+        expBtn.textContent = showFull ? 'Collapse' : 'Breakdown';
+        metaRow.appendChild(expBtn);
+        card.appendChild(metaRow);
+      }
+
+      const showFull = detail === 'detailed' || coachExpanded;
+      if (showFull && coachRes.sections) {
+        const secWrap = document.createElement('div');
+        secWrap.className = 'ca-coach-sections';
+        secWrap.id = 'ca-coach-sections';
+        for (const [lbl, val] of [
+          ['What Happened', coachRes.sections.whatHappened],
+          ['Why Good / Bad', coachRes.sections.whyGoodOrBad],
+          ['Alternative & PV', coachRes.sections.alternative],
+          ['Consequence', coachRes.sections.consequence],
+          ['Lesson', coachRes.sections.lesson],
+        ]) {
+          if (!val) continue;
+          const row = document.createElement('div');
+          row.className = 'ca-coach-section-row';
+          const lEl = document.createElement('span');
+          lEl.className = 'ca-coach-section-label';
+          lEl.textContent = lbl;
+          const vEl = document.createElement('span');
+          vEl.textContent = val;
+          row.appendChild(lEl);
+          row.appendChild(vEl);
+          secWrap.appendChild(row);
+        }
+        card.appendChild(secWrap);
+      }
+    }
+
+    if (gameMoves.length > 0) {
+      const review = cApi.buildGameReviewPlan({
+        startFen,
+        moves: gameMoves,
+        gameSummary: summary,
+        playerColor: activePlayerColor,
+        headers: gameHeaders,
+        learningLevel: level,
+      });
+      if (review && review.ok) {
+        const revBox = document.createElement('div');
+        revBox.className = 'ca-coach-review-box';
+        revBox.id = 'ca-coach-review-box';
+
+        const rTabs = document.createElement('div');
+        rTabs.className = 'ca-coach-tabs';
+        for (const t of [
+          { id: 'summary', text: 'Game Summary' },
+          { id: 'moments', text: 'Critical Moments' },
+          { id: 'plan', text: 'Improvement Plan' },
+        ]) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = `ca-coach-btn${coachReviewTab === t.id ? ' ca-active' : ''}`;
+          b.dataset.coachReviewTab = t.id;
+          b.textContent = t.text;
+          rTabs.appendChild(b);
+        }
+        revBox.appendChild(rTabs);
+
+        if (coachReviewTab === 'moments') {
+          const mList = document.createElement('div');
+          mList.className = 'ca-coach-review-list';
+          const combined = [
+            ...review.momentsTab.criticalMoments.map((m) => ({ ply: m.ply, text: m.headline })),
+            ...review.momentsTab.missedOpportunities,
+          ];
+          if (combined.length === 0) {
+            const p = document.createElement('div');
+            p.className = 'ca-coach-disclosure';
+            p.textContent = review.missingEvals ? 'Run Scan first to locate critical turning points.' : 'No sharp mistakes or missed tactics recorded in scanned moves.';
+            mList.appendChild(p);
+          } else {
+            for (const item of combined.slice(0, 6)) {
+              const mb = document.createElement('button');
+              mb.type = 'button';
+              mb.className = 'ca-coach-moment-btn';
+              mb.dataset.anPly = String(item.ply);
+              const tSpan = document.createElement('span');
+              tSpan.textContent = item.text;
+              const jSpan = document.createElement('span');
+              jSpan.textContent = 'Jump';
+              mb.appendChild(tSpan);
+              mb.appendChild(jSpan);
+              mList.appendChild(mb);
+            }
+          }
+          revBox.appendChild(mList);
+        } else if (coachReviewTab === 'plan') {
+          const pList = document.createElement('div');
+          pList.className = 'ca-coach-review-list';
+          const bullets = [
+            ...review.planTab.tacticalWeaknesses,
+            ...review.planTab.positionalWeaknesses,
+            ...review.planTab.recommendations,
+          ];
+          for (const txt of bullets.slice(0, 6)) {
+            const p = document.createElement('div');
+            p.className = 'ca-coach-section-row';
+            p.textContent = `• ${txt}`;
+            pList.appendChild(p);
+          }
+          revBox.appendChild(pList);
+        } else {
+          const sList = document.createElement('div');
+          sList.className = 'ca-coach-review-list';
+          for (const txt of [
+            review.summaryTab.headline,
+            review.summaryTab.openingAssessment,
+            review.summaryTab.middlegameAssessment,
+            review.summaryTab.endgameAssessment,
+          ]) {
+            const p = document.createElement('div');
+            p.className = 'ca-coach-section-row';
+            p.textContent = txt;
+            sList.appendChild(p);
+          }
+          revBox.appendChild(sList);
+        }
+
+        const disc = document.createElement('div');
+        disc.className = 'ca-coach-disclosure';
+        disc.id = 'ca-coach-review-badges';
+        disc.textContent = `${review.badges.engineEval} · ${review.badges.accuracyEstimate} · ${review.badges.interpretation}`;
+        revBox.appendChild(disc);
+        card.appendChild(revBox);
+      }
+    }
+
+    panel.appendChild(card);
   }
 
   /**
@@ -2192,12 +5213,15 @@
     drawer.className = 'ca-settings-drawer';
     drawer.id = 'ca-settings-drawer';
 
-    // Tab Switcher: Engine Center | Panel Settings
+    // Tab Switcher: Engine | Suggest | Analysis | Train | Panel
     const tabs = document.createElement('div');
     tabs.className = 'ca-drawer-tabs';
     for (const t of [
-      { id: 'engine', label: 'Engine Center' },
-      { id: 'panel', label: 'Appearance & Panel' },
+      { id: 'engine', label: 'Engine' },
+      { id: 'assist', label: 'Suggest' },
+      { id: 'analysis', label: 'Analysis' },
+      { id: 'train', label: 'Train' },
+      { id: 'panel', label: 'Panel' },
     ]) {
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -2247,6 +5271,28 @@
 
     const modeSec = document.createElement('div');
     modeSec.className = 'ca-setting-section';
+
+    const engineModeRow = document.createElement('div');
+    engineModeRow.className = 'ca-setting-row';
+    const engineModeLbl = document.createElement('span');
+    engineModeLbl.textContent = 'Mode';
+    const engineModePills = document.createElement('div');
+    engineModePills.className = 'ca-pill-group';
+    for (const em of [
+      { id: 'engine', label: 'Engine' },
+      { id: 'human', label: 'Human' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.settingEngineMode = em.id;
+      p.textContent = em.label;
+      engineModePills.appendChild(p);
+    }
+    engineModeRow.appendChild(engineModeLbl);
+    engineModeRow.appendChild(engineModePills);
+    modeSec.appendChild(engineModeRow);
+
     const modeRow = document.createElement('div');
     modeRow.className = 'ca-setting-row';
     const modeLbl = document.createElement('span');
@@ -2301,25 +5347,119 @@
     hashRow.appendChild(hashPills);
     modeSec.appendChild(hashRow);
 
+    const humanSec = document.createElement('div');
+    humanSec.className = 'ca-setting-section ca-human-settings ca-hidden';
+    humanSec.id = 'ca-human-settings';
+
+    const humanHeader = document.createElement('div');
+    humanHeader.className = 'ca-human-header';
+    const humanTitle = document.createElement('span');
+    humanTitle.className = 'ca-setting-title';
+    humanTitle.textContent = 'Human Mode Simulation';
+    const humanBadge = document.createElement('span');
+    humanBadge.className = 'ca-human-badge';
+    humanBadge.id = 'ca-human-rating-badge';
+    humanBadge.textContent = '~1000 (800–1200)';
+    humanHeader.appendChild(humanTitle);
+    humanHeader.appendChild(humanBadge);
+    humanSec.appendChild(humanHeader);
+
+    const skillCol = document.createElement('div');
+    skillCol.className = 'ca-setting-col';
+    const skillLbl = document.createElement('span');
+    skillLbl.textContent = 'Skill Level';
+    const skillPills = document.createElement('div');
+    skillPills.className = 'ca-pill-group';
+    for (const sk of [
+      { id: 'beginner', label: 'Beginner' },
+      { id: 'intermediate', label: 'Intermediate' },
+      { id: 'advanced', label: 'Advanced' },
+      { id: 'expert', label: 'Expert' },
+      { id: 'custom', label: 'Custom' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.settingHumanSkill = sk.id;
+      p.textContent = sk.label;
+      skillPills.appendChild(p);
+    }
+    skillCol.appendChild(skillLbl);
+    skillCol.appendChild(skillPills);
+    humanSec.appendChild(skillCol);
+
+    const customRow = document.createElement('div');
+    customRow.className = 'ca-setting-row ca-hidden';
+    customRow.id = 'ca-human-custom-row';
+    const customLbl = document.createElement('span');
+    customLbl.textContent = 'Target Rating';
+    const customSlider = document.createElement('input');
+    customSlider.type = 'range';
+    customSlider.className = 'ca-slider';
+    customSlider.id = 'ca-human-rating-slider';
+    customSlider.min = '400';
+    customSlider.max = '2400';
+    customSlider.step = '50';
+    const customVal = document.createElement('span');
+    customVal.className = 'ca-slider-val';
+    customVal.id = 'ca-human-rating-val';
+    customVal.textContent = '1200';
+    customRow.appendChild(customLbl);
+    customRow.appendChild(customSlider);
+    customRow.appendChild(customVal);
+    humanSec.appendChild(customRow);
+
+    const styleCol = document.createElement('div');
+    styleCol.className = 'ca-setting-col';
+    const styleLbl = document.createElement('span');
+    styleLbl.textContent = 'Playing Style';
+    const stylePills = document.createElement('div');
+    stylePills.className = 'ca-pill-group';
+    for (const st of [
+      { id: 'balanced', label: 'Balanced' },
+      { id: 'aggressive', label: 'Aggressive' },
+      { id: 'defensive', label: 'Defensive' },
+      { id: 'positional', label: 'Positional' },
+      { id: 'tactical', label: 'Tactical' },
+      { id: 'risky', label: 'Risky' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.settingHumanStyle = st.id;
+      p.textContent = st.label;
+      stylePills.appendChild(p);
+    }
+    styleCol.appendChild(styleLbl);
+    styleCol.appendChild(stylePills);
+    humanSec.appendChild(styleCol);
+
+    const humanSummary = document.createElement('div');
+    humanSummary.className = 'ca-human-summary';
+    humanSummary.id = 'ca-human-summary';
+    humanSec.appendChild(humanSummary);
+
     const strengthNote = document.createElement('div');
     strengthNote.className = 'ca-setting-note';
-    strengthNote.textContent = 'Elo dropdown uses Stockfish Skill Level + depth/time limits (approximate strength, not calibrated Human Mode). Eval bar shows White-positive pawns (+ White, - Black).';
+    strengthNote.id = 'ca-engine-strength-note';
+    strengthNote.textContent = 'Elo dropdown uses Stockfish Skill Level + depth/time limits (approximate strength, not calibrated Elo). Eval bar shows White-positive pawns (+ White, - Black).';
 
     enginePane.appendChild(statusSec);
     enginePane.appendChild(modeSec);
+    enginePane.appendChild(humanSec);
     enginePane.appendChild(strengthNote);
 
-    // ── Pane 2: Panel Settings (Milestone 2) ──────────────────────────────
+    // ── Pane 2: Panel Settings & Personalization (Milestones 2 & 8) ─────────
     const panelPane = document.createElement('div');
     panelPane.className = 'ca-drawer-pane';
     panelPane.dataset.drawerPane = 'panel';
 
-    // 1. Layout & Docking
+    // 1. Layout, Dimensions & Docking
     const layoutSec = document.createElement('div');
     layoutSec.className = 'ca-setting-section';
     const layoutTitle = document.createElement('div');
     layoutTitle.className = 'ca-setting-title';
-    layoutTitle.textContent = 'Layout & Docking';
+    layoutTitle.textContent = 'Layout, Size & Docking';
     layoutSec.appendChild(layoutTitle);
 
     const layoutRow = document.createElement('div');
@@ -2331,6 +5471,7 @@
       { id: 'compact', label: 'Compact' },
     ]) {
       const p = document.createElement('button');
+      p.type = 'button';
       p.className = 'ca-pill';
       p.dataset.settingLayout = m.id;
       p.textContent = m.label;
@@ -2345,39 +5486,156 @@
       { id: 'bottom-right', label: '↘' },
     ]) {
       const p = document.createElement('button');
+      p.type = 'button';
       p.className = 'ca-pill';
       p.dataset.settingDock = d.id;
       p.title = `Dock ${d.id}`;
       p.textContent = d.label;
       dockPills.appendChild(p);
     }
+    const resetPosBtn = document.createElement('button');
+    resetPosBtn.type = 'button';
+    resetPosBtn.className = 'ca-pill';
+    resetPosBtn.id = 'ca-reset-pos';
+    resetPosBtn.title = 'Re-dock panel to top-right';
+    resetPosBtn.textContent = 'Center/Dock';
+    dockPills.appendChild(resetPosBtn);
     layoutRow.appendChild(modePills);
     layoutRow.appendChild(dockPills);
     layoutSec.appendChild(layoutRow);
 
-    // 2. Theme Presets
+    const densityRow = document.createElement('div');
+    densityRow.className = 'ca-setting-row';
+    const denLbl = document.createElement('span');
+    denLbl.textContent = 'Density';
+    const denPills = document.createElement('div');
+    denPills.className = 'ca-pill-group';
+    for (const dn of [
+      { id: 'comfortable', label: 'Comfortable' },
+      { id: 'compact', label: 'Tight' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.settingDensity = dn.id;
+      p.textContent = dn.label;
+      denPills.appendChild(p);
+    }
+    densityRow.appendChild(denLbl);
+    densityRow.appendChild(denPills);
+    layoutSec.appendChild(densityRow);
+
+    const widthRow = document.createElement('div');
+    widthRow.className = 'ca-setting-row';
+    const wLbl = document.createElement('span');
+    wLbl.textContent = 'Panel Width';
+    const wInput = document.createElement('input');
+    wInput.type = 'range';
+    wInput.min = '280';
+    wInput.max = '520';
+    wInput.step = '4';
+    wInput.id = 'ca-width-slider';
+    wInput.className = 'ca-slider';
+    const wVal = document.createElement('span');
+    wVal.id = 'ca-width-val';
+    wVal.className = 'ca-slider-val';
+    widthRow.appendChild(wLbl);
+    widthRow.appendChild(wInput);
+    widthRow.appendChild(wVal);
+    layoutSec.appendChild(widthRow);
+
+    const heightRow = document.createElement('div');
+    heightRow.className = 'ca-setting-row';
+    const hLbl = document.createElement('span');
+    hLbl.textContent = 'Height';
+    const hInput = document.createElement('input');
+    hInput.type = 'range';
+    hInput.min = '260';
+    hInput.max = '860';
+    hInput.step = '10';
+    hInput.id = 'ca-height-slider';
+    hInput.className = 'ca-slider';
+    const hRight = document.createElement('div');
+    hRight.className = 'ca-setting-split';
+    const hVal = document.createElement('span');
+    hVal.id = 'ca-height-val';
+    hVal.className = 'ca-slider-val';
+    const hAutoBtn = document.createElement('button');
+    hAutoBtn.type = 'button';
+    hAutoBtn.className = 'ca-mini-action';
+    hAutoBtn.id = 'ca-height-auto-btn';
+    hAutoBtn.textContent = 'Auto';
+    hAutoBtn.title = 'Reset panel height to auto-fit content';
+    hRight.appendChild(hVal);
+    hRight.appendChild(hAutoBtn);
+    heightRow.appendChild(hLbl);
+    heightRow.appendChild(hInput);
+    heightRow.appendChild(hRight);
+    layoutSec.appendChild(heightRow);
+
+    // 2. Theme Presets & Accent Colors
     const themeSec = document.createElement('div');
     themeSec.className = 'ca-setting-section';
     const themeTitle = document.createElement('div');
     themeTitle.className = 'ca-setting-title';
-    themeTitle.textContent = 'Theme';
+    themeTitle.textContent = 'Theme & Accent Color';
     themeSec.appendChild(themeTitle);
 
     const themePills = document.createElement('div');
     themePills.className = 'ca-pill-group';
     for (const t of [
-      { id: 'smoked-obsidian', label: 'Obsidian' },
-      { id: 'midnight-slate', label: 'Slate' },
-      { id: 'carbon-emerald', label: 'Emerald' },
-      { id: 'frosted-light', label: 'Light' },
+      { id: 'smoked-obsidian', label: 'Obsidian', swatch: '#0e0f13' },
+      { id: 'midnight-slate', label: 'Slate', swatch: '#0f141e' },
+      { id: 'carbon-emerald', label: 'Carbon', swatch: '#0d1311' },
+      { id: 'graphite-silver', label: 'Graphite', swatch: '#202329' },
+      { id: 'royal-amethyst', label: 'Amethyst', swatch: '#181426' },
+      { id: 'frosted-light', label: 'Light', swatch: '#e2e8f0' },
     ]) {
       const p = document.createElement('button');
-      p.className = 'ca-pill';
+      p.type = 'button';
+      p.className = 'ca-pill ca-swatch-pill';
       p.dataset.settingTheme = t.id;
-      p.textContent = t.label;
+      const dot = document.createElement('span');
+      dot.className = 'ca-swatch-dot';
+      dot.style.background = t.swatch;
+      const txt = document.createElement('span');
+      txt.textContent = t.label;
+      p.appendChild(dot);
+      p.appendChild(txt);
       themePills.appendChild(p);
     }
     themeSec.appendChild(themePills);
+
+    const accentRow = document.createElement('div');
+    accentRow.className = 'ca-setting-col';
+    const accLbl = document.createElement('span');
+    accLbl.textContent = 'Accent Highlight';
+    const accentPills = document.createElement('div');
+    accentPills.className = 'ca-pill-group';
+    for (const a of [
+      { id: 'emerald', label: 'Emerald', swatch: '#4ade80' },
+      { id: 'sky', label: 'Sky', swatch: '#38bdf8' },
+      { id: 'silver', label: 'Silver', swatch: '#e2e8f0' },
+      { id: 'amber', label: 'Gold', swatch: '#fbbf24' },
+      { id: 'violet', label: 'Violet', swatch: '#c084fc' },
+      { id: 'rose', label: 'Rose', swatch: '#fb7185' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill ca-swatch-pill';
+      p.dataset.settingAccent = a.id;
+      const dot = document.createElement('span');
+      dot.className = 'ca-swatch-dot';
+      dot.style.background = a.swatch;
+      const txt = document.createElement('span');
+      txt.textContent = a.label;
+      p.appendChild(dot);
+      p.appendChild(txt);
+      accentPills.appendChild(p);
+    }
+    accentRow.appendChild(accLbl);
+    accentRow.appendChild(accentPills);
+    themeSec.appendChild(accentRow);
 
     // 3. Glass Opacity & Blur
     const glassSec = document.createElement('div');
@@ -2424,7 +5682,105 @@
     glassSec.appendChild(opacityRow);
     glassSec.appendChild(blurRow);
 
-    // 4. Sound & Notifications
+    // 4. Mini-Board & Arrow Customization
+    const boardSec = document.createElement('div');
+    boardSec.className = 'ca-setting-section';
+    const boardTitle = document.createElement('div');
+    boardTitle.className = 'ca-setting-title';
+    boardTitle.textContent = 'Board & Arrows';
+    boardSec.appendChild(boardTitle);
+
+    const boardThemePills = document.createElement('div');
+    boardThemePills.className = 'ca-pill-group';
+    for (const bt of [
+      { id: 'auto', label: 'Theme', light: '#d7dce3', dark: '#6b7d94' },
+      { id: 'classic-wood', label: 'Wood', light: '#e5d5bc', dark: '#9c7a59' },
+      { id: 'slate-blue', label: 'Slate', light: '#dee3e6', dark: '#73899e' },
+      { id: 'tournament-green', label: 'Green', light: '#eeeed2', dark: '#769656' },
+      { id: 'smoked-monochrome', label: 'Mono', light: '#cbd5e1', dark: '#475569' },
+      { id: 'midnight-walnut', label: 'Walnut', light: '#d8c8b4', dark: '#6e523d' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill ca-swatch-pill';
+      p.dataset.settingBoardTheme = bt.id;
+      const sw = document.createElement('span');
+      sw.className = 'ca-board-swatch';
+      const l = document.createElement('span'); l.style.background = bt.light;
+      const d = document.createElement('span'); d.style.background = bt.dark;
+      sw.appendChild(l);
+      sw.appendChild(d);
+      const txt = document.createElement('span');
+      txt.textContent = bt.label;
+      p.appendChild(sw);
+      p.appendChild(txt);
+      boardThemePills.appendChild(p);
+    }
+    boardSec.appendChild(boardThemePills);
+
+    const boardFlagsRow = document.createElement('div');
+    boardFlagsRow.className = 'ca-setting-row';
+    const boardFlagLbl = document.createElement('span');
+    boardFlagLbl.textContent = 'Overlays';
+    const boardFlagPills = document.createElement('div');
+    boardFlagPills.className = 'ca-pill-group';
+    const coordsToggleBtn = document.createElement('button');
+    coordsToggleBtn.type = 'button';
+    coordsToggleBtn.className = 'ca-pill';
+    coordsToggleBtn.id = 'ca-board-coords-toggle';
+    coordsToggleBtn.textContent = 'Coords';
+    const arrowsToggleBtn = document.createElement('button');
+    arrowsToggleBtn.type = 'button';
+    arrowsToggleBtn.className = 'ca-pill';
+    arrowsToggleBtn.id = 'ca-arrows-toggle';
+    arrowsToggleBtn.textContent = 'Arrows';
+    boardFlagPills.appendChild(coordsToggleBtn);
+    boardFlagPills.appendChild(arrowsToggleBtn);
+    boardFlagsRow.appendChild(boardFlagLbl);
+    boardFlagsRow.appendChild(boardFlagPills);
+    boardSec.appendChild(boardFlagsRow);
+
+    const arrowStyleRow = document.createElement('div');
+    arrowStyleRow.className = 'ca-setting-row';
+    const arrowStyleLbl = document.createElement('span');
+    arrowStyleLbl.textContent = 'Arrow Style';
+    const arrowStylePills = document.createElement('div');
+    arrowStylePills.className = 'ca-pill-group';
+    for (const as of [
+      { id: 'classic', label: 'Classic' },
+      { id: 'accent', label: 'Accent' },
+      { id: 'monochrome', label: 'Mono' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.settingArrowStyle = as.id;
+      p.textContent = as.label;
+      arrowStylePills.appendChild(p);
+    }
+    arrowStyleRow.appendChild(arrowStyleLbl);
+    arrowStyleRow.appendChild(arrowStylePills);
+    boardSec.appendChild(arrowStyleRow);
+
+    const arrowOpRow = document.createElement('div');
+    arrowOpRow.className = 'ca-setting-row';
+    const aopLbl = document.createElement('span');
+    aopLbl.textContent = 'Arrow Opacity';
+    const aopInput = document.createElement('input');
+    aopInput.type = 'range';
+    aopInput.min = '35';
+    aopInput.max = '100';
+    aopInput.id = 'ca-arrow-opacity-slider';
+    aopInput.className = 'ca-slider';
+    const aopVal = document.createElement('span');
+    aopVal.id = 'ca-arrow-opacity-val';
+    aopVal.className = 'ca-slider-val';
+    arrowOpRow.appendChild(aopLbl);
+    arrowOpRow.appendChild(aopInput);
+    arrowOpRow.appendChild(aopVal);
+    boardSec.appendChild(arrowOpRow);
+
+    // 5. Sound & Notifications
     const audioSec = document.createElement('div');
     audioSec.className = 'ca-setting-section';
     const audioTitle = document.createElement('div');
@@ -2437,15 +5793,24 @@
     const audioPills = document.createElement('div');
     audioPills.className = 'ca-pill-group';
     const soundBtn = document.createElement('button');
+    soundBtn.type = 'button';
     soundBtn.className = 'ca-pill';
     soundBtn.id = 'ca-sound-toggle';
     soundBtn.textContent = 'Sounds';
     const notifyBtn = document.createElement('button');
+    notifyBtn.type = 'button';
     notifyBtn.className = 'ca-pill';
     notifyBtn.id = 'ca-notify-toggle';
     notifyBtn.textContent = 'Toasts';
+    const testSoundBtn = document.createElement('button');
+    testSoundBtn.type = 'button';
+    testSoundBtn.className = 'ca-pill';
+    testSoundBtn.id = 'ca-sound-test';
+    testSoundBtn.title = 'Preview subtle Web Audio cue at current volume';
+    testSoundBtn.textContent = 'Test';
     audioPills.appendChild(soundBtn);
     audioPills.appendChild(notifyBtn);
+    audioPills.appendChild(testSoundBtn);
 
     const volInput = document.createElement('input');
     volInput.type = 'range';
@@ -2463,13 +5828,44 @@
     audioRow.appendChild(volVal);
     audioSec.appendChild(audioRow);
 
-    // 5. Keyboard Shortcuts
+    const scopeRow = document.createElement('div');
+    scopeRow.className = 'ca-setting-row';
+    const scopeLbl = document.createElement('span');
+    scopeLbl.textContent = 'Cue Events';
+    const scopePills = document.createElement('div');
+    scopePills.className = 'ca-pill-group';
+    for (const sc of [
+      { id: 'all', label: 'All' },
+      { id: 'results', label: 'Results' },
+      { id: 'actions', label: 'Actions' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.settingSoundScope = sc.id;
+      p.textContent = sc.label;
+      scopePills.appendChild(p);
+    }
+    scopeRow.appendChild(scopeLbl);
+    scopeRow.appendChild(scopePills);
+    audioSec.appendChild(scopeRow);
+
+    // 6. Keyboard Shortcuts
     const keySec = document.createElement('div');
     keySec.className = 'ca-setting-section';
+    const keyHeaderRow = document.createElement('div');
+    keyHeaderRow.className = 'ca-setting-row';
     const keyTitle = document.createElement('div');
     keyTitle.className = 'ca-setting-title';
     keyTitle.textContent = 'Shortcuts (click to rebind)';
-    keySec.appendChild(keyTitle);
+    const resetKeysBtn = document.createElement('button');
+    resetKeysBtn.type = 'button';
+    resetKeysBtn.className = 'ca-mini-action';
+    resetKeysBtn.id = 'ca-reset-shortcuts';
+    resetKeysBtn.textContent = 'Reset Keys';
+    keyHeaderRow.appendChild(keyTitle);
+    keyHeaderRow.appendChild(resetKeysBtn);
+    keySec.appendChild(keyHeaderRow);
 
     const shortcutDefs = [
       { key: 'togglePanel', label: 'Toggle Panel' },
@@ -2479,6 +5875,9 @@
       { key: 'pinPanel', label: 'Pin Panel' },
       { key: 'analyzeNow', label: 'Analyze Now' },
       { key: 'stopAnalysis', label: 'Stop Analysis' },
+      { key: 'toggleSuggest', label: 'Suggestion Mode' },
+      { key: 'toggleThreats', label: 'Threat Radar' },
+      { key: 'toggleAnalysis', label: 'Advanced Analysis' },
     ];
     for (const def of shortcutDefs) {
       const row = document.createElement('div');
@@ -2486,6 +5885,7 @@
       const lbl = document.createElement('span');
       lbl.textContent = def.label;
       const btn = document.createElement('button');
+      btn.type = 'button';
       btn.className = 'ca-shortcut-btn';
       btn.dataset.shortcutAction = def.key;
       row.appendChild(lbl);
@@ -2497,19 +5897,463 @@
     const resetRow = document.createElement('div');
     resetRow.className = 'ca-setting-row';
     const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
     resetBtn.className = 'ca-pill';
     resetBtn.id = 'ca-reset-settings';
-    resetBtn.textContent = 'Reset Defaults';
+    resetBtn.textContent = 'Reset All Defaults';
     resetRow.appendChild(resetBtn);
 
     panelPane.appendChild(layoutSec);
     panelPane.appendChild(themeSec);
     panelPane.appendChild(glassSec);
+    panelPane.appendChild(boardSec);
     panelPane.appendChild(audioSec);
     panelPane.appendChild(keySec);
     panelPane.appendChild(resetRow);
 
+    // ── Pane 2: Suggestion Mode & Threat Detection (Milestone 5) ────────────
+    const assistPane = document.createElement('div');
+    assistPane.className = 'ca-drawer-pane';
+    assistPane.dataset.drawerPane = 'assist';
+
+    const sugSec = document.createElement('div');
+    sugSec.className = 'ca-setting-section';
+    const sugTitle = document.createElement('div');
+    sugTitle.className = 'ca-setting-title';
+    sugTitle.textContent = 'Suggestion Mode';
+    sugSec.appendChild(sugTitle);
+
+    const sugRow = document.createElement('div');
+    sugRow.className = 'ca-setting-row';
+    const sugLbl = document.createElement('span');
+    sugLbl.textContent = 'Candidate Explorer';
+    const sugBtn = document.createElement('button');
+    sugBtn.type = 'button';
+    sugBtn.className = 'ca-pill';
+    sugBtn.id = 'ca-assist-suggest-toggle';
+    sugBtn.textContent = 'Off';
+    sugRow.appendChild(sugLbl);
+    sugRow.appendChild(sugBtn);
+
+    const expRow = document.createElement('div');
+    expRow.className = 'ca-setting-row';
+    const expLbl = document.createElement('span');
+    expLbl.textContent = 'Move Explanations';
+    const expBtn = document.createElement('button');
+    expBtn.type = 'button';
+    expBtn.className = 'ca-pill';
+    expBtn.id = 'ca-assist-explain-toggle';
+    expBtn.textContent = 'Shown';
+    expRow.appendChild(expLbl);
+    expRow.appendChild(expBtn);
+
+    const quizRow = document.createElement('div');
+    quizRow.className = 'ca-setting-row';
+    const quizLbl = document.createElement('span');
+    quizLbl.textContent = 'Practice Quiz Mode';
+    const quizDrawerBtn = document.createElement('button');
+    quizDrawerBtn.type = 'button';
+    quizDrawerBtn.className = 'ca-pill';
+    quizDrawerBtn.id = 'ca-assist-quiz-toggle';
+    quizDrawerBtn.textContent = 'Off';
+    quizRow.appendChild(quizLbl);
+    quizRow.appendChild(quizDrawerBtn);
+
+    sugSec.appendChild(sugRow);
+    sugSec.appendChild(expRow);
+    sugSec.appendChild(quizRow);
+
+    const thrSec = document.createElement('div');
+    thrSec.className = 'ca-setting-section';
+    const thrTitle = document.createElement('div');
+    thrTitle.className = 'ca-setting-title';
+    thrTitle.textContent = 'Threat Detection';
+    thrSec.appendChild(thrTitle);
+
+    const thrRow = document.createElement('div');
+    thrRow.className = 'ca-setting-row';
+    const thrLbl = document.createElement('span');
+    thrLbl.textContent = 'Board & Tactical Radar';
+    const thrBtn = document.createElement('button');
+    thrBtn.type = 'button';
+    thrBtn.className = 'ca-pill';
+    thrBtn.id = 'ca-assist-threats-toggle';
+    thrBtn.textContent = 'Off';
+    thrRow.appendChild(thrLbl);
+    thrRow.appendChild(thrBtn);
+    thrSec.appendChild(thrRow);
+
+    const ovCol = document.createElement('div');
+    ovCol.className = 'ca-setting-col';
+    const ovLbl = document.createElement('span');
+    ovLbl.textContent = 'Visible Threat Overlays';
+    const ovPills = document.createElement('div');
+    ovPills.className = 'ca-overlay-toggles';
+    for (const ov of [
+      { id: 'checksAndMates', label: 'Checks / Mates' },
+      { id: 'hanging', label: 'Hanging Pieces' },
+      { id: 'tactics', label: 'Forks / Pins / Skewers' },
+      { id: 'attacked', label: 'Attacked / Defended' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.threatOverlay = ov.id;
+      p.textContent = ov.label;
+      ovPills.appendChild(p);
+    }
+    ovCol.appendChild(ovLbl);
+    ovCol.appendChild(ovPills);
+    thrSec.appendChild(ovCol);
+
+    const assistNote = document.createElement('div');
+    assistNote.className = 'ca-setting-note';
+    assistNote.textContent = 'Click highlighted squares or PV lines to inspect threats and alternative variations. Runs 100% locally.';
+
+    assistPane.appendChild(sugSec);
+    assistPane.appendChild(thrSec);
+    assistPane.appendChild(assistNote);
+
+    // ── Pane 3: Blind Mode & Puzzle Training (Milestone 6) ────────────────
+    const trainPane = document.createElement('div');
+    trainPane.className = 'ca-drawer-pane';
+    trainPane.dataset.drawerPane = 'train';
+
+    const blindSec = document.createElement('div');
+    blindSec.className = 'ca-setting-section';
+    const blindTitle = document.createElement('div');
+    blindTitle.className = 'ca-setting-title';
+    blindTitle.textContent = 'Blind Mode Training';
+    blindSec.appendChild(blindTitle);
+
+    const blindToggleRow = document.createElement('div');
+    blindToggleRow.className = 'ca-setting-row';
+    const blindToggleLbl = document.createElement('span');
+    blindToggleLbl.textContent = 'Blindfold Mask';
+    const blindDrawerToggle = document.createElement('button');
+    blindDrawerToggle.type = 'button';
+    blindDrawerToggle.className = 'ca-pill';
+    blindDrawerToggle.id = 'ca-train-blind-toggle';
+    blindDrawerToggle.textContent = 'Off';
+    blindToggleRow.appendChild(blindToggleLbl);
+    blindToggleRow.appendChild(blindDrawerToggle);
+
+    const blindPresetCol = document.createElement('div');
+    blindPresetCol.className = 'ca-setting-col';
+    const blindPresetLbl = document.createElement('span');
+    blindPresetLbl.textContent = 'Hide Pieces';
+    const blindPresetPills = document.createElement('div');
+    blindPresetPills.className = 'ca-pill-group';
+    for (const bp of [
+      { id: 'hide_all', label: 'Hide All' },
+      { id: 'hide_opponent', label: 'Hide Opponent' },
+      { id: 'hide_own', label: 'Hide Own' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.blindPreset = bp.id;
+      p.textContent = bp.label;
+      blindPresetPills.appendChild(p);
+    }
+    blindPresetCol.appendChild(blindPresetLbl);
+    blindPresetCol.appendChild(blindPresetPills);
+
+    const blindExtraRow = document.createElement('div');
+    blindExtraRow.className = 'ca-setting-row';
+    const blindExtraPills = document.createElement('div');
+    blindExtraPills.className = 'ca-pill-group';
+    const hideCoordsBtn = document.createElement('button');
+    hideCoordsBtn.type = 'button';
+    hideCoordsBtn.className = 'ca-pill';
+    hideCoordsBtn.id = 'ca-train-blind-coords';
+    hideCoordsBtn.textContent = 'Hide Coords';
+    const hideArrowsBtn = document.createElement('button');
+    hideArrowsBtn.type = 'button';
+    hideArrowsBtn.className = 'ca-pill';
+    hideArrowsBtn.id = 'ca-train-blind-arrows';
+    hideArrowsBtn.textContent = 'Hide Arrows';
+    blindExtraPills.appendChild(hideCoordsBtn);
+    blindExtraPills.appendChild(hideArrowsBtn);
+    blindExtraRow.appendChild(blindExtraPills);
+
+    blindSec.appendChild(blindToggleRow);
+    blindSec.appendChild(blindPresetCol);
+    blindSec.appendChild(blindExtraRow);
+
+    const puzSec = document.createElement('div');
+    puzSec.className = 'ca-setting-section';
+    const puzTitle = document.createElement('div');
+    puzTitle.className = 'ca-setting-title';
+    puzTitle.textContent = 'Puzzle Trainer';
+    puzSec.appendChild(puzTitle);
+
+    const puzRow = document.createElement('div');
+    puzRow.className = 'ca-setting-row';
+    const puzLbl = document.createElement('span');
+    puzLbl.textContent = 'Puzzle Mode';
+    const puzDrawerToggle = document.createElement('button');
+    puzDrawerToggle.type = 'button';
+    puzDrawerToggle.className = 'ca-pill';
+    puzDrawerToggle.id = 'ca-train-puzzle-toggle';
+    puzDrawerToggle.textContent = 'Off';
+    puzRow.appendChild(puzLbl);
+    puzRow.appendChild(puzDrawerToggle);
+    puzSec.appendChild(puzRow);
+
+    const diffCol = document.createElement('div');
+    diffCol.className = 'ca-setting-col';
+    const diffLbl = document.createElement('span');
+    diffLbl.textContent = 'Difficulty';
+    const diffPills = document.createElement('div');
+    diffPills.className = 'ca-pill-group';
+    for (const d of [
+      { id: 'all', label: 'All' },
+      { id: 'beginner', label: 'Beginner' },
+      { id: 'intermediate', label: 'Interm.' },
+      { id: 'advanced', label: 'Advanced' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.puzzleDiff = d.id;
+      p.textContent = d.label;
+      diffPills.appendChild(p);
+    }
+    diffCol.appendChild(diffLbl);
+    diffCol.appendChild(diffPills);
+    puzSec.appendChild(diffCol);
+
+    const themeCol = document.createElement('div');
+    themeCol.className = 'ca-setting-col';
+    const themePuzLbl = document.createElement('span');
+    themePuzLbl.textContent = 'Theme';
+    const themePuzPills = document.createElement('div');
+    themePuzPills.className = 'ca-pill-group';
+    for (const pt of [
+      { id: 'all', label: 'All' },
+      { id: 'mate_in_n', label: 'Mate in N' },
+      { id: 'fork', label: 'Fork' },
+      { id: 'pin', label: 'Pin' },
+      { id: 'skewer', label: 'Skewer' },
+      { id: 'discovered_attack', label: 'Discovered' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.puzzleTheme = pt.id;
+      p.textContent = pt.label;
+      themePuzPills.appendChild(p);
+    }
+    themeCol.appendChild(themePuzLbl);
+    themeCol.appendChild(themePuzPills);
+    puzSec.appendChild(themeCol);
+
+    const statsRow = document.createElement('div');
+    statsRow.className = 'ca-setting-row';
+    const statsLabel = document.createElement('span');
+    statsLabel.id = 'ca-train-puzzle-stats';
+    statsLabel.textContent = 'Solved: 0 · Failed: 0 · Best streak: 0';
+    const resetStatsBtn = document.createElement('button');
+    resetStatsBtn.type = 'button';
+    resetStatsBtn.className = 'ca-pill';
+    resetStatsBtn.id = 'ca-train-reset-stats';
+    resetStatsBtn.textContent = 'Clear Stats';
+    statsRow.appendChild(statsLabel);
+    statsRow.appendChild(resetStatsBtn);
+    puzSec.appendChild(statsRow);
+
+    trainPane.appendChild(blindSec);
+    trainPane.appendChild(puzSec);
+
+    // ── Pane 3B: Advanced Analysis (Milestone 7) ──────────────────────────
+    const analysisPane = document.createElement('div');
+    analysisPane.className = 'ca-drawer-pane';
+    analysisPane.dataset.drawerPane = 'analysis';
+
+    const anSec = document.createElement('div');
+    anSec.className = 'ca-setting-section';
+    const anTitle = document.createElement('div');
+    anTitle.className = 'ca-setting-title';
+    anTitle.textContent = 'Advanced Position & Game Analysis';
+    anSec.appendChild(anTitle);
+
+    const anModeRow = document.createElement('div');
+    anModeRow.className = 'ca-setting-row';
+    const anModeLbl = document.createElement('span');
+    anModeLbl.textContent = 'Analysis Workspace';
+    const anModeBtn = document.createElement('button');
+    anModeBtn.type = 'button';
+    anModeBtn.className = 'ca-pill';
+    anModeBtn.id = 'ca-an-toggle';
+    anModeBtn.textContent = 'Off';
+    anModeRow.appendChild(anModeLbl);
+    anModeRow.appendChild(anModeBtn);
+    anSec.appendChild(anModeRow);
+
+    const anDeepRow = document.createElement('div');
+    anDeepRow.className = 'ca-setting-row';
+    const anDeepLbl = document.createElement('span');
+    anDeepLbl.textContent = 'Deep Analysis Depth';
+    const anDeepPills = document.createElement('div');
+    anDeepPills.className = 'ca-pill-group';
+    for (const dd of [20, 22, 24]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.analysisDeepDepth = String(dd);
+      p.textContent = `D${dd}`;
+      anDeepPills.appendChild(p);
+    }
+    anDeepRow.appendChild(anDeepLbl);
+    anDeepRow.appendChild(anDeepPills);
+    anSec.appendChild(anDeepRow);
+
+    const anGraphRow = document.createElement('div');
+    anGraphRow.className = 'ca-setting-row';
+    const anGraphLbl = document.createElement('span');
+    anGraphLbl.textContent = 'Evaluation Graph';
+    const anGraphBtn = document.createElement('button');
+    anGraphBtn.type = 'button';
+    anGraphBtn.className = 'ca-pill';
+    anGraphBtn.id = 'ca-an-graph-toggle';
+    anGraphBtn.textContent = 'Shown';
+    anGraphRow.appendChild(anGraphLbl);
+    anGraphRow.appendChild(anGraphBtn);
+    anSec.appendChild(anGraphRow);
+
+    const anInsRow = document.createElement('div');
+    anInsRow.className = 'ca-setting-row';
+    const anInsLbl = document.createElement('span');
+    anInsLbl.textContent = 'Opening / Endgame Insights';
+    const anInsBtn = document.createElement('button');
+    anInsBtn.type = 'button';
+    anInsBtn.className = 'ca-pill';
+    anInsBtn.id = 'ca-an-insights-toggle';
+    anInsBtn.textContent = 'Shown';
+    anInsRow.appendChild(anInsLbl);
+    anInsRow.appendChild(anInsBtn);
+    anSec.appendChild(anInsRow);
+
+    const anNote = document.createElement('div');
+    anNote.className = 'ca-setting-note';
+    anNote.textContent = 'Click board squares or +PV to explore variations, inspect moves & Eval Graph, or import/export PGN/FEN offline. Results cache per position to avoid redundant searches.';
+    anSec.appendChild(anNote);
+    analysisPane.appendChild(anSec);
+
+    // ── Milestone 9: AI Coach & Privacy Controls inside Analysis Drawer ───
+    const coachSec = document.createElement('div');
+    coachSec.className = 'ca-setting-section';
+    const coachTitle = document.createElement('div');
+    coachTitle.className = 'ca-setting-title';
+    coachTitle.textContent = 'AI Learning Coach & Privacy';
+    coachSec.appendChild(coachTitle);
+
+    const coachEnRow = document.createElement('div');
+    coachEnRow.className = 'ca-setting-row';
+    const coachEnLbl = document.createElement('span');
+    coachEnLbl.textContent = 'AI Coach Explanations';
+    const coachEnBtn = document.createElement('button');
+    coachEnBtn.type = 'button';
+    coachEnBtn.className = 'ca-pill';
+    coachEnBtn.id = 'ca-coach-drawer-toggle';
+    coachEnBtn.textContent = 'Enabled';
+    coachEnRow.appendChild(coachEnLbl);
+    coachEnRow.appendChild(coachEnBtn);
+    coachSec.appendChild(coachEnRow);
+
+    const coachLvRow = document.createElement('div');
+    coachLvRow.className = 'ca-setting-row';
+    const coachLvLbl = document.createElement('span');
+    coachLvLbl.textContent = 'Learning Level';
+    const coachLvPills = document.createElement('div');
+    coachLvPills.className = 'ca-pill-group';
+    for (const lv of [
+      { id: 'beginner', text: 'Beg' },
+      { id: 'intermediate', text: 'Int' },
+      { id: 'advanced', text: 'Adv' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.drawerCoachLevel = lv.id;
+      p.textContent = lv.text;
+      coachLvPills.appendChild(p);
+    }
+    coachLvRow.appendChild(coachLvLbl);
+    coachLvRow.appendChild(coachLvPills);
+    coachSec.appendChild(coachLvRow);
+
+    const coachQaRow = document.createElement('div');
+    coachQaRow.className = 'ca-setting-row';
+    const coachQaLbl = document.createElement('span');
+    coachQaLbl.textContent = 'Interactive Coach Q&A';
+    const coachQaBtn = document.createElement('button');
+    coachQaBtn.type = 'button';
+    coachQaBtn.className = 'ca-pill';
+    coachQaBtn.id = 'ca-coach-qa-drawer-toggle';
+    coachQaBtn.textContent = 'Off';
+    coachQaRow.appendChild(coachQaLbl);
+    coachQaRow.appendChild(coachQaBtn);
+    coachSec.appendChild(coachQaRow);
+
+    const coachDetRow = document.createElement('div');
+    coachDetRow.className = 'ca-setting-row';
+    const coachDetLbl = document.createElement('span');
+    coachDetLbl.textContent = 'Explanation Detail';
+    const coachDetPills = document.createElement('div');
+    coachDetPills.className = 'ca-pill-group';
+    for (const dt of [
+      { id: 'concise', text: 'Concise' },
+      { id: 'detailed', text: 'Detailed' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.drawerCoachDetail = dt.id;
+      p.textContent = dt.text;
+      coachDetPills.appendChild(p);
+    }
+    coachDetRow.appendChild(coachDetLbl);
+    coachDetRow.appendChild(coachDetPills);
+    coachSec.appendChild(coachDetRow);
+
+    const llmRow = document.createElement('div');
+    llmRow.className = 'ca-setting-row';
+    const llmLbl = document.createElement('span');
+    llmLbl.textContent = 'Optional AI Phrasing';
+    const llmBtn = document.createElement('button');
+    llmBtn.type = 'button';
+    llmBtn.className = 'ca-pill';
+    llmBtn.id = 'ca-coach-llm-toggle';
+    llmBtn.textContent = 'Local Only';
+    llmRow.appendChild(llmLbl);
+    llmRow.appendChild(llmBtn);
+    coachSec.appendChild(llmRow);
+
+    const conRow = document.createElement('div');
+    conRow.className = 'ca-setting-row';
+    const conLbl = document.createElement('span');
+    conLbl.textContent = 'External Share Consent';
+    const conBtn = document.createElement('button');
+    conBtn.type = 'button';
+    conBtn.className = 'ca-pill';
+    conBtn.id = 'ca-coach-consent-toggle';
+    conBtn.textContent = 'Declined';
+    conRow.appendChild(conLbl);
+    conRow.appendChild(conBtn);
+    coachSec.appendChild(conRow);
+
+    const coachNote = document.createElement('div');
+    coachNote.className = 'ca-setting-note';
+    coachNote.textContent = 'Explanations are grounded strictly in Stockfish results and work 100% offline. No API keys are stored; optional external phrasing requires explicit consent and sends only sanitized board facts.';
+    coachSec.appendChild(coachNote);
+    analysisPane.appendChild(coachSec);
+
     drawer.appendChild(enginePane);
+    drawer.appendChild(assistPane);
+    drawer.appendChild(analysisPane);
+    drawer.appendChild(trainPane);
     drawer.appendChild(panelPane);
     return drawer;
   }
@@ -2524,6 +6368,44 @@
     shadowRoot.querySelectorAll('[data-setting-theme]').forEach((el) => {
       el.classList.toggle('ca-active', el.dataset.settingTheme === settings.theme);
     });
+    const curAccent = settings.accentColor || 'emerald';
+    shadowRoot.querySelectorAll('[data-setting-accent]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingAccent === curAccent);
+    });
+    const curDensity = settings.panelDensity || 'comfortable';
+    shadowRoot.querySelectorAll('[data-setting-density]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingDensity === curDensity);
+    });
+    const wSlider = shadowRoot.getElementById('ca-width-slider');
+    const wVal = shadowRoot.getElementById('ca-width-val');
+    if (wSlider) wSlider.value = String(settings.width || 336);
+    if (wVal) wVal.textContent = `${settings.width || 336}px`;
+
+    const hSlider = shadowRoot.getElementById('ca-height-slider');
+    const hVal = shadowRoot.getElementById('ca-height-val');
+    const hAutoBtn = shadowRoot.getElementById('ca-height-auto-btn');
+    const hasCustomH = typeof settings.height === 'number' && !Number.isNaN(settings.height);
+    if (hSlider) hSlider.value = String(hasCustomH ? settings.height : 540);
+    if (hVal) hVal.textContent = hasCustomH ? `${settings.height}px` : 'Auto';
+    if (hAutoBtn) hAutoBtn.classList.toggle('ca-active', !hasCustomH);
+
+    const curBoardTheme = settings.boardTheme || 'auto';
+    shadowRoot.querySelectorAll('[data-setting-board-theme]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingBoardTheme === curBoardTheme);
+    });
+    const coordsBtn = shadowRoot.getElementById('ca-board-coords-toggle');
+    if (coordsBtn) coordsBtn.classList.toggle('ca-active', settings.boardShowCoords !== false);
+    const arrowsBtn = shadowRoot.getElementById('ca-arrows-toggle');
+    if (arrowsBtn) arrowsBtn.classList.toggle('ca-active', settings.showArrows !== false);
+    const curArrowStyle = settings.arrowStyle || 'classic';
+    shadowRoot.querySelectorAll('[data-setting-arrow-style]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingArrowStyle === curArrowStyle);
+    });
+    const aopSlider = shadowRoot.getElementById('ca-arrow-opacity-slider');
+    const aopVal = shadowRoot.getElementById('ca-arrow-opacity-val');
+    const aopPct = Math.round((settings.arrowOpacity ?? 0.94) * 100);
+    if (aopSlider) aopSlider.value = String(aopPct);
+    if (aopVal) aopVal.textContent = `${aopPct}%`;
 
     const opSlider = shadowRoot.getElementById('ca-opacity-slider');
     const opVal = shadowRoot.getElementById('ca-opacity-val');
@@ -2544,11 +6426,32 @@
     const volPct = Math.round((settings.soundVolume ?? 0.35) * 100);
     if (volSlider) volSlider.value = String(volPct);
     if (volVal) volVal.textContent = `${volPct}%`;
+    const curScope = settings.soundScope || 'all';
+    shadowRoot.querySelectorAll('[data-setting-sound-scope]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingSoundScope === curScope);
+    });
 
     const activePlayerColor = settings.playerColor || 'auto';
+    const resolvedPlayerColor = detectPlayerColor();
+    const colorSwitchEl = shadowRoot.getElementById('ca-color-switch');
+    if (colorSwitchEl) {
+      colorSwitchEl.dataset.selectedMode = activePlayerColor;
+      colorSwitchEl.dataset.resolvedColor = resolvedPlayerColor;
+    }
     shadowRoot.querySelectorAll('[data-player-color]').forEach((el) => {
       el.classList.toggle('ca-active', el.dataset.playerColor === activePlayerColor);
+      if (el.dataset.playerColor === 'auto') {
+        el.title = activePlayerColor === 'auto'
+          ? `Auto-detect player color (detected: ${resolvedPlayerColor === 'black' ? 'Black ♚' : 'White ♔'})`
+          : 'Auto-detect player color';
+      }
     });
+    const myMovesBtnEl = shadowRoot.getElementById('ca-mymoves-btn');
+    if (myMovesBtnEl) {
+      myMovesBtnEl.title = settings.myMovesOnly
+        ? `Only show ${resolvedPlayerColor === 'black' ? 'Black' : 'White'}'s best moves (hide opponent's)`
+        : 'Showing best move for whoever is to move';
+    }
 
     const autoMode = settings.autoAnalysis !== false ? 'auto' : 'manual';
     shadowRoot.querySelectorAll('[data-setting-auto-analysis]').forEach((el) => {
@@ -2563,12 +6466,189 @@
       el.classList.toggle('ca-active', el.dataset.settingHash === curHash);
     });
 
+    const curEngineMode = settings.engineMode === 'human' ? 'human' : 'engine';
+    shadowRoot.querySelectorAll('[data-setting-engine-mode]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingEngineMode === curEngineMode);
+    });
+    const humanSecEl = shadowRoot.getElementById('ca-human-settings');
+    if (humanSecEl) humanSecEl.classList.toggle('ca-hidden', curEngineMode !== 'human');
+    const strengthNoteEl = shadowRoot.getElementById('ca-engine-strength-note');
+    if (strengthNoteEl) strengthNoteEl.classList.toggle('ca-hidden', curEngineMode === 'human');
+
+    const eloSelectEl = shadowRoot.getElementById('ca-elo-select');
+    if (eloSelectEl) {
+      eloSelectEl.disabled = curEngineMode === 'human';
+      eloSelectEl.title = curEngineMode === 'human'
+        ? 'Strength is controlled by Human Mode in Engine Center'
+        : "Engine strength — match your opponent's Elo";
+    }
+    const bestLblEl = shadowRoot.getElementById('ca-best-label');
+    if (bestLblEl) {
+      bestLblEl.textContent = settings.puzzleMode ? 'Puzzle' : (curEngineMode === 'human' ? 'Human Move' : 'Best Move');
+    }
+
+    const curHumanSkill = settings.humanSkill || 'intermediate';
+    shadowRoot.querySelectorAll('[data-setting-human-skill]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingHumanSkill === curHumanSkill);
+    });
+    const customRowEl = shadowRoot.getElementById('ca-human-custom-row');
+    if (customRowEl) customRowEl.classList.toggle('ca-hidden', curHumanSkill !== 'custom');
+
+    const curCustomRating = settings.humanCustomRating || 1200;
+    const hrSlider = shadowRoot.getElementById('ca-human-rating-slider');
+    const hrVal = shadowRoot.getElementById('ca-human-rating-val');
+    if (hrSlider) hrSlider.value = String(curCustomRating);
+    if (hrVal) hrVal.textContent = String(curCustomRating);
+
+    const curHumanStyle = settings.humanStyle || 'balanced';
+    shadowRoot.querySelectorAll('[data-setting-human-style]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingHumanStyle === curHumanStyle);
+    });
+
+    const hApi = humanApi();
+    const badgeEl = shadowRoot.getElementById('ca-human-rating-badge');
+    const summaryEl = shadowRoot.getElementById('ca-human-summary');
+    if (hApi) {
+      const skProf = hApi.getSkillProfile(curHumanSkill, curCustomRating);
+      const stProf = hApi.getStyleProfile(curHumanStyle);
+      if (badgeEl) {
+        badgeEl.textContent = curHumanSkill === 'custom'
+          ? `Custom · ~${skProf.rating}`
+          : `~${skProf.rating} (${skProf.rangeLabel})`;
+      }
+      if (summaryEl) {
+        summaryEl.textContent = `${skProf.label} · ${stProf.label}: ${skProf.summary} ${stProf.summary} Ratings are approximate simulation targets, not calibrated Elo.`;
+      }
+    }
+
     shadowRoot.querySelectorAll('[data-shortcut-action]').forEach((btn) => {
       const action = btn.dataset.shortcutAction;
       if (!btn.classList.contains('ca-recording')) {
         btn.textContent = (settings.shortcuts && settings.shortcuts[action]) || '—';
       }
     });
+
+    const sugToolbarBtn = shadowRoot.getElementById('ca-suggest-toggle-btn');
+    if (sugToolbarBtn) sugToolbarBtn.classList.toggle('ca-active-suggest', !!settings.suggestionMode);
+    const thrToolbarBtn = shadowRoot.getElementById('ca-threats-toggle-btn');
+    if (thrToolbarBtn) thrToolbarBtn.classList.toggle('ca-active-threats', !!settings.threatDetection);
+
+    const aSugBtn = shadowRoot.getElementById('ca-assist-suggest-toggle');
+    if (aSugBtn) {
+      aSugBtn.classList.toggle('ca-active', !!settings.suggestionMode);
+      aSugBtn.textContent = settings.suggestionMode ? 'Enabled' : 'Off';
+    }
+    const aExpBtn = shadowRoot.getElementById('ca-assist-explain-toggle');
+    if (aExpBtn) {
+      aExpBtn.classList.toggle('ca-active', settings.showExplanations !== false);
+      aExpBtn.textContent = settings.showExplanations !== false ? 'Shown' : 'Hidden';
+    }
+    const aQuizBtn = shadowRoot.getElementById('ca-assist-quiz-toggle');
+    if (aQuizBtn) {
+      aQuizBtn.classList.toggle('ca-active', !!settings.suggestionQuizMode);
+      aQuizBtn.textContent = settings.suggestionQuizMode ? 'Enabled' : 'Off';
+    }
+    const aThrBtn = shadowRoot.getElementById('ca-assist-threats-toggle');
+    if (aThrBtn) {
+      aThrBtn.classList.toggle('ca-active', !!settings.threatDetection);
+      aThrBtn.textContent = settings.threatDetection ? 'Enabled' : 'Off';
+    }
+    const ov = settings.threatOverlays || { checksAndMates: true, hanging: true, tactics: true, attacked: true };
+    shadowRoot.querySelectorAll('[data-threat-overlay]').forEach((btn) => {
+      btn.classList.toggle('ca-active', ov[btn.dataset.threatOverlay] !== false);
+    });
+
+    // Milestone 6: Blind Mode & Puzzle Training controls
+    const blindToolbarBtn = shadowRoot.getElementById('ca-blind-toggle-btn');
+    if (blindToolbarBtn) blindToolbarBtn.classList.toggle('ca-active-blind', !!settings.blindMode);
+    const puzzleToolbarBtn = shadowRoot.getElementById('ca-puzzle-toggle-btn');
+    if (puzzleToolbarBtn) puzzleToolbarBtn.classList.toggle('ca-active-puzzle', !!settings.puzzleMode);
+
+    const trBlindBtn = shadowRoot.getElementById('ca-train-blind-toggle');
+    if (trBlindBtn) {
+      trBlindBtn.classList.toggle('ca-active', !!settings.blindMode);
+      trBlindBtn.textContent = settings.blindMode ? 'Enabled' : 'Off';
+    }
+    const curBlindPreset = settings.blindPreset || 'hide_all';
+    shadowRoot.querySelectorAll('[data-blind-preset]').forEach((btn) => {
+      btn.classList.toggle('ca-active', btn.dataset.blindPreset === curBlindPreset);
+    });
+    const trBlindCoords = shadowRoot.getElementById('ca-train-blind-coords');
+    if (trBlindCoords) trBlindCoords.classList.toggle('ca-active', !!settings.blindHideCoords);
+    const trBlindArrows = shadowRoot.getElementById('ca-train-blind-arrows');
+    if (trBlindArrows) trBlindArrows.classList.toggle('ca-active', !!settings.blindHideArrows);
+
+    const trPuzBtn = shadowRoot.getElementById('ca-train-puzzle-toggle');
+    if (trPuzBtn) {
+      trPuzBtn.classList.toggle('ca-active', !!settings.puzzleMode);
+      trPuzBtn.textContent = settings.puzzleMode ? 'Active' : 'Off';
+    }
+    const curDiff = settings.puzzleDifficulty || 'all';
+    shadowRoot.querySelectorAll('[data-puzzle-diff]').forEach((btn) => {
+      btn.classList.toggle('ca-active', btn.dataset.puzzleDiff === curDiff);
+    });
+    const curTheme = settings.puzzleTheme || 'all';
+    shadowRoot.querySelectorAll('[data-puzzle-theme]').forEach((btn) => {
+      btn.classList.toggle('ca-active', btn.dataset.puzzleTheme === curTheme);
+    });
+    const puzStatsEl = shadowRoot.getElementById('ca-train-puzzle-stats');
+    if (puzStatsEl) {
+      const ps = settings.puzzleStats || { solved: 0, failed: 0, bestStreak: 0 };
+      puzStatsEl.textContent = `Solved: ${ps.solved || 0} · Failed: ${ps.failed || 0} · Best: ${ps.bestStreak || 0}`;
+    }
+
+    // Milestone 7: Advanced Analysis controls
+    const anToolbarBtn = shadowRoot.getElementById('ca-analysis-toggle-btn');
+    if (anToolbarBtn) anToolbarBtn.classList.toggle('ca-active-analysis', !!settings.advancedAnalysis);
+    const anDrawerBtn = shadowRoot.getElementById('ca-an-toggle');
+    if (anDrawerBtn) {
+      anDrawerBtn.classList.toggle('ca-active', !!settings.advancedAnalysis);
+      anDrawerBtn.textContent = settings.advancedAnalysis ? 'Enabled' : 'Off';
+    }
+    const curDeepDepth = String(settings.analysisDeepDepth || 22);
+    shadowRoot.querySelectorAll('[data-analysis-deep-depth]').forEach((btn) => {
+      btn.classList.toggle('ca-active', btn.dataset.analysisDeepDepth === curDeepDepth);
+    });
+    const anGraphBtn = shadowRoot.getElementById('ca-an-graph-toggle');
+    if (anGraphBtn) {
+      anGraphBtn.classList.toggle('ca-active', settings.analysisShowGraph !== false);
+      anGraphBtn.textContent = settings.analysisShowGraph !== false ? 'Shown' : 'Hidden';
+    }
+    const anInsBtn = shadowRoot.getElementById('ca-an-insights-toggle');
+    if (anInsBtn) {
+      anInsBtn.classList.toggle('ca-active', settings.analysisShowInsights !== false);
+      anInsBtn.textContent = settings.analysisShowInsights !== false ? 'Shown' : 'Hidden';
+    }
+
+    // Milestone 9: AI Coach & Privacy Drawer controls
+    const coachDrawerBtn = shadowRoot.getElementById('ca-coach-drawer-toggle');
+    if (coachDrawerBtn) {
+      coachDrawerBtn.classList.toggle('ca-active', settings.aiCoachEnabled !== false);
+      coachDrawerBtn.textContent = settings.aiCoachEnabled !== false ? 'Enabled' : 'Off';
+    }
+    const curLv = settings.learningLevel || 'intermediate';
+    shadowRoot.querySelectorAll('[data-drawer-coach-level]').forEach((btn) => {
+      btn.classList.toggle('ca-active', btn.dataset.drawerCoachLevel === curLv);
+    });
+    const coachQaDrawerBtn = shadowRoot.getElementById('ca-coach-qa-drawer-toggle');
+    if (coachQaDrawerBtn) {
+      coachQaDrawerBtn.classList.toggle('ca-active', !!settings.coachModeEnabled);
+      coachQaDrawerBtn.textContent = settings.coachModeEnabled ? 'Active' : 'Off';
+    }
+    const curDet = settings.explanationDetail || 'concise';
+    shadowRoot.querySelectorAll('[data-drawer-coach-detail]').forEach((btn) => {
+      btn.classList.toggle('ca-active', btn.dataset.drawerCoachDetail === curDet);
+    });
+    const llmBtn = shadowRoot.getElementById('ca-coach-llm-toggle');
+    if (llmBtn) {
+      llmBtn.classList.toggle('ca-active', !!settings.llmProviderEnabled);
+      llmBtn.textContent = settings.llmProviderEnabled ? 'Enabled' : 'Local Only';
+    }
+    const conBtn = shadowRoot.getElementById('ca-coach-consent-toggle');
+    if (conBtn) {
+      conBtn.classList.toggle('ca-active', !!settings.externalAnalysisConsent);
+      conBtn.textContent = settings.externalAnalysisConsent ? 'Granted' : 'Declined';
+    }
   }
 
   // ===========================================================================
@@ -2594,6 +6674,8 @@
       const cur = getSettings();
       const nextMode = cur.layoutMode === 'compact' ? 'full' : 'compact';
       const next = syncAndApply({ layoutMode: nextMode }, `${nextMode === 'compact' ? 'Compact' : 'Full'} Mode`, true);
+      refreshBoardForCurrentContext(shadowRoot);
+      clampHostToViewport(host, container);
       soundApi.playCue('toggle', next);
     };
 
@@ -2626,6 +6708,8 @@
       settingsBtn.addEventListener('click', () => {
         const isOpen = settingsDrawer.classList.toggle('ca-open');
         settingsBtn.classList.toggle('ca-btn-active', isOpen);
+        container.classList.toggle('ca-drawer-open', isOpen);
+        clampHostToViewport(host, container);
       });
     }
 
@@ -2670,10 +6754,12 @@
       const currentOrient = resolveBoardOrientation();
       const nextOrient = currentOrient === 'white' ? 'black' : 'white';
       syncAndApply({ boardOrientation: nextOrient }, `Board view: ${nextOrient === 'white' ? 'White bottom' : 'Black bottom'}`, true);
-      if (lastFEN) {
+      if (getSettings().puzzleMode && puzzleSession) {
+        window.__chessAssistantUI.updateBoard(puzzleSession.currentFen, nextOrient);
+      } else if (lastFEN) {
         window.__chessAssistantUI.updateBoard(lastFEN, nextOrient);
         if (lastLines) {
-          window.__chessAssistantUI.updateArrows(lastLines, nextOrient);
+          window.__chessAssistantUI.updateArrows(getArrowsLinesForView(), nextOrient);
         }
       }
     };
@@ -2684,8 +6770,17 @@
     shadowRoot.querySelectorAll('[data-player-color]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const mode = btn.dataset.playerColor;
-        const label = mode === 'auto' ? 'Auto' : mode === 'white' ? 'White ♔' : 'Black ♚';
+        const resolved = mode === 'auto' ? autoDetectPlayerColor() : mode;
+        const label = mode === 'auto'
+          ? `Auto (${resolved === 'black' ? 'Black ♚' : 'White ♔'})`
+          : (mode === 'white' ? 'White ♔' : 'Black ♚');
         syncAndApply({ playerColor: mode }, `Player: ${label}`, true);
+        lastEffectiveColor = resolved;
+        if (!getActiveAnalysisFEN() && !getSettings().puzzleMode) {
+          const curFen = extractFEN();
+          if (curFen) lastFEN = curFen;
+        }
+        refreshBoardForCurrentContext(shadowRoot);
         analyzeCurrentPosition();
       });
     });
@@ -2697,8 +6792,9 @@
         myMovesOnly = !myMovesOnly;
         updateSettings({ myMovesOnly }, true);
         myMovesBtn.classList.toggle('ca-toggle-on', myMovesOnly);
+        const curPlayer = detectPlayerColor();
         myMovesBtn.title = myMovesOnly
-          ? "Only show YOUR best moves (hide opponent's)"
+          ? `Only show ${curPlayer === 'black' ? 'Black' : 'White'}'s best moves (hide opponent's)`
           : 'Showing best move for whoever is to move';
         console.log('[Chess Assistant] My-moves-only:', myMovesOnly);
         analyzeCurrentPosition();
@@ -2738,6 +6834,859 @@
     });
 
     // Engine Center settings pills
+    shadowRoot.querySelectorAll('[data-setting-engine-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextMode = btn.dataset.settingEngineMode === 'human' ? 'human' : 'engine';
+        syncAndApply({ engineMode: nextMode }, `${nextMode === 'human' ? 'Human' : 'Engine'} Mode`, true);
+        analyzeCurrentPosition(false);
+      });
+    });
+
+    shadowRoot.querySelectorAll('[data-setting-human-skill]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const skill = btn.dataset.settingHumanSkill;
+        const hApi = humanApi();
+        const label = hApi ? hApi.getSkillProfile(skill, getSettings().humanCustomRating).label : skill;
+        syncAndApply({ humanSkill: skill }, `Skill: ${label}`, true);
+        analyzeCurrentPosition(false);
+      });
+    });
+
+    const humanRatingSlider = shadowRoot.getElementById('ca-human-rating-slider');
+    if (humanRatingSlider) {
+      humanRatingSlider.addEventListener('input', (e) => {
+        syncAndApply({ humanCustomRating: parseInt(e.target.value, 10) });
+      });
+      humanRatingSlider.addEventListener('change', (e) => {
+        const val = parseInt(e.target.value, 10);
+        syncAndApply({ humanCustomRating: val }, `Human Rating: ~${val}`, true);
+        analyzeCurrentPosition(false);
+      });
+    }
+
+    shadowRoot.querySelectorAll('[data-setting-human-style]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const style = btn.dataset.settingHumanStyle;
+        const hApi = humanApi();
+        const label = hApi ? hApi.getStyleProfile(style).label : style;
+        syncAndApply({ humanStyle: style }, `Style: ${label}`, true);
+        analyzeCurrentPosition(false);
+      });
+    });
+
+    // Milestone 5: Suggestion Mode & Threat Detection event listeners
+    const handleToggleSuggestionMode = () => {
+      const cur = getSettings();
+      const nextVal = !cur.suggestionMode;
+      selectedSuggestionIdx = 0;
+      currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
+      const next = syncAndApply({ suggestionMode: nextVal }, nextVal ? 'Suggestion Mode on' : 'Suggestion Mode off', true);
+      soundApi.playCue('toggle', next);
+
+      const activeFen = lastFEN || lastAnalyzedFEN;
+      const srcLines = (next.engineMode === 'human' && lastRawLines) ? lastRawLines : (lastRawLines || lastLines);
+      if (nextVal && activeFen && (!srcLines || srcLines.length < 2) && next.autoAnalysis !== false) {
+        if (lastFEN) analyzeCurrentPosition(false);
+        else refreshSuggestionView(shadowRoot, activeFen);
+      } else {
+        refreshSuggestionView(shadowRoot, activeFen);
+      }
+    };
+
+    const handleToggleThreatDetection = () => {
+      const cur = getSettings();
+      const nextVal = !cur.threatDetection;
+      selectedThreatId = null;
+      const next = syncAndApply({ threatDetection: nextVal }, nextVal ? 'Threat Detection on' : 'Threat Detection off', true);
+      soundApi.playCue('toggle', next);
+      refreshThreatDetection(shadowRoot, lastFEN || lastAnalyzedFEN);
+    };
+
+    const sugBtnEl = shadowRoot.getElementById('ca-suggest-toggle-btn');
+    if (sugBtnEl) sugBtnEl.addEventListener('click', handleToggleSuggestionMode);
+    const aSugToggle = shadowRoot.getElementById('ca-assist-suggest-toggle');
+    if (aSugToggle) aSugToggle.addEventListener('click', handleToggleSuggestionMode);
+
+    const thrBtnEl = shadowRoot.getElementById('ca-threats-toggle-btn');
+    if (thrBtnEl) thrBtnEl.addEventListener('click', handleToggleThreatDetection);
+    const aThrToggle = shadowRoot.getElementById('ca-assist-threats-toggle');
+    if (aThrToggle) aThrToggle.addEventListener('click', handleToggleThreatDetection);
+
+    const aExpToggle = shadowRoot.getElementById('ca-assist-explain-toggle');
+    if (aExpToggle) {
+      aExpToggle.addEventListener('click', () => {
+        const nextVal = !(getSettings().showExplanations !== false);
+        syncAndApply({ showExplanations: nextVal }, nextVal ? 'Explanations shown' : 'Explanations hidden', true);
+        refreshSuggestionView(shadowRoot, lastFEN || lastAnalyzedFEN);
+      });
+    }
+
+    const toggleQuizMode = () => {
+      const nextVal = !getSettings().suggestionQuizMode;
+      currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
+      syncAndApply({ suggestionQuizMode: nextVal }, nextVal ? 'Practice Quiz enabled' : 'Practice Quiz off', true);
+      refreshSuggestionView(shadowRoot, lastFEN || lastAnalyzedFEN);
+    };
+    const aQuizToggle = shadowRoot.getElementById('ca-assist-quiz-toggle');
+    if (aQuizToggle) aQuizToggle.addEventListener('click', toggleQuizMode);
+
+    shadowRoot.querySelectorAll('[data-threat-overlay]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.threatOverlay;
+        const curOv = { ...(getSettings().threatOverlays || { checksAndMates: true, hanging: true, tactics: true, attacked: true }) };
+        curOv[key] = curOv[key] === false;
+        syncAndApply({ threatOverlays: curOv }, null, true);
+        refreshThreatDetection(shadowRoot, lastFEN || lastAnalyzedFEN);
+      });
+    });
+
+    // Delegated clicks inside #ca-pv-lines, #ca-gameover-banner, #ca-suggest-panel, #ca-threat-panel, and #ca-board
+    const handleReviewAction = (action) => {
+      if (!action) return;
+      if (action === 'prev-move') {
+        if (lastFEN && gameSource === 'live') syncLiveGameHistory(lastFEN, null);
+        const targetPly = Math.max(0, gameMoves.length - 1);
+        setAdvancedAnalysis(true, { jumpPly: targetPly });
+        return;
+      }
+      if (action === 'open-analysis') {
+        setAdvancedAnalysis(true);
+        return;
+      }
+      if (action === 'scan-game') {
+        setAdvancedAnalysis(true, { autoScan: true });
+        return;
+      }
+      if (action === 'import-pgn') {
+        setAdvancedAnalysis(true, { openIo: true });
+      }
+    };
+
+    const goBannerEl = shadowRoot.getElementById('ca-gameover-banner');
+    if (goBannerEl) {
+      goBannerEl.addEventListener('click', (e) => {
+        const hit = e.target.closest ? e.target.closest('[data-go-action]') : null;
+        if (hit) handleReviewAction(hit.dataset.goAction);
+      });
+    }
+
+    const pvContainerEl = shadowRoot.getElementById('ca-pv-lines');
+    if (pvContainerEl) {
+      pvContainerEl.addEventListener('click', (e) => {
+        const termBtn = e.target.closest ? e.target.closest('[data-term-action]') : null;
+        if (termBtn) {
+          handleReviewAction(termBtn.dataset.termAction);
+          return;
+        }
+        const row = e.target.closest ? e.target.closest('[data-candidate-idx]') : null;
+        if (!row) return;
+        const idx = parseInt(row.dataset.candidateIdx, 10);
+        if (!Number.isNaN(idx)) {
+          selectedSuggestionIdx = idx;
+          refreshSuggestionView(shadowRoot, lastFEN || lastAnalyzedFEN);
+        }
+      });
+    }
+
+    const sugPanelEl = shadowRoot.getElementById('ca-suggest-panel');
+    if (sugPanelEl) {
+      sugPanelEl.addEventListener('click', (e) => {
+        const activeFen = lastFEN || lastAnalyzedFEN;
+        const quizToggleHit = e.target.closest ? e.target.closest('#ca-quiz-toggle-btn') : null;
+        if (quizToggleHit) {
+          toggleQuizMode();
+          return;
+        }
+        const revealHit = e.target.closest ? e.target.closest('#ca-quiz-reveal-btn') : null;
+        if (revealHit) {
+          currentQuizState.revealed = true;
+          currentQuizState.guessResult = null;
+          refreshSuggestionView(shadowRoot, activeFen);
+          return;
+        }
+        const guessBtn = e.target.closest ? e.target.closest('[data-quiz-guess-uci]') : null;
+        if (guessBtn && suggestionsApi() && currentSuggestions) {
+          currentQuizState.revealed = true;
+          currentQuizState.guessResult = suggestionsApi().evaluateQuizGuess(currentSuggestions, guessBtn.dataset.quizGuessUci);
+          if (currentQuizState.guessResult && currentQuizState.guessResult.matchedRank) {
+            selectedSuggestionIdx = currentQuizState.guessResult.matchedRank - 1;
+          }
+          refreshSuggestionView(shadowRoot, activeFen);
+        }
+      });
+    }
+
+    const thrPanelEl = shadowRoot.getElementById('ca-threat-panel');
+    if (thrPanelEl) {
+      thrPanelEl.addEventListener('click', (e) => {
+        const item = e.target.closest ? e.target.closest('[data-threat-id]') : null;
+        if (!item) return;
+        const id = item.dataset.threatId;
+        selectedThreatId = selectedThreatId === id ? null : id;
+        refreshThreatDetection(shadowRoot, lastFEN || lastAnalyzedFEN);
+      });
+    }
+
+    const miniBoardEl = shadowRoot.getElementById('ca-board');
+    if (miniBoardEl) {
+      miniBoardEl.addEventListener('click', (e) => {
+        const settings = getSettings();
+        const sqEl = e.target.closest ? e.target.closest('.ca-square') : null;
+        const sq = sqEl && sqEl.dataset ? sqEl.dataset.sq : null;
+        if (!sq) return;
+
+        // Priority 1: Blind Mode interactive drill square selection
+        if (settings.blindMode && blindDrill && blindDrill.subKind !== 'identify_square' && blindApi()) {
+          let evalRes = null;
+          if (blindDrill.kind === 'coordinate') evalRes = blindApi().evaluateCoordinateClick(blindDrill, sq);
+          else if (blindDrill.kind === 'recall') evalRes = blindApi().evaluateRecallAnswer(blindDrill, sq);
+          else if (blindDrill.kind === 'visualize') evalRes = blindApi().evaluateVisualizationClick(blindDrill, sq);
+          if (evalRes) {
+            blindStats.total++;
+            if (evalRes.correct) {
+              blindStats.correct++;
+              blindStats.streak++;
+            } else {
+              blindStats.streak = 0;
+            }
+            blindLastResult = evalRes;
+            refreshBlindModeView(shadowRoot);
+          }
+          return;
+        }
+
+        // Priority 2: Puzzle Mode interactive click-to-move
+        if (settings.puzzleMode && puzzleSession && puzzleSession.status !== 'solved' && chessApi()) {
+          const cState = chessApi().parseFEN(puzzleSession.currentFen);
+          const col = sq.charCodeAt(0) - 97;
+          const row = 8 - parseInt(sq[1], 10);
+          const pieceOnSq = cState && row >= 0 && row < 8 && col >= 0 && col < 8 ? cState.board[row][col] : null;
+          const ownPiece = !!(pieceOnSq && ((cState.turn === 'w' && pieceOnSq === pieceOnSq.toUpperCase()) || (cState.turn === 'b' && pieceOnSq === pieceOnSq.toLowerCase())));
+
+          if (!puzzleSelectedSq) {
+            if (ownPiece) {
+              puzzleSelectedSq = sq;
+              applyBoardHighlights(shadowRoot);
+            }
+            return;
+          }
+          if (puzzleSelectedSq === sq) {
+            puzzleSelectedSq = null;
+            applyBoardHighlights(shadowRoot);
+            return;
+          }
+          const attempt = puzzleSelectedSq + sq;
+          const isValidTry = chessApi().generateLegalMoves(cState).some((m) => m.uci.startsWith(attempt));
+          if (!isValidTry && ownPiece) {
+            puzzleSelectedSq = sq;
+            applyBoardHighlights(shadowRoot);
+            return;
+          }
+          puzzleSelectedSq = null;
+          handlePuzzleMoveAttempt(shadowRoot, attempt);
+          return;
+        }
+
+        // Priority 3: Advanced Analysis interactive variation exploration click-to-move
+        if (settings.advancedAnalysis && !settings.puzzleMode && chessApi()) {
+          const activeVarFen = getActiveAnalysisFEN();
+          const cState = activeVarFen ? chessApi().parseFEN(activeVarFen) : null;
+          if (cState) {
+            const col = sq.charCodeAt(0) - 97;
+            const row = 8 - parseInt(sq[1], 10);
+            const pieceOnSq = row >= 0 && row < 8 && col >= 0 && col < 8 ? cState.board[row][col] : null;
+            const ownPiece = !!(pieceOnSq && ((cState.turn === 'w' && pieceOnSq === pieceOnSq.toUpperCase()) || (cState.turn === 'b' && pieceOnSq === pieceOnSq.toLowerCase())));
+
+            if (!varSelectedSq) {
+              if (ownPiece) {
+                varSelectedSq = sq;
+                applyBoardHighlights(shadowRoot);
+                return;
+              }
+            } else if (varSelectedSq === sq) {
+              varSelectedSq = null;
+              applyBoardHighlights(shadowRoot);
+              return;
+            } else {
+              const attempt = varSelectedSq + sq;
+              const isValidTry = chessApi().generateLegalMoves(cState).some((m) => m.uci.startsWith(attempt));
+              if (isValidTry && playVariationMove(shadowRoot, attempt)) {
+                return;
+              }
+              if (ownPiece) {
+                varSelectedSq = sq;
+                applyBoardHighlights(shadowRoot);
+                return;
+              }
+              varSelectedSq = null;
+              applyBoardHighlights(shadowRoot);
+            }
+          }
+        }
+
+        // Priority 4: Threat square inspection
+        if (!settings.threatDetection || !currentThreatReport) return;
+        const hit = getVisibleThreats(currentThreatReport, settings).find(
+          (t) => t.targetSquare === sq || (Array.isArray(t.squares) && t.squares.includes(sq))
+        );
+        if (hit) {
+          selectedThreatId = selectedThreatId === hit.id ? null : hit.id;
+          refreshThreatDetection(shadowRoot, lastFEN || lastAnalyzedFEN);
+        }
+      });
+    }
+
+    // Milestone 6: Blind Mode & Puzzle Training Event Listeners
+    const handleToggleBlindMode = () => {
+      const nextVal = !getSettings().blindMode;
+      blindLastResult = null;
+      blindPeekUntil = 0;
+      const next = syncAndApply({ blindMode: nextVal }, nextVal ? 'Blind Mode enabled' : 'Blind Mode off', true);
+      soundApi.playCue('toggle', next);
+      refreshBlindModeView(shadowRoot);
+    };
+
+    const handleTogglePuzzleMode = () => {
+      const nextVal = !getSettings().puzzleMode;
+      if (nextVal && gameScanActive) {
+        gameScanActive = false;
+        gameScanQueue = [];
+        gameScanReqId = null;
+      }
+      const next = syncAndApply({ puzzleMode: nextVal }, nextVal ? 'Puzzle Mode active' : 'Puzzle Mode off', true);
+      soundApi.playCue('toggle', next);
+      startOrRefreshPuzzleMode(shadowRoot, false);
+      refreshAnalysisPanel(shadowRoot);
+    };
+
+    // Milestone 7 + Corrective Milestone: Advanced Analysis & Workspace Switcher
+    function setAdvancedAnalysis(nextVal, opts = {}) {
+      const targetVal = !!nextVal;
+      if (targetVal && lastFEN && gameSource === 'live') {
+        syncLiveGameHistory(lastFEN, null);
+      }
+      if (!targetVal) {
+        gameScanActive = false;
+        gameScanQueue = [];
+        gameScanReqId = null;
+        variationExplorer = null;
+        varSelectedSq = null;
+        analysisIoOpen = false;
+        resetCoachTransientState();
+        if (gameSource !== 'live') {
+          gameSource = 'live';
+          gameCursor = -1;
+        }
+      } else {
+        if (opts.openIo) analysisIoOpen = true;
+        if (typeof opts.jumpPly === 'number') {
+          const maxPly = gameMoves.length;
+          const clamped = Math.max(0, Math.min(maxPly, opts.jumpPly));
+          gameCursor = (gameSource === 'live' && clamped === maxPly) ? -1 : clamped;
+          variationExplorer = null;
+          varSelectedSq = null;
+          resetCoachTransientState();
+        }
+      }
+      const prevSetting = !!getSettings().advancedAnalysis;
+      const toastMsg = prevSetting !== targetVal
+        ? (targetVal ? 'Analysis Workspace' : 'Live Engine Workspace')
+        : null;
+      const next = syncAndApply({ advancedAnalysis: targetVal }, toastMsg, true);
+      if (prevSetting !== targetVal) soundApi.playCue('toggle', next);
+      refreshAnalysisPanel(shadowRoot);
+      refreshBoardForCurrentContext(shadowRoot);
+      if (targetVal && opts.autoScan && gameMoves.length > 0 && !gameScanActive) {
+        startOrStopGameScan(shadowRoot);
+        return;
+      }
+      if (lastFEN || getActiveAnalysisFEN()) {
+        analyzeCurrentPosition(targetVal && typeof opts.jumpPly === 'number');
+      }
+    }
+
+    const handleToggleAdvancedAnalysis = () => {
+      setAdvancedAnalysis(!getSettings().advancedAnalysis);
+    };
+
+    const wsLiveBtnEl = shadowRoot.getElementById('ca-ws-live-btn');
+    if (wsLiveBtnEl) wsLiveBtnEl.addEventListener('click', () => setAdvancedAnalysis(false));
+    const wsAnBtnEl = shadowRoot.getElementById('ca-ws-analysis-btn');
+    if (wsAnBtnEl) wsAnBtnEl.addEventListener('click', () => setAdvancedAnalysis(true));
+
+    const anToolbarBtnEl = shadowRoot.getElementById('ca-analysis-toggle-btn');
+    if (anToolbarBtnEl) anToolbarBtnEl.addEventListener('click', handleToggleAdvancedAnalysis);
+    const anDrawerToggleEl = shadowRoot.getElementById('ca-an-toggle');
+    if (anDrawerToggleEl) anDrawerToggleEl.addEventListener('click', handleToggleAdvancedAnalysis);
+
+    shadowRoot.querySelectorAll('[data-analysis-deep-depth]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const dd = parseInt(btn.dataset.analysisDeepDepth, 10);
+        syncAndApply({ analysisDeepDepth: dd }, `Deep Depth: D${dd}`, true);
+        if (getSettings().advancedAnalysis) refreshAnalysisPanel(shadowRoot);
+      });
+    });
+
+    const anGraphToggleBtn = shadowRoot.getElementById('ca-an-graph-toggle');
+    if (anGraphToggleBtn) {
+      anGraphToggleBtn.addEventListener('click', () => {
+        const nextVal = !(getSettings().analysisShowGraph !== false);
+        syncAndApply({ analysisShowGraph: nextVal }, nextVal ? 'Eval Graph shown' : 'Eval Graph hidden', true);
+        refreshAnalysisPanel(shadowRoot);
+      });
+    }
+
+    const anInsToggleBtn = shadowRoot.getElementById('ca-an-insights-toggle');
+    if (anInsToggleBtn) {
+      anInsToggleBtn.addEventListener('click', () => {
+        const nextVal = !(getSettings().analysisShowInsights !== false);
+        syncAndApply({ analysisShowInsights: nextVal }, nextVal ? 'Insights shown' : 'Insights hidden', true);
+        refreshAnalysisPanel(shadowRoot);
+      });
+    }
+
+    // Milestone 9: Drawer AI Coach & Privacy listeners
+    const coachDrawerToggleBtn = shadowRoot.getElementById('ca-coach-drawer-toggle');
+    if (coachDrawerToggleBtn) {
+      coachDrawerToggleBtn.addEventListener('click', () => {
+        const nextVal = !(getSettings().aiCoachEnabled !== false);
+        syncAndApply({ aiCoachEnabled: nextVal }, nextVal ? 'AI Coach enabled' : 'AI Coach hidden', true);
+        refreshAnalysisPanel(shadowRoot);
+      });
+    }
+    shadowRoot.querySelectorAll('[data-drawer-coach-level]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const lv = btn.dataset.drawerCoachLevel;
+        syncAndApply({ learningLevel: lv }, `Level: ${lv}`, true);
+        refreshAnalysisPanel(shadowRoot);
+      });
+    });
+    const coachQaDrawerToggleBtn = shadowRoot.getElementById('ca-coach-qa-drawer-toggle');
+    if (coachQaDrawerToggleBtn) {
+      coachQaDrawerToggleBtn.addEventListener('click', () => {
+        const nextVal = !getSettings().coachModeEnabled;
+        coachLastAnswer = null;
+        syncAndApply({ coachModeEnabled: nextVal }, nextVal ? 'Coach Q&A active' : 'Coach Q&A off', true);
+        refreshAnalysisPanel(shadowRoot);
+      });
+    }
+    shadowRoot.querySelectorAll('[data-drawer-coach-detail]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const dt = btn.dataset.drawerCoachDetail;
+        syncAndApply({ explanationDetail: dt }, `Detail: ${dt}`, true);
+        refreshAnalysisPanel(shadowRoot);
+      });
+    });
+    const coachLlmToggleBtn = shadowRoot.getElementById('ca-coach-llm-toggle');
+    if (coachLlmToggleBtn) {
+      coachLlmToggleBtn.addEventListener('click', () => {
+        const nextVal = !getSettings().llmProviderEnabled;
+        syncAndApply({ llmProviderEnabled: nextVal }, nextVal ? 'Optional AI phrasing enabled' : 'Local-only explanations', true);
+      });
+    }
+    const coachConsentToggleBtn = shadowRoot.getElementById('ca-coach-consent-toggle');
+    if (coachConsentToggleBtn) {
+      coachConsentToggleBtn.addEventListener('click', () => {
+        const nextVal = !getSettings().externalAnalysisConsent;
+        syncAndApply({ externalAnalysisConsent: nextVal }, nextVal ? 'External share consent granted' : 'External share consent declined', true);
+      });
+    }
+
+    const anPanelEl = shadowRoot.getElementById('ca-analysis-panel');
+    if (anPanelEl) {
+      anPanelEl.addEventListener('click', (e) => {
+        const hitId = (id) => (e.target.closest ? e.target.closest(`#${id}`) : null);
+
+        if (hitId('ca-an-deep-btn')) {
+          triggerDeepAnalysis(shadowRoot);
+          return;
+        }
+        if (hitId('ca-an-scan-btn')) {
+          startOrStopGameScan(shadowRoot);
+          return;
+        }
+        if (hitId('ca-an-io-btn')) {
+          analysisIoOpen = !analysisIoOpen;
+          refreshAnalysisPanel(shadowRoot);
+          return;
+        }
+        if (hitId('ca-an-live-btn')) {
+          returnToLiveGame(shadowRoot);
+          return;
+        }
+        if (hitId('ca-an-exit-btn')) {
+          setAdvancedAnalysis(false);
+          return;
+        }
+        if (hitId('ca-an-first')) {
+          jumpToAnalysisPly(shadowRoot, 0);
+          return;
+        }
+        if (hitId('ca-an-prev')) {
+          if (variationExplorer && !variationExplorer.isAtAnchor()) {
+            variationExplorer.stepBack();
+            if (variationExplorer.isAtAnchor()) variationExplorer = null;
+            analyzeCurrentPosition(true);
+          } else {
+            const cur = gameCursor >= 0 ? gameCursor : gameMoves.length;
+            jumpToAnalysisPly(shadowRoot, cur - 1);
+          }
+          return;
+        }
+        if (hitId('ca-an-next')) {
+          if (variationExplorer && variationExplorer.getCursor() < variationExplorer.getLength() - 1) {
+            variationExplorer.stepForward();
+            analyzeCurrentPosition(true);
+          } else {
+            const cur = gameCursor >= 0 ? gameCursor : gameMoves.length;
+            jumpToAnalysisPly(shadowRoot, cur + 1);
+          }
+          return;
+        }
+        if (hitId('ca-an-last')) {
+          jumpToAnalysisPly(shadowRoot, gameMoves.length);
+          return;
+        }
+        if (hitId('ca-an-step-pv')) {
+          stepNextPVMove(shadowRoot);
+          return;
+        }
+        if (hitId('ca-an-reset-var')) {
+          resetVariationExplorer(shadowRoot);
+          return;
+        }
+        if (hitId('ca-an-load-pgn') || hitId('ca-an-load-fen')) {
+          const inp = shadowRoot.getElementById('ca-analysis-io-input');
+          const forcedKind = hitId('ca-an-load-fen') ? 'fen' : 'pgn';
+          const res = loadImportedPGNOrFEN(shadowRoot, inp ? inp.value : '', forcedKind);
+          if (!res.ok) {
+            soundApi.showToast(shadowRoot, res.error || 'Import failed', getSettings().notificationsEnabled);
+          } else {
+            soundApi.showToast(
+              shadowRoot,
+              res.kind === 'pgn' ? `Loaded PGN (${res.moveCount} plies)` : 'Loaded custom FEN',
+              getSettings().notificationsEnabled
+            );
+          }
+          return;
+        }
+        if (hitId('ca-an-copy-pgn') && chessApi()) {
+          const pgnStr = chessApi().exportPGN({
+            headers: gameHeaders,
+            startFen: gameStartFen || chessApi().START_FEN,
+            moves: gameMoves,
+          });
+          const inp = shadowRoot.getElementById('ca-analysis-io-input');
+          if (inp) inp.value = pgnStr;
+          try { navigator.clipboard?.writeText?.(pgnStr); } catch (_) {}
+          soundApi.showToast(shadowRoot, 'PGN ready', getSettings().notificationsEnabled);
+          return;
+        }
+        if (hitId('ca-an-copy-fen')) {
+          const activeFen = getActiveAnalysisFEN() || lastFEN || (chessApi() ? chessApi().START_FEN : '');
+          const inp = shadowRoot.getElementById('ca-analysis-io-input');
+          if (inp) inp.value = activeFen;
+          try { navigator.clipboard?.writeText?.(activeFen); } catch (_) {}
+          soundApi.showToast(shadowRoot, 'FEN ready', getSettings().notificationsEnabled);
+          return;
+        }
+
+        const plyEl = e.target.closest ? e.target.closest('[data-an-ply]') : null;
+        if (plyEl) {
+          const rawPly = (plyEl.dataset && plyEl.dataset.anPly) || (plyEl.getAttribute && plyEl.getAttribute('data-an-ply'));
+          const ply = parseInt(rawPly, 10);
+          if (!Number.isNaN(ply)) {
+            jumpToAnalysisPly(shadowRoot, ply);
+            return;
+          }
+        }
+
+        // Milestone 9: AI Coach & Game Review controls (all preserve zero duplicate searches)
+        const lvEl = e.target.closest ? e.target.closest('[data-coach-level]') : null;
+        if (lvEl) {
+          const lv = lvEl.dataset.coachLevel;
+          syncAndApply({ learningLevel: lv }, null, true);
+          coachLastAnswer = null;
+          refreshAnalysisPanel(shadowRoot);
+          return;
+        }
+        if (hitId('ca-coach-qa-toggle')) {
+          const nextVal = !getSettings().coachModeEnabled;
+          coachLastAnswer = null;
+          syncAndApply({ coachModeEnabled: nextVal }, null, true);
+          refreshAnalysisPanel(shadowRoot);
+          return;
+        }
+        const actEl = e.target.closest ? e.target.closest('[data-coach-action]') : null;
+        if (actEl && !actEl.disabled) {
+          coachActionMode = actEl.dataset.coachAction;
+          refreshAnalysisPanel(shadowRoot);
+          return;
+        }
+        if (hitId('ca-coach-detail-toggle')) {
+          const curDet = getSettings().explanationDetail === 'detailed' ? 'concise' : 'detailed';
+          syncAndApply({ explanationDetail: curDet }, null, true);
+          refreshAnalysisPanel(shadowRoot);
+          return;
+        }
+        if (hitId('ca-coach-expand-btn')) {
+          coachExpanded = !coachExpanded;
+          refreshAnalysisPanel(shadowRoot);
+          return;
+        }
+        if (hitId('ca-coach-run-engine')) {
+          analyzeCurrentPosition(true);
+          return;
+        }
+        const choiceEl = e.target.closest ? e.target.closest('[data-coach-choice]') : null;
+        if (choiceEl) {
+          coachSelectedChoiceUci = choiceEl.dataset.coachChoice;
+          anPanelEl.querySelectorAll('[data-coach-choice]').forEach((b) => {
+            b.classList.toggle('ca-active', b.dataset.coachChoice === coachSelectedChoiceUci);
+          });
+          return;
+        }
+        if (hitId('ca-coach-submit-btn') && coachApi() && coachQuestionState) {
+          const inp = shadowRoot.getElementById('ca-coach-reason-input');
+          const reasonText = inp ? inp.value : '';
+          coachLastAnswer = coachApi().evaluateCoachAnswer(coachQuestionState, {
+            selectedUci: coachSelectedChoiceUci,
+            reasoningText: reasonText,
+          });
+          coachExpanded = true;
+          refreshAnalysisPanel(shadowRoot);
+          return;
+        }
+        if (hitId('ca-coach-reveal-btn') && coachApi() && coachQuestionState) {
+          coachSelectedChoiceUci = coachQuestionState.bestUci;
+          coachLastAnswer = coachApi().evaluateCoachAnswer(coachQuestionState, {
+            selectedUci: coachQuestionState.bestUci,
+            reasoningText: '',
+          });
+          coachExpanded = true;
+          refreshAnalysisPanel(shadowRoot);
+          return;
+        }
+        const revTabEl = e.target.closest ? e.target.closest('[data-coach-review-tab]') : null;
+        if (revTabEl) {
+          coachReviewTab = revTabEl.dataset.coachReviewTab;
+          refreshAnalysisPanel(shadowRoot);
+        }
+      });
+
+      anPanelEl.addEventListener('change', (e) => {
+        if (e.target && e.target.id === 'ca-coach-cmp-a') {
+          coachCompareIdxA = parseInt(e.target.value, 10) || 0;
+          refreshAnalysisPanel(shadowRoot);
+        } else if (e.target && e.target.id === 'ca-coach-cmp-b') {
+          coachCompareIdxB = parseInt(e.target.value, 10) || 0;
+          refreshAnalysisPanel(shadowRoot);
+        }
+      });
+
+      anPanelEl.addEventListener('keydown', (e) => {
+        if (e.target && e.target.id === 'ca-coach-reason-input') {
+          e.stopPropagation();
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            const sub = shadowRoot.getElementById('ca-coach-submit-btn');
+            if (sub) sub.click();
+          }
+        }
+      });
+    }
+
+    const blindBtnEl = shadowRoot.getElementById('ca-blind-toggle-btn');
+    if (blindBtnEl) blindBtnEl.addEventListener('click', handleToggleBlindMode);
+    const trBlindBtnEl = shadowRoot.getElementById('ca-train-blind-toggle');
+    if (trBlindBtnEl) trBlindBtnEl.addEventListener('click', handleToggleBlindMode);
+
+    const puzBtnEl = shadowRoot.getElementById('ca-puzzle-toggle-btn');
+    if (puzBtnEl) puzBtnEl.addEventListener('click', handleTogglePuzzleMode);
+    const trPuzBtnEl = shadowRoot.getElementById('ca-train-puzzle-toggle');
+    if (trPuzBtnEl) trPuzBtnEl.addEventListener('click', handleTogglePuzzleMode);
+
+    shadowRoot.querySelectorAll('[data-blind-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        syncAndApply({ blindPreset: btn.dataset.blindPreset }, null, true);
+        refreshBlindModeView(shadowRoot);
+      });
+    });
+
+    const trBlindCoordsBtn = shadowRoot.getElementById('ca-train-blind-coords');
+    if (trBlindCoordsBtn) {
+      trBlindCoordsBtn.addEventListener('click', () => {
+        syncAndApply({ blindHideCoords: !getSettings().blindHideCoords }, null, true);
+        refreshBlindModeView(shadowRoot);
+      });
+    }
+
+    const trBlindArrowsBtn = shadowRoot.getElementById('ca-train-blind-arrows');
+    if (trBlindArrowsBtn) {
+      trBlindArrowsBtn.addEventListener('click', () => {
+        syncAndApply({ blindHideArrows: !getSettings().blindHideArrows }, null, true);
+        refreshBlindModeView(shadowRoot);
+      });
+    }
+
+    const blindPanelEl = shadowRoot.getElementById('ca-blind-panel');
+    if (blindPanelEl) {
+      blindPanelEl.addEventListener('click', (e) => {
+        const peekHit = e.target.closest ? e.target.closest('#ca-blind-peek-btn') : null;
+        if (peekHit) {
+          triggerBlindPeek(shadowRoot, 2000);
+          return;
+        }
+        const kindBtn = e.target.closest ? e.target.closest('[data-blind-drill-kind]') : null;
+        if (kindBtn) {
+          startBlindDrill(shadowRoot, kindBtn.dataset.blindDrillKind);
+          return;
+        }
+        const choiceBtn = e.target.closest ? e.target.closest('[data-blind-choice]') : null;
+        if (choiceBtn && blindDrill && blindApi()) {
+          const evalRes = blindApi().evaluateRecallAnswer(blindDrill, choiceBtn.dataset.blindChoice);
+          if (evalRes) {
+            blindStats.total++;
+            if (evalRes.correct) { blindStats.correct++; blindStats.streak++; }
+            else { blindStats.streak = 0; }
+            blindLastResult = evalRes;
+            refreshBlindModeView(shadowRoot);
+          }
+          return;
+        }
+        const nextHit = e.target.closest ? e.target.closest('#ca-blind-next-drill') : null;
+        if (nextHit && blindDrill) {
+          startBlindDrill(shadowRoot, blindDrill.kind);
+        }
+      });
+    }
+
+    shadowRoot.querySelectorAll('[data-puzzle-diff]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        syncAndApply({ puzzleDifficulty: btn.dataset.puzzleDiff }, null, true);
+        if (getSettings().puzzleMode) startOrRefreshPuzzleMode(shadowRoot, true);
+      });
+    });
+
+    shadowRoot.querySelectorAll('[data-puzzle-theme]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        syncAndApply({ puzzleTheme: btn.dataset.puzzleTheme }, null, true);
+        if (getSettings().puzzleMode) startOrRefreshPuzzleMode(shadowRoot, true);
+      });
+    });
+
+    const resetPuzStatsBtn = shadowRoot.getElementById('ca-train-reset-stats');
+    if (resetPuzStatsBtn) {
+      resetPuzStatsBtn.addEventListener('click', () => {
+        syncAndApply({ puzzleStats: { solved: 0, failed: 0, streak: 0, bestStreak: 0, solvedIds: [], recent: [] } }, 'Puzzle stats cleared', true);
+        if (getSettings().puzzleMode) refreshPuzzlePanel(shadowRoot);
+      });
+    }
+
+    const puzPanelEl = shadowRoot.getElementById('ca-puzzle-panel');
+    if (puzPanelEl) {
+      puzPanelEl.addEventListener('submit', (e) => {
+        if (e.target && e.target.id === 'ca-puzzle-form') {
+          e.preventDefault();
+          const inp = shadowRoot.getElementById('ca-puzzle-move-input');
+          if (inp && inp.value.trim()) {
+            const val = inp.value.trim();
+            inp.value = '';
+            handlePuzzleMoveAttempt(shadowRoot, val);
+          }
+        }
+      });
+
+      puzPanelEl.addEventListener('click', (e) => {
+        const nextHit = e.target.closest ? e.target.closest('#ca-puzzle-next-btn') : null;
+        if (nextHit) {
+          startOrRefreshPuzzleMode(shadowRoot, true);
+          return;
+        }
+        const fromBoardHit = e.target.closest ? e.target.closest('#ca-puzzle-from-board') : null;
+        if (fromBoardHit && puzzlesApi()) {
+          const liveFen = lastFEN || extractFEN();
+          if (liveFen) {
+            const custom = puzzlesApi().createSession(liveFen, { title: 'Live Board Puzzle' });
+            if (custom) {
+              puzzleSession = custom;
+              puzzleSelectedSq = null;
+              puzzleCustomOpen = false;
+              updateMiniBoard(shadowRoot, puzzleSession.currentFen, puzzleBoardOrient());
+              refreshPuzzlePanel(shadowRoot);
+            }
+          }
+          return;
+        }
+        const customToggleHit = e.target.closest ? e.target.closest('#ca-puzzle-custom-btn') : null;
+        if (customToggleHit) {
+          puzzleCustomOpen = !puzzleCustomOpen;
+          refreshPuzzlePanel(shadowRoot);
+          return;
+        }
+        const loadFenHit = e.target.closest ? e.target.closest('#ca-puzzle-load-fen-btn') : null;
+        if (loadFenHit && puzzlesApi()) {
+          const fenVal = shadowRoot.getElementById('ca-puzzle-fen-input')?.value?.trim();
+          const solVal = shadowRoot.getElementById('ca-puzzle-sol-input')?.value?.trim() || '';
+          const created = puzzlesApi().createSession(fenVal, { solutionInput: solVal });
+          if (created) {
+            puzzleSession = created;
+            puzzleSelectedSq = null;
+            puzzleCustomOpen = false;
+            updateMiniBoard(shadowRoot, puzzleSession.currentFen, puzzleBoardOrient());
+            refreshPuzzlePanel(shadowRoot);
+          } else {
+            const fb = shadowRoot.getElementById('ca-puzzle-feedback');
+            if (fb) fb.textContent = 'Invalid FEN string — please check piece placement and turn.';
+          }
+          return;
+        }
+        const hintHit = e.target.closest ? e.target.closest('#ca-puzzle-hint-btn') : null;
+        if (hintHit && puzzleSession) {
+          puzzleSession = { ...puzzleSession, usedHint: true, lastFeedback: `Hint: ${puzzleSession.hint}` };
+          refreshPuzzlePanel(shadowRoot);
+          return;
+        }
+        const solHit = e.target.closest ? e.target.closest('#ca-puzzle-sol-btn') : null;
+        if (solHit && puzzleSession) {
+          if (Array.isArray(puzzleSession.solution) && puzzleSession.solution.length > 0 && chessApi()) {
+            const sans = chessApi().pvToSAN(puzzleSession.fen, puzzleSession.solution);
+            puzzleSession = { ...puzzleSession, lastFeedback: `Solution: ${sans.join(' → ')}. ${puzzleSession.explanation || ''}` };
+            refreshPuzzlePanel(shadowRoot);
+          } else if (puzzleSession.isCustom) {
+            activeRequestId++;
+            puzzleCustomPendingReqId = activeRequestId;
+            puzzlePendingCandidateMove = null;
+            puzzleSession = { ...puzzleSession, lastFeedback: 'Asking Stockfish for the best move…' };
+            refreshPuzzlePanel(shadowRoot);
+            chrome.runtime.sendMessage({
+              type: 'ANALYZE_FEN',
+              fen: puzzleSession.currentFen,
+              depth: 14,
+              elo: 3600,
+              multiPV: 1,
+              hashMB: 16,
+              requestId: puzzleCustomPendingReqId,
+            }).catch(() => {});
+          }
+          return;
+        }
+        const resetHit = e.target.closest ? e.target.closest('#ca-puzzle-reset-btn') : null;
+        if (resetHit && puzzleSession && puzzlesApi()) {
+          const origCat = !puzzleSession.isCustom
+            ? puzzlesApi().CATALOG.find((p) => p.id === puzzleSession.id)
+            : null;
+          puzzleSession = puzzlesApi().createSession(origCat || puzzleSession.fen, {
+            title: puzzleSession.title,
+            solutionInput: (puzzleSession.solution || []).join(' '),
+          });
+          puzzleSelectedSq = null;
+          updateMiniBoard(shadowRoot, puzzleSession.currentFen, puzzleBoardOrient());
+          refreshPuzzlePanel(shadowRoot);
+        }
+      });
+    }
+
     shadowRoot.querySelectorAll('[data-setting-auto-analysis]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const isAuto = btn.dataset.settingAutoAnalysis === 'auto';
@@ -2766,6 +7715,8 @@
     shadowRoot.querySelectorAll('[data-setting-layout]').forEach((btn) => {
       btn.addEventListener('click', () => {
         syncAndApply({ layoutMode: btn.dataset.settingLayout }, `${btn.textContent} Mode`, true);
+        refreshBoardForCurrentContext(shadowRoot);
+        clampHostToViewport(host, container);
       });
     });
 
@@ -2779,8 +7730,101 @@
     shadowRoot.querySelectorAll('[data-setting-theme]').forEach((btn) => {
       btn.addEventListener('click', () => {
         syncAndApply({ theme: btn.dataset.settingTheme }, `Theme: ${btn.textContent}`, true);
+        refreshBoardForCurrentContext(shadowRoot);
       });
     });
+
+    shadowRoot.querySelectorAll('[data-setting-accent]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        syncAndApply({ accentColor: btn.dataset.settingAccent }, `Accent: ${btn.textContent}`, true);
+        refreshBoardForCurrentContext(shadowRoot);
+      });
+    });
+
+    shadowRoot.querySelectorAll('[data-setting-density]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        syncAndApply({ panelDensity: btn.dataset.settingDensity }, `Density: ${btn.textContent}`, true);
+        clampHostToViewport(host, container);
+      });
+    });
+
+    const resetPosBtnEl = shadowRoot.getElementById('ca-reset-pos');
+    if (resetPosBtnEl) {
+      resetPosBtnEl.addEventListener('click', () => {
+        syncAndApply({ dock: 'top-right', position: { x: null, y: null } }, 'Docked top-right', true);
+      });
+    }
+
+    const wSlider = shadowRoot.getElementById('ca-width-slider');
+    if (wSlider) {
+      wSlider.addEventListener('input', (e) => {
+        syncAndApply({ width: parseInt(e.target.value, 10) });
+      });
+      wSlider.addEventListener('change', (e) => {
+        syncAndApply({ width: parseInt(e.target.value, 10) }, `Width: ${e.target.value}px`, true);
+      });
+    }
+
+    const hSlider = shadowRoot.getElementById('ca-height-slider');
+    if (hSlider) {
+      hSlider.addEventListener('input', (e) => {
+        syncAndApply({ height: parseInt(e.target.value, 10) });
+      });
+      hSlider.addEventListener('change', (e) => {
+        syncAndApply({ height: parseInt(e.target.value, 10) }, `Height: ${e.target.value}px`, true);
+      });
+    }
+
+    const hAutoBtn = shadowRoot.getElementById('ca-height-auto-btn');
+    if (hAutoBtn) {
+      hAutoBtn.addEventListener('click', () => {
+        syncAndApply({ height: null }, 'Height: Auto', true);
+        clampHostToViewport(host, container);
+      });
+    }
+
+    shadowRoot.querySelectorAll('[data-setting-board-theme]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        syncAndApply({ boardTheme: btn.dataset.settingBoardTheme }, `Board: ${btn.textContent}`, true);
+      });
+    });
+
+    const boardCoordsBtnEl = shadowRoot.getElementById('ca-board-coords-toggle');
+    if (boardCoordsBtnEl) {
+      boardCoordsBtnEl.addEventListener('click', () => {
+        const nextVal = !(getSettings().boardShowCoords !== false);
+        syncAndApply({ boardShowCoords: nextVal }, nextVal ? 'Coordinates shown' : 'Coordinates hidden', true);
+        refreshBoardForCurrentContext(shadowRoot);
+      });
+    }
+
+    const arrowsBtnEl = shadowRoot.getElementById('ca-arrows-toggle');
+    if (arrowsBtnEl) {
+      arrowsBtnEl.addEventListener('click', () => {
+        const nextVal = !(getSettings().showArrows !== false);
+        syncAndApply({ showArrows: nextVal }, nextVal ? 'Arrows shown' : 'Arrows hidden', true);
+        refreshBoardForCurrentContext(shadowRoot);
+      });
+    }
+
+    shadowRoot.querySelectorAll('[data-setting-arrow-style]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        syncAndApply({ arrowStyle: btn.dataset.settingArrowStyle }, `Arrows: ${btn.textContent}`, true);
+        refreshBoardForCurrentContext(shadowRoot);
+      });
+    });
+
+    const arrowOpSlider = shadowRoot.getElementById('ca-arrow-opacity-slider');
+    if (arrowOpSlider) {
+      arrowOpSlider.addEventListener('input', (e) => {
+        syncAndApply({ arrowOpacity: parseInt(e.target.value, 10) / 100 });
+        refreshBoardForCurrentContext(shadowRoot);
+      });
+      arrowOpSlider.addEventListener('change', (e) => {
+        syncAndApply({ arrowOpacity: parseInt(e.target.value, 10) / 100 }, null, true);
+        refreshBoardForCurrentContext(shadowRoot);
+      });
+    }
 
     const opSlider = shadowRoot.getElementById('ca-opacity-slider');
     if (opSlider) {
@@ -2811,6 +7855,22 @@
       });
     }
 
+    const soundTestBtn = shadowRoot.getElementById('ca-sound-test');
+    if (soundTestBtn) {
+      soundTestBtn.addEventListener('click', () => {
+        const cur = getSettings();
+        const previewVol = Math.max(0.1, cur.soundVolume || 0.35);
+        soundApi.playCue('ready', { ...cur, soundEnabled: true, soundVolume: previewVol }, true);
+        soundApi.showToast(shadowRoot, `Cue preview (${Math.round(previewVol * 100)}%)`, cur.notificationsEnabled);
+      });
+    }
+
+    shadowRoot.querySelectorAll('[data-setting-sound-scope]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        syncAndApply({ soundScope: btn.dataset.settingSoundScope }, `Cue scope: ${btn.textContent}`, true);
+      });
+    });
+
     const notifyToggle = shadowRoot.getElementById('ca-notify-toggle');
     if (notifyToggle) {
       notifyToggle.addEventListener('click', () => {
@@ -2835,6 +7895,16 @@
       });
     }
 
+    const resetShortcutsBtn = shadowRoot.getElementById('ca-reset-shortcuts');
+    if (resetShortcutsBtn && storageApi && typeof storageApi.resetShortcuts === 'function') {
+      resetShortcutsBtn.addEventListener('click', () => {
+        const next = storageApi.resetShortcuts();
+        applyVisualSettings(shadowRoot, host, container, next);
+        syncSettingsDrawerUI(shadowRoot, next);
+        soundApi.showToast(shadowRoot, 'Shortcuts reset to defaults', next.notificationsEnabled);
+      });
+    }
+
     const resetBtn = shadowRoot.getElementById('ca-reset-settings');
     if (resetBtn && storageApi) {
       resetBtn.addEventListener('click', () => {
@@ -2842,17 +7912,48 @@
         engineElo = def.elo;
         analysisDepth = def.depth;
         myMovesOnly = def.myMovesOnly;
-        eloSelect.value = String(engineElo);
-        eloSelect.classList.remove('ca-elo-limited');
-        depthSelect.value = String(analysisDepth);
-        myMovesBtn.classList.toggle('ca-toggle-on', myMovesOnly);
+        const eloSelEl = shadowRoot.getElementById('ca-elo-select');
+        const depthSelEl = shadowRoot.getElementById('ca-depth-select');
+        const myMovesEl = shadowRoot.getElementById('ca-mymoves-btn');
+        const bestDepthEl = shadowRoot.getElementById('ca-best-depth');
+        if (eloSelEl) {
+          eloSelEl.value = String(engineElo);
+          eloSelEl.classList.remove('ca-elo-limited');
+        }
+        if (depthSelEl) depthSelEl.value = String(analysisDepth);
+        if (myMovesEl) myMovesEl.classList.toggle('ca-toggle-on', myMovesOnly);
+        if (bestDepthEl) bestDepthEl.textContent = `D${analysisDepth}`;
         applyVisualSettings(shadowRoot, host, container, def);
         syncSettingsDrawerUI(shadowRoot, def);
+        selectedSuggestionIdx = 0;
+        selectedThreatId = null;
+        currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
+        blindDrill = null;
+        blindLastResult = null;
+        blindPeekUntil = 0;
+        puzzleSession = null;
+        puzzleSelectedSq = null;
+        puzzleCustomOpen = false;
+        gameScanActive = false;
+        gameScanQueue = [];
+        variationExplorer = null;
+        varSelectedSq = null;
+        coachActionMode = 'auto';
+        coachReviewTab = 'summary';
+        coachExpanded = false;
+        resetCoachTransientState();
+        refreshBlindModeView(shadowRoot);
+        startOrRefreshPuzzleMode(shadowRoot, false);
+        refreshThreatDetection(shadowRoot, lastFEN);
+        refreshSuggestionView(shadowRoot, lastFEN);
+        refreshAnalysisPanel(shadowRoot);
+        refreshBoardForCurrentContext(shadowRoot);
         soundApi.showToast(shadowRoot, 'Preferences reset', def.notificationsEnabled);
+        analyzeCurrentPosition(false);
       });
     }
 
-    // Interactive shortcut rebinding
+    // Interactive shortcut rebinding with duplicate-conflict resolution
     shadowRoot.querySelectorAll('[data-shortcut-action]').forEach((btn) => {
       btn.addEventListener('click', () => {
         if (!shortcutsApi) return;
@@ -2872,8 +7973,16 @@
           const combo = shortcutsApi.eventToCombo(e);
           if (!combo) return;
           cleanup();
-          const cur = getSettings().shortcuts;
-          syncAndApply({ shortcuts: { ...cur, [action]: combo } }, `Shortcut: ${combo}`, true);
+          const cur = { ...getSettings().shortcuts };
+          const conflict = typeof shortcutsApi.findConflict === 'function'
+            ? shortcutsApi.findConflict(cur, action, combo)
+            : null;
+          if (conflict) {
+            cur[conflict] = cur[action] || '';
+          }
+          cur[action] = combo;
+          const toast = conflict ? `Swapped ${combo} (from ${conflict})` : `Shortcut: ${combo}`;
+          syncAndApply({ shortcuts: cur }, toast, true);
         };
 
         const cleanup = () => {
@@ -2899,8 +8008,51 @@
           pinPanel: togglePinState,
           analyzeNow: () => analyzeCurrentPosition(true),
           stopAnalysis: () => stopCurrentAnalysis(),
+          toggleSuggest: handleToggleSuggestionMode,
+          toggleThreats: handleToggleThreatDetection,
+          toggleAnalysis: handleToggleAdvancedAnalysis,
         }
       );
+    }
+
+    // Live cross-tab synchronization when preferences update in another Chrome tab
+    if (storageApi && typeof storageApi.subscribe === 'function') {
+      storageApi.subscribe((next, meta) => {
+        if (!meta || !meta.external) return;
+        const changed = Array.isArray(meta.changedKeys) ? meta.changedKeys : null;
+        engineElo = next.elo;
+        analysisDepth = next.depth;
+        myMovesOnly = next.myMovesOnly;
+        const eloSelEl = shadowRoot.getElementById('ca-elo-select');
+        const depthSelEl = shadowRoot.getElementById('ca-depth-select');
+        const myMovesEl = shadowRoot.getElementById('ca-mymoves-btn');
+        const bestDepthEl = shadowRoot.getElementById('ca-best-depth');
+        if (eloSelEl) {
+          eloSelEl.value = String(engineElo);
+          eloSelEl.classList.toggle('ca-elo-limited', engineElo < 3600);
+        }
+        if (depthSelEl) depthSelEl.value = String(analysisDepth);
+        if (myMovesEl) myMovesEl.classList.toggle('ca-toggle-on', myMovesOnly);
+        if (bestDepthEl) bestDepthEl.textContent = `D${analysisDepth}`;
+        applyVisualSettings(shadowRoot, host, container, next);
+        syncSettingsDrawerUI(shadowRoot, next);
+        const needsBoardRefresh = !changed || changed.some((k) =>
+          ['playerColor', 'boardOrientation', 'boardTheme', 'boardShowCoords', 'showArrows', 'arrowStyle', 'arrowOpacity', 'accentColor', 'blindMode', 'blindPreset', 'puzzleMode', 'advancedAnalysis', 'layoutMode', 'width', 'height'].includes(k)
+        );
+        if (needsBoardRefresh) {
+          refreshBoardForCurrentContext(shadowRoot);
+        }
+        const needsAnalysisRefresh = !changed || changed.some((k) =>
+          ['advancedAnalysis', 'analysisDeepDepth', 'analysisShowGraph', 'analysisShowInsights', 'puzzleMode', 'playerColor', 'elo', 'depth'].includes(k)
+        );
+        if (needsAnalysisRefresh) {
+          refreshAnalysisPanel(shadowRoot);
+        }
+        if (!changed || changed.includes('playerColor') || changed.includes('myMovesOnly')) {
+          lastEffectiveColor = detectPlayerColor();
+          analyzeCurrentPosition(false);
+        }
+      });
     }
 
     // ── Make the panel draggable (with pin guard & viewport clamping) ──────
@@ -2968,36 +8120,145 @@
       });
     }
 
-    // ── Resizable panel (bottom-right grip) ────────────────────────────────
-    const resizeHandle = shadowRoot.getElementById('ca-resize-handle');
-    if (resizeHandle) {
-      let isResizing = false;
-      let startX = 0;
-      let startWidth = 336;
+    // ── True Two-Dimensional Panel Resizing (All 4 Edges + 4 Corners) ──────
+    const resizeHandles = shadowRoot.querySelectorAll('[data-resize-dir]');
+    if (resizeHandles && resizeHandles.length > 0) {
+      let resizeSession = null;
 
-      resizeHandle.addEventListener('mousedown', (e) => {
-        if (getSettings().pinned) return;
-        isResizing = true;
-        startX = e.clientX;
-        startWidth = container.getBoundingClientRect().width || 336;
-        e.preventDefault();
-        e.stopPropagation();
+      const finishResize = () => {
+        if (!resizeSession) return;
+        const sess = resizeSession;
+        resizeSession = null;
+        container.classList.remove('ca-resizing');
+        if (!sess.active) return;
+
+        const rect = container.getBoundingClientRect ? container.getBoundingClientRect() : null;
+        const hostRect = host.getBoundingClientRect ? host.getBoundingClientRect() : rect;
+        const vw = window.innerWidth || 1280;
+        const vh = window.innerHeight || 800;
+        const maxW = Math.min(520, vw - 16);
+        const maxH = Math.min(860, vh - 16);
+        const finalWidth = Math.round(Math.min(maxW, Math.max(280, (rect && rect.width) || sess.curWidth)));
+        const finalHeight = sess.touchesH
+          ? Math.round(Math.min(maxH, Math.max(260, (rect && rect.height) || sess.curHeight)))
+          : getSettings().height;
+
+        const patch = { width: finalWidth };
+        if (sess.touchesH) patch.height = finalHeight;
+
+        const curDock = sess.startDock;
+        const anchoredEdgeMoved =
+          (curDock === 'free') ||
+          (curDock.includes('left') && sess.dir.includes('w')) ||
+          (curDock.includes('right') && sess.dir.includes('e')) ||
+          (curDock.includes('top') && sess.dir.includes('n')) ||
+          (curDock.includes('bottom') && sess.dir.includes('s'));
+
+        if (anchoredEdgeMoved && hostRect) {
+          patch.dock = 'free';
+          patch.position = {
+            x: Math.round(Math.max(8, Math.min(vw - finalWidth - 8, hostRect.left))),
+            y: Math.round(Math.max(8, Math.min(vh - (finalHeight || hostRect.height || 300) - 8, hostRect.top))),
+          };
+        }
+
+        syncAndApply(patch, null, true);
+      };
+
+      resizeHandles.forEach((hEl) => {
+        hEl.addEventListener('mousedown', (e) => {
+          if (e.button !== 0 && e.button !== undefined) return;
+          if (e.target && e.target.closest && e.target.closest('button, input, select, textarea, a')) return;
+          const st = getSettings();
+          if (st.pinned || st.minimized) return;
+
+          const dir = (hEl.dataset && hEl.dataset.resizeDir) || 'se';
+          const rect = (host.getBoundingClientRect && host.getBoundingClientRect()) ||
+            (container.getBoundingClientRect && container.getBoundingClientRect()) ||
+            { left: 16, top: 16, right: 352, bottom: 556, width: 336, height: 540 };
+          const cRect = (container.getBoundingClientRect && container.getBoundingClientRect()) || rect;
+          resizeSession = {
+            dir,
+            touchesW: dir.includes('e') || dir.includes('w'),
+            touchesH: dir.includes('n') || dir.includes('s'),
+            startX: e.clientX,
+            startY: e.clientY,
+            startLeft: rect.left,
+            startTop: rect.top,
+            startRight: rect.right || (rect.left + cRect.width),
+            startBottom: rect.bottom || (rect.top + cRect.height),
+            startWidth: cRect.width || st.width || 336,
+            startHeight: cRect.height || st.height || 540,
+            curWidth: cRect.width || st.width || 336,
+            curHeight: cRect.height || st.height || 540,
+            startDock: st.dock || 'top-right',
+            active: false,
+          };
+          e.preventDefault();
+          e.stopPropagation();
+        });
       });
 
       document.addEventListener('mousemove', (e) => {
-        if (!isResizing) return;
-        const maxW = Math.min(520, window.innerWidth - 16);
-        const nextWidth = Math.round(Math.min(maxW, Math.max(280, startWidth + (e.clientX - startX))));
-        container.style.setProperty('--ca-panel-width', `${nextWidth}px`);
+        if (!resizeSession) return;
+        const s = resizeSession;
+        const dx = e.clientX - s.startX;
+        const dy = e.clientY - s.startY;
+        if (!s.active) {
+          if (Math.abs(dx) < 2 && Math.abs(dy) < 2) return;
+          s.active = true;
+          container.classList.add('ca-resizing');
+        }
+
+        const margin = 8;
+        const vw = window.innerWidth || 1280;
+        const vh = window.innerHeight || 800;
+        const maxW = Math.min(520, vw - margin * 2);
+        const maxH = Math.min(860, vh - margin * 2);
+
+        let nextW = s.startWidth;
+        let nextH = s.touchesH ? s.startHeight : getSettings().height;
+        let nextLeft = s.startLeft;
+        let nextTop = s.startTop;
+
+        if (s.dir.includes('e')) {
+          const capRight = Math.min(maxW, Math.max(280, vw - margin - s.startLeft));
+          nextW = Math.round(Math.min(capRight, Math.max(280, s.startWidth + dx)));
+        } else if (s.dir.includes('w')) {
+          const capLeft = Math.min(maxW, Math.max(280, s.startRight - margin));
+          nextW = Math.round(Math.min(capLeft, Math.max(280, s.startWidth - dx)));
+          nextLeft = s.startRight - nextW;
+        }
+
+        if (s.dir.includes('s')) {
+          const capBottom = Math.min(maxH, Math.max(260, vh - margin - s.startTop));
+          nextH = Math.round(Math.min(capBottom, Math.max(260, s.startHeight + dy)));
+        } else if (s.dir.includes('n')) {
+          const capTop = Math.min(maxH, Math.max(260, s.startBottom - margin));
+          nextH = Math.round(Math.min(capTop, Math.max(260, s.startHeight - dy)));
+          nextTop = s.startBottom - nextH;
+        }
+
+        s.curWidth = nextW;
+        if (s.touchesH) s.curHeight = nextH;
+
+        container.style.setProperty('--ca-panel-width', `${nextW}px`);
+        if (s.touchesH) {
+          container.style.setProperty('--ca-panel-height', `${nextH}px`);
+        }
+        applyResponsiveBands(container, nextW, s.touchesH ? nextH : getSettings().height);
+
+        if (host && (s.dir.includes('w') || s.dir.includes('n') || s.startDock === 'free')) {
+          host.style.left = `${Math.round(nextLeft)}px`;
+          host.style.top = `${Math.round(nextTop)}px`;
+          host.style.right = 'auto';
+          host.style.bottom = 'auto';
+        }
         clampHostToViewport(host, container);
       });
 
-      document.addEventListener('mouseup', () => {
-        if (!isResizing) return;
-        isResizing = false;
-        const finalWidth = Math.round(container.getBoundingClientRect().width || 336);
-        syncAndApply({ width: finalWidth }, null, true);
-      });
+      document.addEventListener('mouseup', finishResize);
+      window.addEventListener('blur', finishResize);
     }
 
     // ── Viewport resize protection ─────────────────────────────────────────
@@ -3010,14 +8271,198 @@
   // MESSAGE HANDLING — Receive engine results
   // ===========================================================================
 
+  function handleEngineAnalysisPayload(data, settings, fromCache = false) {
+    const ui = window.__chessAssistantUI;
+    if (!ui || !data) return;
+
+    const currentFen = getActiveAnalysisFEN() || lastFEN || data.fen;
+    const playerColor = detectPlayerColor();
+    const boardOrientation = resolveBoardOrientation();
+    const sideToMove = currentFen && currentFen.split(' ')[1] === 'b' ? 'black' : 'white';
+    const isDetached = isViewingDetachedAnalysis();
+    const completion = (!isDetached && gameSource === 'live') ? detectGameCompletion(currentFen) : { ended: false };
+    const isReviewContext = isDetached || settings.advancedAnalysis || gameSource !== 'live' || !!completion.ended;
+    const wasDeep = analysisDeepPending;
+    analysisDeepPending = false;
+
+    // Confirm My Turn gating hasn't changed while live search was in flight
+    if (!fromCache && !isReviewContext && !wasDeep && myMovesOnly && sideToMove !== playerColor) {
+      return;
+    }
+
+    // Handle terminal positions (checkmate / stalemate)
+    if (!data.bestMove || data.bestMove === '(none)') {
+      lastLines = null;
+      lastRawLines = null;
+      currentSuggestions = null;
+      ui.updateArrows([], boardOrientation);
+
+      const chess = chessApi();
+      const anApi = analysisApi();
+      const termCheckmate = !!(chess && currentFen && chess.isCheckmate(currentFen));
+      const termStalemate = !!(chess && currentFen && chess.isStalemate(currentFen));
+      const termScore = (anApi && typeof anApi.resolveTerminalScore === 'function' && currentFen)
+        ? anApi.resolveTerminalScore(currentFen)
+        : (data.lines?.[0]?.score || null);
+
+      const resolvedCompletion = termCheckmate || termStalemate
+        ? detectGameCompletion(currentFen)
+        : completion;
+
+      if (!fromCache && getEvalCache() && currentFen && termScore) {
+        getEvalCache().set(currentFen, { elo: 3600, depth: 0, multiPV: 1 }, {
+          bestMove: '(none)',
+          lines: [{ rank: 1, depth: 0, score: termScore, pv: [] }],
+          depth: 0,
+          multiPV: 1,
+        });
+      }
+
+      if (termScore) {
+        ui.updateEval(termScore);
+      } else {
+        const fallbackMateScore = data.lines?.[0]?.score;
+        if (fallbackMateScore) ui.updateEval(fallbackMateScore);
+      }
+
+      refreshThreatDetection(ui.shadowRoot, currentFen);
+      refreshSuggestionView(ui.shadowRoot, currentFen);
+      refreshAnalysisPanel(ui.shadowRoot);
+
+      const isCheckmate = termCheckmate || (termScore && termScore.type === 'mate' && termScore.value === 0);
+      const winnerSide = isCheckmate
+        ? ((termScore && termScore.winner === 'white') || sideToMove === 'black' ? 'White' : 'Black')
+        : null;
+      const statusText = isCheckmate
+        ? `Checkmate — ${winnerSide} wins`
+        : (termStalemate ? 'Stalemate — Draw' : 'Game Over — Terminal position');
+
+      ui.setStatus(statusText, false);
+      showTerminalAnalysisCard(ui.shadowRoot, {
+        ...resolvedCompletion,
+        label: resolvedCompletion.label || statusText,
+      });
+      setBestMoveSummary(ui.shadowRoot, {
+        evalText: isCheckmate ? (winnerSide === 'White' ? '+M#' : '-M#') : (termStalemate ? '0.0' : '½'),
+        moveText: isCheckmate
+          ? `${winnerSide} Wins (${winnerSide === 'White' ? '1-0' : '0-1'})`
+          : (termStalemate ? 'Stalemate (½-½)' : 'Game Over'),
+        depthText: isCheckmate ? 'MATE' : (termStalemate ? 'DRAW' : 'END'),
+        tone: isCheckmate ? (winnerSide === 'White' ? 'pos' : 'neg') : 'neutral',
+      });
+      return;
+    }
+
+    // Validate move ownership and legality against the current FEN
+    const validLines = (data.lines || []).filter(
+      (l) => l && l.pv && l.pv[0] && (!currentFen || isMoveLegalForFEN(currentFen, l.pv[0]))
+    );
+    const bestMoveLegal = !currentFen || isMoveLegalForFEN(currentFen, data.bestMove);
+
+    if (!bestMoveLegal && validLines.length === 0) {
+      console.warn('[Chess Assistant] Rejected illegal/stale engine bestMove:', data.bestMove, 'for FEN:', currentFen);
+      return;
+    }
+
+    const fallbackScore = data.score || data.lines?.[0]?.score || { type: 'cp', value: 0 };
+    const fallbackDepth = data.depth || data.lines?.[0]?.depth || analysisDepth;
+    const effectiveBestMove = bestMoveLegal ? data.bestMove : validLines[0].pv[0];
+    const rawLines = validLines.length > 0
+      ? validLines
+      : [{ rank: 1, pv: [effectiveBestMove], score: fallbackScore, depth: fallbackDepth }];
+
+    // Store raw normalized engine evaluation in cache for instant reuse across history/variations
+    if (!fromCache && getEvalCache() && currentFen) {
+      const reqElo = (lastAnalyzeRequest && lastAnalyzeRequest.elo) || engineElo;
+      const reqDepth = rawLines[0]?.depth || fallbackDepth;
+      const reqMpv = (lastAnalyzeRequest && lastAnalyzeRequest.multiPV) || rawLines.length;
+      getEvalCache().set(currentFen, { elo: reqElo, depth: reqDepth, multiPV: reqMpv }, {
+        bestMove: effectiveBestMove,
+        lines: rawLines,
+        depth: reqDepth,
+        multiPV: reqMpv,
+      });
+    }
+
+    const isHumanMode = !wasDeep && (settings.engineMode || 'engine') === 'human' && !!humanApi();
+    const bestLabelEl = ui.shadowRoot ? ui.shadowRoot.getElementById('ca-best-label') : null;
+
+    let chosenMove = effectiveBestMove;
+    let displayLines = rawLines;
+    let humanMeta = null;
+
+    if (isHumanMode) {
+      const decision = humanApi().selectHumanMove(currentFen, rawLines, {
+        skill: settings.humanSkill,
+        customRating: settings.humanCustomRating,
+        style: settings.humanStyle,
+      });
+      if (decision && decision.selectedMove && (!currentFen || isMoveLegalForFEN(currentFen, decision.selectedMove))) {
+        chosenMove = decision.selectedMove;
+        displayLines = decision.lines && decision.lines.length > 0 ? decision.lines : rawLines;
+        humanMeta = decision.meta;
+      }
+    }
+
+    if (bestLabelEl) {
+      bestLabelEl.textContent = settings.puzzleMode ? 'Puzzle' : (humanMeta ? 'Human Move' : 'Best Move');
+    }
+
+    lastAnalyzedFEN = currentFen || null;
+    lastRawLines = rawLines;
+    lastLines = displayLines || null;
+
+    const positionScore = rawLines?.[0]?.score || displayLines?.[0]?.score;
+    if (positionScore) {
+      ui.updateEval(positionScore);
+    }
+
+    if (suggestionsApi()) {
+      refreshSuggestionView(ui.shadowRoot, currentFen);
+    } else {
+      if (displayLines && displayLines.length > 0) {
+        ui.updateArrows(displayLines, boardOrientation);
+      }
+      if (displayLines) {
+        ui.updatePVLines(displayLines, currentFen);
+      }
+    }
+
+    refreshThreatDetection(ui.shadowRoot, currentFen);
+    refreshAnalysisPanel(ui.shadowRoot);
+
+    const depth = displayLines?.[0]?.depth ?? rawLines?.[0]?.depth;
+    const depthStr = depth != null ? `D${depth}` : 'Complete';
+    const eloLabel = engineElo >= 3600 ? 'Max' : String(engineElo);
+    const sanBest = formatMoveLabel(currentFen, chosenMove);
+    if (humanMeta) {
+      updateEngineCenterState('ready', `${depthStr} · Human ${sanBest}`);
+      ui.setStatus(`Human (${humanMeta.skillLabel} · ${humanMeta.styleLabel}) — ${sanBest}`, 'active');
+    } else if (wasDeep) {
+      updateEngineCenterState('ready', `Deep ${depthStr} · ${sanBest}`);
+      ui.setStatus(`Deep ${depthStr} · ${sanBest}`, 'active');
+    } else if (fromCache) {
+      updateEngineCenterState('ready', `Cached ${depthStr} · ${sanBest}`);
+      ui.setStatus(`Cached ${depthStr} · ${sanBest}`, 'active');
+    } else {
+      updateEngineCenterState('ready', `${depthStr} · ${sanBest}`);
+      ui.setStatus(`${depthStr} · MPV ${settings.multiPV || 3} · ${eloLabel} — ${sanBest}`, 'active');
+    }
+    if (!fromCache) soundApi.playCue('result');
+  }
+
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.type === 'ENGINE_READY' && window.__chessAssistantUI) {
       const s = getSettings();
       const eloLabel = engineElo >= 3600 ? 'Max' : String(engineElo);
+      const isHumanMode = s.engineMode === 'human' && !!humanApi();
+      const readyLabel = isHumanMode
+        ? `Human Mode (${humanApi().getSkillProfile(s.humanSkill, s.humanCustomRating).label}) ready`
+        : `Engine ready · MPV ${s.multiPV || 3} · ${eloLabel}`;
       updateEngineCenterState('ready');
-      window.__chessAssistantUI.setStatus(`Engine ready · MPV ${s.multiPV || 3} · ${eloLabel}`, 'active');
+      window.__chessAssistantUI.setStatus(readyLabel, 'active');
       soundApi.playCue('ready');
-      if (lastFEN && s.autoAnalysis !== false) {
+      if (lastFEN && s.autoAnalysis !== false && !(s.puzzleMode && puzzleSession)) {
         analyzeCurrentPosition(false);
       }
     }
@@ -3036,117 +8481,99 @@
         return;
       }
 
+      // Handle Stockfish evaluation triggered specifically for an open Custom FEN puzzle
+      if (puzzleCustomPendingReqId != null && data.requestId === puzzleCustomPendingReqId && getSettings().puzzleMode && puzzleSession) {
+        const pUi = window.__chessAssistantUI;
+        puzzleCustomPendingReqId = null;
+        if (data.fen && fenPositionKey(data.fen) !== fenPositionKey(puzzleSession.currentFen)) return;
+        const engineBest = data.bestMove && data.bestMove !== '(none)' ? data.bestMove : null;
+        puzzleSession.customEngineBestMove = engineBest;
+        if (puzzlePendingCandidateMove && engineBest && puzzlesApi()) {
+          const tryMove = puzzlePendingCandidateMove;
+          puzzlePendingCandidateMove = null;
+          handlePuzzleMoveAttempt(pUi.shadowRoot, tryMove);
+        } else if (engineBest) {
+          const san = formatMoveLabel(puzzleSession.currentFen, engineBest);
+          puzzleSession = { ...puzzleSession, lastFeedback: `Engine choice: ${san}. Play it on the board or click Next!` };
+          refreshPuzzlePanel(pUi.shadowRoot);
+        }
+        return;
+      }
+
+      // Background whole-game scan step result handling
+      if (gameScanActive && gameScanReqId != null && data.requestId === gameScanReqId) {
+        const scannedFen = gameScanQueue.shift();
+        if (scannedFen && getEvalCache() && data.lines && data.lines.length > 0) {
+          getEvalCache().set(scannedFen, { elo: 3600, depth: data.lines[0]?.depth || 12, multiPV: 1 }, {
+            bestMove: data.bestMove,
+            lines: data.lines,
+            depth: data.lines[0]?.depth || 12,
+            multiPV: 1,
+          });
+        }
+        runNextGameScanStep(window.__chessAssistantUI.shadowRoot);
+        return;
+      }
+
       // 1) Stale request / FEN rejection
       if (data.requestId != null && data.requestId !== activeRequestId) {
         console.warn('[Chess Assistant] Ignoring stale ENGINE_RESULT requestId:', data.requestId, 'active:', activeRequestId);
         return;
       }
-      if (data.fen && lastFEN && fenPositionKey(data.fen) !== fenPositionKey(lastFEN)) {
+      const targetFen = getActiveAnalysisFEN() || lastFEN;
+      if (data.fen && targetFen && fenPositionKey(data.fen) !== fenPositionKey(targetFen)) {
         console.warn('[Chess Assistant] Ignoring ENGINE_RESULT for mismatched FEN');
         return;
       }
 
-      const ui = window.__chessAssistantUI;
-      const currentFen = lastFEN || data.fen;
-      const playerColor = detectPlayerColor();
-      const boardOrientation = resolveBoardOrientation();
-      const sideToMove = currentFen && currentFen.split(' ')[1] === 'b' ? 'black' : 'white';
-
-      // 2) Confirm My Turn gating hasn't changed while search was in flight
-      if (myMovesOnly && sideToMove !== playerColor) {
-        return;
-      }
-
       clearTimeout(analysisWatchdog); // valid result received
-
-      // ── Handle terminal positions (checkmate / stalemate) ──────────────
-      if (!data.bestMove || data.bestMove === '(none)') {
-        lastLines = null;
-        ui.updateArrows([], boardOrientation);
-
-        const lastScore = data.lines?.[0]?.score;
-        const isCheckmate = lastScore && lastScore.type === 'mate' && lastScore.value === 0;
-        const statusText = isCheckmate ? 'Checkmate' : 'Game Over — No legal moves';
-
-        ui.setStatus(statusText, false);
-        showPVMessage(ui.shadowRoot, statusText);
-        setBestMoveSummary(ui.shadowRoot, {
-          evalText: isCheckmate ? '#' : '½',
-          moveText: isCheckmate ? 'Checkmate' : 'No legal moves',
-          depthText: 'END',
-          tone: 'neutral',
-        });
-        return;
-      }
-
-      // 3) Validate move ownership and legality against the current FEN
-      const validLines = (data.lines || []).filter(
-        (l) => l && l.pv && l.pv[0] && (!currentFen || isMoveLegalForFEN(currentFen, l.pv[0]))
-      );
-      const bestMoveLegal = !currentFen || isMoveLegalForFEN(currentFen, data.bestMove);
-
-      if (!bestMoveLegal && validLines.length === 0) {
-        console.warn('[Chess Assistant] Rejected illegal/stale engine bestMove:', data.bestMove, 'for FEN:', currentFen);
-        return;
-      }
-
-      const effectiveBestMove = bestMoveLegal ? data.bestMove : validLines[0].pv[0];
-      const displayLines = validLines.length > 0 ? validLines : data.lines;
-
-      lastLines = displayLines || null;
-
-      if (displayLines && displayLines.length > 0 && displayLines[0].score) {
-        ui.updateEval(displayLines[0].score);
-      }
-
-      if (displayLines && displayLines.length > 0) {
-        ui.updateArrows(displayLines, boardOrientation);
-      }
-
-      if (displayLines) {
-        ui.updatePVLines(displayLines, currentFen);
-      }
-
-      const depth = displayLines?.[0]?.depth;
-      const depthStr = depth != null ? `D${depth}` : 'Complete';
-      const settings = getSettings();
-      const eloLabel = engineElo >= 3600 ? 'Max' : String(engineElo);
-      const sanBest = formatMoveLabel(currentFen, effectiveBestMove);
-      updateEngineCenterState('ready', `${depthStr} · ${sanBest}`);
-      ui.setStatus(`${depthStr} · MPV ${settings.multiPV || 3} · ${eloLabel} — ${sanBest}`, 'active');
-      soundApi.playCue('result');
+      handleEngineAnalysisPayload(data, getSettings(), false);
     }
 
     if (message.type === 'ENGINE_PROGRESS' && window.__chessAssistantUI) {
       const ui = window.__chessAssistantUI;
       const progData = message.data;
       if (!progData) return;
+      if (getSettings().puzzleMode && puzzleSession) return;
+      if (gameScanActive && gameScanReqId != null && progData.requestId === gameScanReqId) return;
 
       if (progData.requestId != null && progData.requestId !== activeRequestId) return;
-      if (progData.fen && lastFEN && fenPositionKey(progData.fen) !== fenPositionKey(lastFEN)) return;
-      if (lastFEN) {
-        const sideToMove = lastFEN.split(' ')[1] === 'b' ? 'black' : 'white';
+      const activeTargetFen = getActiveAnalysisFEN() || lastFEN;
+      if (progData.fen && activeTargetFen && fenPositionKey(progData.fen) !== fenPositionKey(activeTargetFen)) return;
+      if (activeTargetFen && !isViewingDetachedAnalysis() && !analysisDeepPending) {
+        const sideToMove = activeTargetFen.split(' ')[1] === 'b' ? 'black' : 'white';
         if (myMovesOnly && sideToMove !== detectPlayerColor()) return;
       }
 
-      if (lastFEN) armWatchdog(lastFEN);
+      if (activeTargetFen) armWatchdog(activeTargetFen);
 
-      if (progData.score) {
+      const settings = getSettings();
+      const isHumanMode = !analysisDeepPending && (settings.engineMode || 'engine') === 'human' && !!humanApi();
+      const quizLocked = !!settings.suggestionMode && !!settings.suggestionQuizMode && !currentQuizState.revealed;
+
+      if (progData.score && !quizLocked) {
         ui.updateEval(progData.score);
       }
       if (progData.score || progData.pv) {
-        const validProgMove = progData.pv && progData.pv[0] && (!lastFEN || isMoveLegalForFEN(lastFEN, progData.pv[0]));
+        const validProgMove = !isHumanMode && !quizLocked && progData.pv && progData.pv[0] && (!activeTargetFen || isMoveLegalForFEN(activeTargetFen, progData.pv[0]));
         const meta = formatScoreMeta(progData.score);
-        const moveText = validProgMove ? formatMoveLabel(lastFEN, progData.pv[0]) : 'Calculating';
+        const moveText = quizLocked
+          ? 'Quiz: Pick Best'
+          : (isHumanMode ? 'Thinking…' : (validProgMove ? formatMoveLabel(activeTargetFen, progData.pv[0]) : 'Calculating'));
         setBestMoveSummary(ui.shadowRoot, {
-          evalText: meta.text,
+          evalText: quizLocked ? '?' : meta.text,
           moveText,
           depthText: progData.depth ? `D${progData.depth}` : `D${analysisDepth}`,
-          tone: meta.tone,
+          tone: quizLocked ? 'neutral' : meta.tone,
         });
       }
-      updateEngineCenterState('analyzing', `D${progData.depth || '?'}`);
-      ui.setStatus(`Analyzing D${progData.depth || '?'}/${analysisDepth}…`, 'active');
+      updateEngineCenterState('analyzing', isHumanMode ? `Human · D${progData.depth || '?'}` : `D${progData.depth || '?'}`);
+      ui.setStatus(
+        isHumanMode
+          ? `Human thinking · D${progData.depth || '?'}…`
+          : `Analyzing D${progData.depth || '?'}/${(lastAnalyzeRequest && lastAnalyzeRequest.depth) || analysisDepth}…`,
+        'active'
+      );
     }
 
     if (message.type === 'TOGGLE_UI' && window.__chessAssistantUI) {

@@ -110,7 +110,7 @@
       if (!bindings) return;
 
       for (const [action, combo] of Object.entries(bindings)) {
-        if (normalizeCombo(combo) === pressed && typeof handlers[action] === 'function') {
+        if (combo && normalizeCombo(combo) === pressed && typeof handlers[action] === 'function') {
           e.preventDefault();
           handlers[action]();
           return;
@@ -126,10 +126,22 @@
     };
   }
 
+  function findConflict(bindings, targetAction, combo) {
+    const norm = normalizeCombo(combo);
+    if (!norm || !bindings || typeof bindings !== 'object') return null;
+    for (const [action, existing] of Object.entries(bindings)) {
+      if (action !== targetAction && normalizeCombo(existing) === norm) {
+        return action;
+      }
+    }
+    return null;
+  }
+
   ns.shortcuts = {
     eventToCombo,
     normalizeCombo,
     isTypingTarget,
+    findConflict,
     createShortcutManager,
   };
 })(typeof window !== 'undefined' ? window : globalThis);
