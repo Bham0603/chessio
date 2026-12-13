@@ -258,31 +258,32 @@
 }
 
 .ca-workspace-bar {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  display: flex;
+  align-items: stretch;
   gap: 4px;
-  padding: 5px 12px;
+  padding: 5px 10px;
   background: var(--ca-bg-toolbar);
   border-bottom: 1px solid var(--ca-border-subtle);
 }
 
 .ca-ws-tab {
+  flex: 1 1 auto;
   height: 24px;
   min-width: 0;
-  padding: 0 8px;
+  padding: 0 6px;
   border-radius: var(--ca-radius-sm);
   border: 1px solid transparent;
   background: transparent;
   color: var(--ca-text-secondary);
   font-family: var(--ca-font-sans);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 4px;
   cursor: pointer;
   transition: background var(--ca-transition), border-color var(--ca-transition), color var(--ca-transition);
 }
@@ -317,7 +318,10 @@
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.08);
   color: var(--ca-text-primary);
-  flex-shrink: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 1;
 }
 
 .ca-ws-badge.ca-ws-review {
@@ -361,6 +365,12 @@
 
 .ca-footer > * {
   min-width: 0;
+}
+
+.ca-workspace-bar .ca-ws-tab[data-workspace-tab='history'].ca-active {
+  border-color: var(--ca-accent-border);
+  background: var(--ca-accent-soft);
+  color: var(--ca-accent-text);
 }
 
 .chess-assistant.ca-workspace-analysis .ca-analysis-panel {
@@ -518,6 +528,24 @@
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+}
+
+.chess-assistant[data-width-band='narrow'] .ca-header {
+  padding: 8px 9px;
+  gap: 4px;
+}
+
+.chess-assistant[data-width-band='narrow'] .ca-header-title {
+  gap: 5px;
+  overflow: hidden;
+}
+
+.chess-assistant[data-width-band='narrow'] .ca-version-badge {
+  display: none;
+}
+
+.chess-assistant[data-width-band='narrow'] .ca-header-controls {
+  gap: 2px;
 }
 
 /* ── Secondary Analysis Control Strip ───────────────────────────────────────── */
@@ -2575,6 +2603,23 @@
   overflow-wrap: anywhere;
 }
 
+.chess-assistant[data-width-band='narrow'] .ca-ws-bar,
+.chess-assistant[data-width-band='narrow'] .ca-workspace-bar {
+  padding: 4px 8px;
+  gap: 3px;
+}
+
+.chess-assistant[data-width-band='narrow'] .ca-ws-tab {
+  font-size: 9.5px;
+  padding: 0 4px;
+  gap: 3px;
+}
+
+.chess-assistant[data-width-band='narrow'] .ca-ws-badge {
+  font-size: 8px;
+  padding: 1px 4px;
+}
+
 .chess-assistant[data-width-band='narrow'] .ca-coach-head,
 .chess-assistant[data-width-band='narrow'] .ca-coach-controls,
 .chess-assistant[data-width-band='narrow'] .ca-coach-actions {
@@ -2588,4 +2633,230 @@
 
 .chess-assistant[data-height-band='tall'] .ca-coach-review-list {
   max-height: 168px;
+}
+
+/* ============================================================================
+ * MILESTONE 10 — Move Timeline & Game History Library
+ * ============================================================================ */
+
+.chess-assistant.ca-workspace-history .ca-toolbar,
+.chess-assistant.ca-workspace-history .ca-body,
+.chess-assistant.ca-workspace-history .ca-best-move-card,
+.chess-assistant.ca-workspace-history .ca-pv-lines,
+.chess-assistant.ca-workspace-history .ca-gameover-banner,
+.chess-assistant.ca-workspace-history .ca-suggest-panel,
+.chess-assistant.ca-workspace-history .ca-threat-panel,
+.chess-assistant.ca-workspace-history .ca-analysis-panel,
+.chess-assistant.ca-workspace-history .ca-coach-panel,
+.chess-assistant.ca-workspace-history .ca-blind-panel,
+.chess-assistant.ca-workspace-history .ca-puzzle-panel {
+  display: none !important;
+}
+
+.ca-tl-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 92px;
+  overflow-y: auto;
+  padding: 4px;
+  border-radius: var(--ca-radius-sm);
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--ca-border-subtle);
+}
+
+.ca-tl-row {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 3px;
+}
+
+.ca-tl-num {
+  font-family: var(--ca-font-mono);
+  font-size: 9.5px;
+  color: var(--ca-text-muted);
+  text-align: right;
+  padding-right: 3px;
+  user-select: none;
+}
+
+.ca-tl-row .ca-move-chip {
+  text-align: left;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px;
+}
+
+.ca-tl-move-tag {
+  font-size: 8.5px;
+  opacity: 0.72;
+  color: var(--ca-accent-text);
+  flex-shrink: 0;
+}
+
+.ca-tl-empty-slot {
+  font-size: 9.5px;
+  color: var(--ca-text-muted);
+  padding: 0 5px;
+}
+
+.ca-history-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ca-lib-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ca-lib-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ca-text-primary);
+}
+
+.ca-lib-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ca-lib-search {
+  width: 100%;
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: var(--ca-radius-xs);
+  border: 1px solid var(--ca-border-subtle);
+  background: var(--ca-bg-surface);
+  color: var(--ca-text-primary);
+  font-size: 11px;
+  font-family: inherit;
+}
+
+.ca-lib-search:focus {
+  outline: none;
+  border-color: var(--ca-accent-border);
+}
+
+.ca-lib-sort-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.ca-lib-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 330px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.ca-lib-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 8px;
+  border-radius: var(--ca-radius-sm);
+  border: 1px solid var(--ca-border-subtle);
+  background: var(--ca-bg-elevated);
+  min-width: 0;
+}
+
+.ca-lib-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ca-lib-item-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ca-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ca-lib-res-badge {
+  font-family: var(--ca-font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--ca-border-subtle);
+  background: var(--ca-bg-subtle);
+  color: var(--ca-text-secondary);
+  flex-shrink: 0;
+}
+
+.ca-lib-item-meta {
+  font-size: 10px;
+  color: var(--ca-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.ca-lib-item-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.ca-lib-del-btn:hover {
+  border-color: var(--ca-accent-red-border);
+  color: var(--ca-accent-red);
+}
+
+.ca-file-label {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.ca-file-input-hidden {
+  display: none;
+}
+
+.ca-multi-game-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 92px;
+  overflow-y: auto;
+  padding-top: 4px;
+  border-top: 1px solid var(--ca-border-subtle);
+}
+
+.chess-assistant[data-height-band='tall'] .ca-tl-grid {
+  max-height: 148px;
+}
+
+.chess-assistant[data-height-band='tall'] .ca-lib-list {
+  max-height: 440px;
+}
+
+.chess-assistant[data-theme='frosted-light'] .ca-tl-grid {
+  background: rgba(15, 23, 42, 0.04);
 }

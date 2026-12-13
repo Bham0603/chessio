@@ -1228,6 +1228,13 @@
   let gameScanActive = false;
   let gameScanQueue = [];
   let gameScanReqId = null;
+  // Milestone 10: Move Reader & Game Library state
+  let historyViewActive = false;
+  let librarySearchQuery = '';
+  let multiGameImports = null;
+  let lastLiveEnded = false;
+  let moveListObserver = null;
+  let observedMoveListEl = null;
   // Milestone 9: AI Coach & Learning Assistant state
   let coachCacheInstance = null;
   let coachActionMode = 'auto'; // 'auto' | 'position' | 'move' | 'compare'
@@ -1279,6 +1286,51 @@
 
     const site = detectSite();
     const completion = detectGameCompletion(liveFen);
+    const hostSans = extractHostSANMoves(site);
+    const hostInitialFen = extractHostInitialFEN(site);
+    const mrApi = moveReaderApi();
+
+    if (mrApi && typeof mrApi.reconstructGame === 'function') {
+      const res = mrApi.reconstructGame({
+        liveFen,
+        prevLiveFen,
+        hostSans,
+        hostInitialFen,
+        prevMoves: gameMoves,
+        prevStartFen: gameStartFen,
+        prevHeaders: gameHeaders,
+        prevEnded: lastLiveEnded,
+        completion,
+        site,
+        boardOrientation: resolveBoardOrientation(),
+        doc: document,
+      });
+      if (res.resetReason) {
+        variationExplorer = null;
+        varSelectedSq = null;
+        gameScanActive = false;
+        gameScanQueue = [];
+        analysisDeepPending = false;
+        resetCoachTransientState();
+      }
+      gameStartFen = res.startFen;
+      gameHeaders = res.headers || {};
+      gameMoves = Array.isArray(res.moves) ? res.moves : [];
+      if (res.cursor === 0) {
+        gameCursor = 0;
+      } else if (typeof res.cursor === 'number' && res.cursor > 0 && res.cursor < gameMoves.length) {
+        gameCursor = res.cursor;
+      } else {
+        gameCursor = -1;
+      }
+      gameExtractionStatus = res.extractionStatus || 'ok';
+      lastLiveEnded = !!completion.ended;
+      if (completion.ended && gameMoves.length >= 2 && getSettings().autoSaveCompletedGames !== false) {
+        saveCurrentGameToLibrary({ silent: true });
+      }
+      return;
+    }
+
     const hostHeaders = {
       Event: site === 'chesscom'
         ? (completion.ended ? 'Chess.com Completed Game' : 'Chess.com Live')
@@ -1290,14 +1342,12 @@
       hostHeaders.Result = completion.result;
     }
 
-    const hostSans = extractHostSANMoves(site);
     if (hostSans.length > 0) {
       const tokenText = hostSans.join(' ');
       let parsed = chess.parsePGN(tokenText);
       if ((!parsed || !parsed.moves || parsed.moves.length === 0)) {
-        const altStart = extractHostInitialFEN(site);
-        if (altStart && !chess.samePosition(altStart, chess.START_FEN, false)) {
-          parsed = chess.parsePGN(`[SetUp "1"]\n[FEN "${altStart}"]\n\n${tokenText}`);
+        if (hostInitialFen && !chess.samePosition(hostInitialFen, chess.START_FEN, false)) {
+          parsed = chess.parsePGN(`[SetUp "1"]\n[FEN "${hostInitialFen}"]\n\n${tokenText}`);
         }
       }
       if (parsed && parsed.moves && parsed.moves.length > 0) {
@@ -1309,7 +1359,6 @@
           gameExtractionStatus = parsed.ok ? 'ok' : 'partial';
           return;
         }
-        // Handle host board navigation (selected move inside full move list)
         const navIdx = parsed.moves.findIndex((m) => chess.samePosition(m.fenAfter, liveFen, false));
         if (navIdx >= 0) {
           gameStartFen = parsed.startFen;
@@ -1319,7 +1368,6 @@
           gameExtractionStatus = parsed.ok ? 'ok' : 'partial';
           return;
         }
-        // Handle host board sitting on move 0 while review list is populated
         if (chess.samePosition(parsed.startFen, liveFen, false)) {
           gameStartFen = parsed.startFen;
           gameHeaders = { ...hostHeaders };
@@ -1340,7 +1388,6 @@
       return;
     }
 
-    // Fallback incremental transition matching when DOM SAN list is absent
     const anchorPrev = gameMoves.length > 0 ? gameMoves[gameMoves.length - 1].fenAfter : (prevLiveFen || gameStartFen);
     if (anchorPrev && !chess.samePosition(anchorPrev, liveFen, false)) {
       const legal = chess.generateLegalMoves(anchorPrev);
@@ -1682,7 +1729,9 @@
         console.log('[Chessio] Board replaced in SPA navigation; re-attaching observer...');
         if (boardObserver) { boardObserver.disconnect(); boardObserver = null; }
         if (shadowBoardObserver) { shadowBoardObserver.disconnect(); shadowBoardObserver = null; }
+        if (moveListObserver) { moveListObserver.disconnect(); moveListObserver = null; }
         observedBoardEl = null;
+        observedMoveListEl = null;
         lastFEN = null;
         prevBoardGrid = null;
         lastLines = null;
@@ -1748,6 +1797,14 @@
       shadowBoardObserver.observe(boardEl.shadowRoot, observerConfig);
     }
 
+    const moveListEl = queryAllDeep(MOVE_LIST_ROOTS)[0] || null;
+    if (moveListEl && moveListEl !== observedMoveListEl) {
+      if (moveListObserver) moveListObserver.disconnect();
+      observedMoveListEl = moveListEl;
+      moveListObserver = new MutationObserver(() => onBoardChange());
+      moveListObserver.observe(moveListEl, { childList: true, subtree: true, characterData: true });
+    }
+
     onBoardChange();
     startPolling();
   }
@@ -1795,6 +1852,14 @@
 
   function coachApi() {
     return (window.__chessio && window.__chessio.coach) || null;
+  }
+
+  function moveReaderApi() {
+    return (window.__chessio && window.__chessio.moveReader) || null;
+  }
+
+  function libraryApi() {
+    return (window.__chessio && window.__chessio.library) || null;
   }
 
   function getEvalCache() {
@@ -1872,6 +1937,8 @@
       explanationDetail: 'concise',
       llmProviderEnabled: false,
       externalAnalysisConsent: false,
+      autoSaveCompletedGames: true,
+      librarySortOrder: 'newest',
       puzzleStats: { solved: 0, failed: 0, streak: 0, bestStreak: 0, solvedIds: [], recent: [] },
       playerColor: 'auto',
       boardOrientation: 'auto',
@@ -2032,16 +2099,22 @@
     container.style.setProperty('--ca-panel-height', safeHeight ? `${safeHeight}px` : 'auto');
     applyResponsiveBands(container, safeWidth, safeHeight);
 
-    const isAnalysisWs = !!settings.advancedAnalysis && !settings.puzzleMode;
+    const isHistoryWs = !!historyViewActive && !settings.puzzleMode;
+    const isAnalysisWs = !!settings.advancedAnalysis && !settings.puzzleMode && !isHistoryWs;
+    container.classList.toggle('ca-workspace-history', isHistoryWs);
     container.classList.toggle('ca-workspace-analysis', isAnalysisWs);
+    const histPanel = shadowRoot.getElementById('ca-history-panel');
+    if (histPanel && !isHistoryWs) histPanel.classList.add('ca-hidden');
     container.classList.toggle('ca-compact', settings.layoutMode === 'compact');
     container.classList.toggle('ca-pinned', !!settings.pinned);
     container.classList.toggle('ca-minimized', !!settings.minimized);
 
     const wsLiveBtn = shadowRoot.getElementById('ca-ws-live-btn');
     const wsAnBtn = shadowRoot.getElementById('ca-ws-analysis-btn');
-    if (wsLiveBtn) wsLiveBtn.classList.toggle('ca-active', !isAnalysisWs);
+    const wsHistBtn = shadowRoot.getElementById('ca-ws-history-btn');
+    if (wsLiveBtn) wsLiveBtn.classList.toggle('ca-active', !isAnalysisWs && !isHistoryWs);
     if (wsAnBtn) wsAnBtn.classList.toggle('ca-active', isAnalysisWs);
+    if (wsHistBtn) wsHistBtn.classList.toggle('ca-active', isHistoryWs);
 
     const wsBar = shadowRoot.getElementById('ca-workspace-bar');
     const mainScroll = shadowRoot.getElementById('ca-main-scroll');
@@ -2269,6 +2342,20 @@
 
     workspaceBar.appendChild(wsLiveBtn);
     workspaceBar.appendChild(wsAnalysisBtn);
+
+    const wsHistoryBtn = document.createElement('button');
+    wsHistoryBtn.type = 'button';
+    wsHistoryBtn.className = 'ca-ws-tab';
+    wsHistoryBtn.id = 'ca-ws-history-btn';
+    wsHistoryBtn.dataset.workspaceTab = 'history';
+    const wsHistLabel = document.createElement('span');
+    wsHistLabel.textContent = 'History';
+    const wsHistBadge = document.createElement('span');
+    wsHistBadge.className = 'ca-ws-badge ca-hidden';
+    wsHistBadge.id = 'ca-ws-history-badge';
+    wsHistoryBtn.appendChild(wsHistLabel);
+    wsHistoryBtn.appendChild(wsHistBadge);
+    workspaceBar.appendChild(wsHistoryBtn);
 
     // ── Secondary Analysis Control Strip ──────────────────────────────────
     const toolbar = document.createElement('div');
@@ -2597,6 +2684,10 @@
     puzzlePanel.className = 'ca-puzzle-panel ca-hidden';
     puzzlePanel.id = 'ca-puzzle-panel';
 
+    const historyPanel = document.createElement('div');
+    historyPanel.className = 'ca-history-panel ca-hidden';
+    historyPanel.id = 'ca-history-panel';
+
     footer.appendChild(gameOverBanner);
     footer.appendChild(bestCard);
     footer.appendChild(pvLinesEl);
@@ -2606,6 +2697,7 @@
     footer.appendChild(coachPanel);
     footer.appendChild(blindPanel);
     footer.appendChild(puzzlePanel);
+    footer.appendChild(historyPanel);
 
     const settingsDrawer = buildSettingsDrawer();
 
@@ -2671,6 +2763,7 @@
     if (initialSettings.puzzleMode) startOrRefreshPuzzleMode(shadowRoot, false);
     if (initialSettings.advancedAnalysis && !initialSettings.puzzleMode) refreshAnalysisPanel(shadowRoot);
     refreshCoachPanel(shadowRoot);
+    refreshHistoryBadge(shadowRoot);
 
     // ── Expose UI API for content script ──────────────────────────────────
     window.__chessAssistantUI = {
@@ -4212,7 +4305,7 @@
     runNextGameScanStep(shadowRoot);
   }
 
-  function loadImportedPGNOrFEN(shadowRoot, rawText, forcedKind = null) {
+  function loadImportedPGNOrFEN(shadowRoot, rawText, forcedKind = null, opts = {}) {
     const chess = chessApi();
     if (!chess || !rawText || !rawText.trim()) {
       return { ok: false, error: 'Please paste a PGN or FEN string.' };
@@ -4230,6 +4323,7 @@
     if (forcedKind === 'fen' || (!forcedKind && chess.parseFEN(text))) {
       const parsedFen = chess.parseFEN(text);
       if (!parsedFen) return { ok: false, error: 'Invalid FEN format.' };
+      multiGameImports = null;
       gameSource = 'fen';
       gameStartFen = chess.generateFEN(parsedFen);
       gameHeaders = { Event: 'Imported FEN' };
@@ -4240,6 +4334,26 @@
       return { ok: true, kind: 'fen' };
     }
 
+    const multi = typeof chess.parseMultiPGN === 'function' ? chess.parseMultiPGN(text) : null;
+    if (multi && multi.games && multi.games.length > 1) {
+      const validGames = multi.games.filter((g) => g.ok || g.moves.length > 0);
+      if (validGames.length === 0) {
+        return { ok: false, error: multi.error || 'Could not parse any valid game in PGN.' };
+      }
+      multiGameImports = validGames;
+      const pickIdx = Math.max(0, Math.min(validGames.length - 1, opts.gameIndex || 0));
+      const picked = validGames[pickIdx];
+      gameSource = 'pgn';
+      gameStartFen = picked.startFen;
+      gameHeaders = picked.headers || {};
+      gameMoves = picked.moves;
+      gameCursor = picked.moves.length;
+      if (opts.closeIo) analysisIoOpen = false;
+      analyzeCurrentPosition(true);
+      return { ok: picked.ok, error: picked.error, kind: 'pgn', moveCount: picked.moves.length, multiCount: validGames.length };
+    }
+
+    multiGameImports = null;
     const pgnRes = chess.parsePGN(text);
     if (!pgnRes || (!pgnRes.ok && pgnRes.moves.length === 0)) {
       return { ok: false, error: (pgnRes && pgnRes.error) || 'Could not parse PGN.' };
@@ -4258,6 +4372,7 @@
     gameScanActive = false;
     gameScanQueue = [];
     gameScanReqId = null;
+    multiGameImports = null;
     gameSource = 'live';
     gameCursor = -1;
     variationExplorer = null;
@@ -4267,6 +4382,267 @@
     resetCoachTransientState();
     if (lastFEN) syncLiveGameHistory(lastFEN, null);
     analyzeCurrentPosition(false);
+  }
+
+  async function refreshHistoryBadge(shadowRoot) {
+    const lib = libraryApi();
+    if (!lib || !shadowRoot) return;
+    const count = await lib.countGames();
+    const badge = shadowRoot.getElementById('ca-ws-history-badge');
+    if (badge) {
+      badge.textContent = String(count);
+      badge.classList.toggle('ca-hidden', count <= 0);
+    }
+  }
+
+  async function saveCurrentGameToLibrary(opts = {}) {
+    const lib = libraryApi();
+    const chess = chessApi();
+    const anApi = analysisApi();
+    const sr = opts.shadowRoot || (window.__chessAssistantUI && window.__chessAssistantUI.shadowRoot);
+    if (!lib || !chess || gameMoves.length === 0) {
+      return { ok: false, error: 'Play or load a game with moves before saving.' };
+    }
+
+    const startFen = gameStartFen || chess.START_FEN;
+    const finalFen = gameMoves[gameMoves.length - 1]?.fenAfter || startFen;
+    const completion = gameSource === 'live' ? detectGameCompletion(finalFen) : { result: gameHeaders.Result || '*' };
+    const result = (gameHeaders.Result && gameHeaders.Result !== '*') ? gameHeaders.Result : (completion.result || '*');
+
+    const cache = getEvalCache();
+    const evalSnapshots = {};
+    if (cache) {
+      const fens = [startFen, ...gameMoves.map((m) => m.fenAfter)];
+      for (const f of fens) {
+        const hit = cache.getByFenAny(f);
+        if (hit && hit.result) evalSnapshots[f] = hit.result;
+      }
+    }
+    const summary = anApi ? anApi.computeGameSummary(startFen, gameMoves, (f) => cache?.getByFenAny(f)?.result || null) : null;
+    const pgnStr = chess.exportPGN({ headers: { ...gameHeaders, Result: result }, startFen, moves: gameMoves, result });
+
+    const res = await lib.saveGame({
+      site: detectSite() === 'unknown' ? (gameHeaders.Site || 'Chessio') : (detectSite() === 'chesscom' ? 'Chess.com' : 'Lichess'),
+      source: gameSource,
+      headers: { ...gameHeaders, Result: result },
+      startFen,
+      moves: gameMoves,
+      pgn: pgnStr,
+      result,
+      totalPlies: gameMoves.length,
+      evaluatedPlies: summary ? summary.evaluatedPlies : 0,
+      whiteAccuracy: summary ? summary.whiteAccuracy : null,
+      blackAccuracy: summary ? summary.blackAccuracy : null,
+      evalSnapshots,
+    });
+
+    if (sr) {
+      refreshHistoryBadge(sr);
+      if (historyViewActive) refreshHistoryPanel(sr);
+      if (!opts.silent) {
+        soundApi.showToast(
+          sr,
+          res.duplicate ? (res.updated ? 'Updated saved game' : 'Already in Game Library') : 'Saved to Game Library',
+          getSettings().notificationsEnabled
+        );
+      }
+    }
+    return res;
+  }
+
+  async function reopenSavedGameFromLibrary(shadowRoot, gameId) {
+    const lib = libraryApi();
+    if (!lib || !gameId) return false;
+    const rec = await lib.getGame(gameId);
+    if (!rec) return false;
+
+    const cache = getEvalCache();
+    if (cache && rec.evalSnapshots) {
+      for (const [fKey, val] of Object.entries(rec.evalSnapshots)) {
+        if (val && Array.isArray(val.lines) && val.lines.length > 0) {
+          cache.set(fKey, { elo: 3600, depth: val.lines[0]?.depth || 12, multiPV: val.lines.length }, val);
+        }
+      }
+    }
+
+    historyViewActive = false;
+    const next = updateSettings({ advancedAnalysis: true }, true);
+    const host = document.getElementById('chess-assistant-host');
+    const container = shadowRoot.getElementById('chess-assistant-container');
+    applyVisualSettings(shadowRoot, host, container, next);
+    syncSettingsDrawerUI(shadowRoot, next);
+
+    const loadRes = loadImportedPGNOrFEN(shadowRoot, rec.pgn, 'pgn', { closeIo: true });
+    if (loadRes && loadRes.ok) {
+      gameHeaders = { ...(rec.headers || {}), ...(gameHeaders || {}) };
+      refreshHistoryPanel(shadowRoot);
+      refreshAnalysisPanel(shadowRoot);
+      refreshCoachPanel(shadowRoot);
+      refreshBoardForCurrentContext(shadowRoot);
+      soundApi.showToast(shadowRoot, `Resumed: ${rec.white} vs ${rec.black}`, next.notificationsEnabled);
+      return true;
+    }
+    return false;
+  }
+
+  async function refreshHistoryPanel(shadowRoot) {
+    if (!shadowRoot) return;
+    const panel = shadowRoot.getElementById('ca-history-panel');
+    const lib = libraryApi();
+    if (!panel) return;
+    const settings = getSettings();
+    if (!historyViewActive || settings.puzzleMode || !lib) {
+      panel.classList.add('ca-hidden');
+      panel.textContent = '';
+      return;
+    }
+
+    const activeSearchInput = shadowRoot.getElementById('ca-lib-search');
+    const preservedFocus = activeSearchInput && shadowRoot.activeElement === activeSearchInput;
+    const preservedSelStart = activeSearchInput ? activeSearchInput.selectionStart : null;
+
+    panel.classList.remove('ca-hidden');
+    const sortBy = settings.librarySortOrder || 'newest';
+    const games = await lib.listGames({ search: librarySearchQuery, sortBy });
+    if (!historyViewActive) return;
+
+    panel.textContent = '';
+
+    // 1. Header
+    const head = document.createElement('div');
+    head.className = 'ca-lib-head';
+    const title = document.createElement('span');
+    title.className = 'ca-lib-title';
+    title.textContent = `Game Library (${games.length})`;
+    const headActions = document.createElement('div');
+    headActions.className = 'ca-training-actions';
+
+    const saveCurBtn = document.createElement('button');
+    saveCurBtn.type = 'button';
+    saveCurBtn.className = 'ca-mini-action ca-active';
+    saveCurBtn.id = 'ca-lib-save-cur';
+    saveCurBtn.textContent = 'Save Current';
+    headActions.appendChild(saveCurBtn);
+
+    const backBtn = document.createElement('button');
+    backBtn.type = 'button';
+    backBtn.className = 'ca-mini-action';
+    backBtn.id = 'ca-lib-back';
+    backBtn.textContent = '← Board';
+    headActions.appendChild(backBtn);
+
+    head.appendChild(title);
+    head.appendChild(headActions);
+    panel.appendChild(head);
+
+    // 2. Search + Sort Controls
+    const ctrls = document.createElement('div');
+    ctrls.className = 'ca-lib-controls';
+    const sInp = document.createElement('input');
+    sInp.type = 'text';
+    sInp.className = 'ca-lib-search';
+    sInp.id = 'ca-lib-search';
+    sInp.placeholder = 'Search player, date, opening, or result…';
+    sInp.value = librarySearchQuery;
+    ctrls.appendChild(sInp);
+
+    const sortRow = document.createElement('div');
+    sortRow.className = 'ca-lib-sort-row';
+    const sortLbl = document.createElement('span');
+    sortLbl.className = 'ca-coach-disclosure';
+    sortLbl.textContent = 'Sort by:';
+    const sortPills = document.createElement('div');
+    sortPills.className = 'ca-pill-group';
+    for (const s of [
+      { id: 'newest', text: 'Newest' },
+      { id: 'oldest', text: 'Oldest' },
+      { id: 'result', text: 'Result' },
+    ]) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `ca-coach-btn${sortBy === s.id ? ' ca-active' : ''}`;
+      b.dataset.libSort = s.id;
+      b.textContent = s.text;
+      sortPills.appendChild(b);
+    }
+    sortRow.appendChild(sortLbl);
+    sortRow.appendChild(sortPills);
+    ctrls.appendChild(sortRow);
+    panel.appendChild(ctrls);
+
+    // 3. Game Cards List
+    const listEl = document.createElement('div');
+    listEl.className = 'ca-lib-list';
+    listEl.id = 'ca-lib-list';
+
+    if (games.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'ca-analysis-empty';
+      empty.id = 'ca-lib-empty';
+      empty.textContent = librarySearchQuery
+        ? 'No saved games match this search.'
+        : 'No saved games yet. Completed games auto-save here, or click Save Current / import PGN in Analysis.';
+      listEl.appendChild(empty);
+    } else {
+      for (const g of games) {
+        const card = document.createElement('div');
+        card.className = 'ca-lib-item';
+        card.dataset.libCard = g.id;
+
+        const top = document.createElement('div');
+        top.className = 'ca-lib-item-top';
+        const ttl = document.createElement('span');
+        ttl.className = 'ca-lib-item-title';
+        const eloPart = (g.whiteElo || g.blackElo) ? ` (${g.whiteElo || '?'} vs ${g.blackElo || '?'})` : '';
+        ttl.textContent = `${g.white} vs ${g.black}${eloPart}`;
+        ttl.title = ttl.textContent;
+        const rBadge = document.createElement('span');
+        rBadge.className = 'ca-lib-res-badge';
+        rBadge.textContent = g.result || '*';
+        top.appendChild(ttl);
+        top.appendChild(rBadge);
+        card.appendChild(top);
+
+        const meta = document.createElement('div');
+        meta.className = 'ca-lib-item-meta';
+        const accPart = (g.whiteAccuracy != null && g.blackAccuracy != null)
+          ? ` · W ${g.whiteAccuracy}% / B ${g.blackAccuracy}%`
+          : '';
+        meta.textContent = `${g.date || ''} · ${g.totalPlies} plies${g.opening ? ` · ${g.opening}` : ''}${accPart}`;
+        card.appendChild(meta);
+
+        const acts = document.createElement('div');
+        acts.className = 'ca-lib-item-actions';
+        const openBtn = document.createElement('button');
+        openBtn.type = 'button';
+        openBtn.className = 'ca-mini-action ca-active';
+        openBtn.dataset.libOpen = g.id;
+        openBtn.textContent = 'Resume Analysis';
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'ca-mini-action ca-lib-del-btn';
+        delBtn.dataset.libDel = g.id;
+        delBtn.textContent = 'Delete';
+        acts.appendChild(openBtn);
+        acts.appendChild(delBtn);
+        card.appendChild(acts);
+
+        listEl.appendChild(card);
+      }
+    }
+    panel.appendChild(listEl);
+
+    const foot = document.createElement('div');
+    foot.className = 'ca-coach-disclosure';
+    foot.textContent = 'Stored offline in IndexedDB. Identical games are deduplicated automatically.';
+    panel.appendChild(foot);
+
+    if (preservedFocus && sInp.focus) {
+      sInp.focus();
+      if (preservedSelStart != null && sInp.setSelectionRange) {
+        sInp.setSelectionRange(preservedSelStart, preservedSelStart);
+      }
+    }
   }
 
   function buildEvalGraphSVG(summary, activePly) {
@@ -4495,6 +4871,16 @@
     ioBtn.textContent = 'PGN/FEN';
     headBtns.appendChild(ioBtn);
 
+    if (gameMoves.length > 0 && libraryApi()) {
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.className = 'ca-mini-action';
+      saveBtn.id = 'ca-an-save-btn';
+      saveBtn.textContent = 'Save';
+      saveBtn.title = 'Save game to local Game Library';
+      headBtns.appendChild(saveBtn);
+    }
+
     if (isViewingDetachedAnalysis()) {
       const liveBtn = document.createElement('button');
       liveBtn.type = 'button';
@@ -4544,7 +4930,42 @@
         btn.textContent = b.text;
         ioActions.appendChild(btn);
       }
+
+      const fileLbl = document.createElement('label');
+      fileLbl.className = 'ca-mini-action ca-file-label';
+      fileLbl.title = 'Import .pgn or .txt file from disk';
+      const fileTxt = document.createElement('span');
+      fileTxt.textContent = 'Import File';
+      const fileInp = document.createElement('input');
+      fileInp.type = 'file';
+      fileInp.id = 'ca-an-pgn-file';
+      fileInp.className = 'ca-file-input-hidden';
+      fileInp.accept = '.pgn,.txt';
+      fileLbl.appendChild(fileTxt);
+      fileLbl.appendChild(fileInp);
+      ioActions.appendChild(fileLbl);
+
       ioBox.appendChild(ioActions);
+
+      if (multiGameImports && multiGameImports.length > 1) {
+        const mgWrap = document.createElement('div');
+        mgWrap.className = 'ca-multi-game-list';
+        mgWrap.id = 'ca-multi-game-list';
+        multiGameImports.forEach((gm, gIdx) => {
+          const mb = document.createElement('button');
+          mb.type = 'button';
+          mb.className = 'ca-coach-moment-btn';
+          mb.dataset.anMultigame = String(gIdx);
+          const l = document.createElement('span');
+          l.textContent = `${gIdx + 1}. ${gm.title || 'Game'} · ${gm.moves.length} plies`;
+          const r = document.createElement('span');
+          r.textContent = 'Load';
+          mb.appendChild(l);
+          mb.appendChild(r);
+          mgWrap.appendChild(mb);
+        });
+        ioBox.appendChild(mgWrap);
+      }
       panel.appendChild(ioBox);
     }
 
@@ -4608,13 +5029,13 @@
       panel.appendChild(gWrap);
     }
 
-    // 5. Interactive Move List Chips
+    // 5. Two-Column Structured Move Timeline (White | Black per move number)
     if (gameMoves.length > 0) {
       const mvWrap = document.createElement('div');
-      mvWrap.className = 'ca-analysis-moves';
+      mvWrap.className = 'ca-tl-grid';
       mvWrap.id = 'ca-analysis-moves';
 
-      for (const mv of summary.analyzedMoves) {
+      const makeMoveBtn = (mv) => {
         const chip = document.createElement('button');
         chip.type = 'button';
         chip.className = 'ca-move-chip';
@@ -4628,17 +5049,91 @@
           else if (mv.classification.key === 'mistake') chip.classList.add('ca-q-mistake');
           else if (mv.classification.key === 'blunder') chip.classList.add('ca-q-blunder');
         }
-        const prefix = mv.color === 'white' ? `${mv.fullmove}. ` : '';
+        const rawMv = gameMoves[mv.ply - 1] || {};
         const sym = mv.classification && mv.classification.symbol && mv.classification.key !== 'best'
           ? mv.classification.symbol
           : '';
-        chip.textContent = `${prefix}${mv.san}${sym}`;
+        const sanSpan = document.createElement('span');
+        sanSpan.textContent = `${mv.san}${sym}`;
+        chip.appendChild(sanSpan);
+
+        const tags = [];
+        if (rawMv.promo || mv.san.includes('=')) tags.push('Promo');
+        else if (mv.san.includes('#')) tags.push('#');
+        else if (mv.san.includes('+')) tags.push('+');
+        else if (rawMv.captured || mv.san.includes('x')) tags.push('×');
+        if (rawMv.variations && rawMv.variations.length > 0) tags.push('Alt');
+        if (tags.length > 0) {
+          const tEl = document.createElement('span');
+          tEl.className = 'ca-tl-move-tag';
+          tEl.textContent = tags.join('');
+          chip.appendChild(tEl);
+        }
+
         chip.title = mv.classification
           ? `${mv.san}: ${mv.classification.label} (−${mv.classification.cpLoss} cp${mv.bestSanBefore ? `, best ${mv.bestSanBefore}` : ''})`
           : mv.san;
-        mvWrap.appendChild(chip);
+        return chip;
+      };
+
+      const rows = [];
+      for (const mv of summary.analyzedMoves) {
+        const lastRow = rows[rows.length - 1];
+        if (mv.color === 'white' || !lastRow || lastRow.black || lastRow.fullmove !== mv.fullmove) {
+          rows.push({ fullmove: mv.fullmove, white: mv.color === 'white' ? mv : null, black: mv.color === 'black' ? mv : null });
+        } else {
+          lastRow.black = mv;
+        }
+      }
+
+      for (const r of rows) {
+        const rowEl = document.createElement('div');
+        rowEl.className = 'ca-tl-row';
+
+        const numEl = document.createElement('span');
+        numEl.className = 'ca-tl-num';
+        numEl.textContent = `${r.fullmove}.`;
+        rowEl.appendChild(numEl);
+
+        if (r.white) {
+          rowEl.appendChild(makeMoveBtn(r.white));
+        } else {
+          const sp = document.createElement('span');
+          sp.className = 'ca-tl-empty-slot';
+          sp.textContent = '…';
+          rowEl.appendChild(sp);
+        }
+
+        if (r.black) {
+          rowEl.appendChild(makeMoveBtn(r.black));
+        } else {
+          const sp = document.createElement('span');
+          sp.className = 'ca-tl-empty-slot';
+          sp.textContent = '';
+          rowEl.appendChild(sp);
+        }
+
+        mvWrap.appendChild(rowEl);
       }
       panel.appendChild(mvWrap);
+
+      // Show imported PGN alternative variations on active ply if available
+      const curRawMove = activePly > 0 ? gameMoves[activePly - 1] : null;
+      if (curRawMove && Array.isArray(curRawMove.variations) && curRawMove.variations.length > 0 && (!variationExplorer || variationExplorer.isAtAnchor())) {
+        const varRow = document.createElement('div');
+        varRow.className = 'ca-training-actions';
+        curRawMove.variations.slice(0, 3).forEach((v, vIdx) => {
+          const firstSan = (v.moves && v.moves[0]?.san) || v.raw?.slice(0, 14) || `Var ${vIdx + 1}`;
+          const vb = document.createElement('button');
+          vb.type = 'button';
+          vb.className = 'ca-mini-action';
+          vb.dataset.anVarIdx = String(vIdx);
+          vb.textContent = `PGN Alt: ${firstSan}`;
+          vb.title = v.raw || firstSan;
+          varRow.appendChild(vb);
+        });
+        panel.appendChild(varRow);
+      }
     } else {
       const emptyBox = document.createElement('div');
       emptyBox.className = 'ca-analysis-empty';
@@ -6298,6 +6793,19 @@
     anInsRow.appendChild(anInsBtn);
     anSec.appendChild(anInsRow);
 
+    const autoSaveRow = document.createElement('div');
+    autoSaveRow.className = 'ca-setting-row';
+    const autoSaveLbl = document.createElement('span');
+    autoSaveLbl.textContent = 'Auto-Save Finished Games';
+    const autoSaveBtn = document.createElement('button');
+    autoSaveBtn.type = 'button';
+    autoSaveBtn.className = 'ca-pill';
+    autoSaveBtn.id = 'ca-an-autosave-toggle';
+    autoSaveBtn.textContent = 'Enabled';
+    autoSaveRow.appendChild(autoSaveLbl);
+    autoSaveRow.appendChild(autoSaveBtn);
+    anSec.appendChild(autoSaveRow);
+
     const anNote = document.createElement('div');
     anNote.className = 'ca-setting-note';
     anNote.textContent = 'Explore variations, Eval Graph, and PGN/FEN offline. Results cache per position.';
@@ -6681,6 +7189,11 @@
     if (anInsBtn) {
       anInsBtn.classList.toggle('ca-active', settings.analysisShowInsights !== false);
       anInsBtn.textContent = settings.analysisShowInsights !== false ? 'Shown' : 'Hidden';
+    }
+    const autoSaveBtn = shadowRoot.getElementById('ca-an-autosave-toggle');
+    if (autoSaveBtn) {
+      autoSaveBtn.classList.toggle('ca-active', settings.autoSaveCompletedGames !== false);
+      autoSaveBtn.textContent = settings.autoSaveCompletedGames !== false ? 'Enabled' : 'Off';
     }
 
     // Milestone 9: AI Coach & Privacy Drawer & Toolbar controls
@@ -7214,6 +7727,7 @@
     };
 
     const handleTogglePuzzleMode = () => {
+      historyViewActive = false;
       const nextVal = !getSettings().puzzleMode;
       if (nextVal && gameScanActive) {
         gameScanActive = false;
@@ -7224,11 +7738,21 @@
       soundApi.playCue('toggle', next);
       startOrRefreshPuzzleMode(shadowRoot, false);
       refreshAnalysisPanel(shadowRoot);
+      refreshHistoryPanel(shadowRoot);
       refreshCoachPanel(shadowRoot);
     };
 
-    // Milestone 7 + Corrective Milestone: Advanced Analysis & Workspace Switcher
+    // Milestone 7 + Corrective + Milestone 10: Advanced Analysis, History & Workspace Switcher
+    function setHistoryWorkspace(open) {
+      historyViewActive = !!open;
+      const curSettings = getSettings();
+      applyVisualSettings(shadowRoot, host, container, curSettings);
+      refreshHistoryPanel(shadowRoot);
+      refreshCoachPanel(shadowRoot);
+    }
+
     function setAdvancedAnalysis(nextVal, opts = {}) {
+      historyViewActive = false;
       const targetVal = !!nextVal;
       if (targetVal && lastFEN && gameSource === 'live') {
         syncLiveGameHistory(lastFEN, null);
@@ -7262,6 +7786,7 @@
         : null;
       const next = syncAndApply({ advancedAnalysis: targetVal }, toastMsg, true);
       if (prevSetting !== targetVal) soundApi.playCue('toggle', next);
+      refreshHistoryPanel(shadowRoot);
       refreshAnalysisPanel(shadowRoot);
       refreshCoachPanel(shadowRoot);
       refreshBoardForCurrentContext(shadowRoot);
@@ -7282,6 +7807,8 @@
     if (wsLiveBtnEl) wsLiveBtnEl.addEventListener('click', () => setAdvancedAnalysis(false));
     const wsAnBtnEl = shadowRoot.getElementById('ca-ws-analysis-btn');
     if (wsAnBtnEl) wsAnBtnEl.addEventListener('click', () => setAdvancedAnalysis(true));
+    const wsHistBtnEl = shadowRoot.getElementById('ca-ws-history-btn');
+    if (wsHistBtnEl) wsHistBtnEl.addEventListener('click', () => setHistoryWorkspace(!historyViewActive));
 
     const anToolbarBtnEl = shadowRoot.getElementById('ca-analysis-toggle-btn');
     if (anToolbarBtnEl) anToolbarBtnEl.addEventListener('click', handleToggleAdvancedAnalysis);
@@ -7438,6 +7965,39 @@
           resetVariationExplorer(shadowRoot);
           return;
         }
+        if (hitId('ca-an-save-btn')) {
+          saveCurrentGameToLibrary({ shadowRoot });
+          return;
+        }
+        const mgEl = e.target.closest ? e.target.closest('[data-an-multigame]') : null;
+        if (mgEl && multiGameImports) {
+          const gIdx = parseInt(mgEl.dataset.anMultigame, 10);
+          const picked = multiGameImports[gIdx];
+          if (picked) {
+            loadImportedPGNOrFEN(shadowRoot, picked.rawPgn, 'pgn', { gameIndex: gIdx, closeIo: true });
+            soundApi.showToast(shadowRoot, `Loaded Game ${gIdx + 1} (${picked.moves.length} plies)`, getSettings().notificationsEnabled);
+          }
+          return;
+        }
+        const varIdxEl = e.target.closest ? e.target.closest('[data-an-var-idx]') : null;
+        if (varIdxEl && analysisApi()) {
+          const activePlyNow = gameCursor >= 0 ? gameCursor : gameMoves.length;
+          const mv = activePlyNow > 0 ? gameMoves[activePlyNow - 1] : null;
+          const vIdx = parseInt(varIdxEl.dataset.anVarIdx, 10);
+          const chosenVar = mv && mv.variations && mv.variations[vIdx];
+          if (chosenVar && chosenVar.moves && chosenVar.moves.length > 0 && mv.fenBefore) {
+            variationExplorer = analysisApi().createVariationExplorer(mv.fenBefore);
+            for (const vm of chosenVar.moves) {
+              variationExplorer.playMove(vm.uci || vm.san);
+            }
+            variationExplorer.jumpTo(1);
+            lastLines = null;
+            lastRawLines = null;
+            resetCoachTransientState();
+            analyzeCurrentPosition(true);
+          }
+          return;
+        }
         if (hitId('ca-an-load-pgn') || hitId('ca-an-load-fen')) {
           const inp = shadowRoot.getElementById('ca-analysis-io-input');
           const forcedKind = hitId('ca-an-load-fen') ? 'fen' : 'pgn';
@@ -7481,6 +8041,80 @@
           if (!Number.isNaN(ply)) {
             jumpToAnalysisPly(shadowRoot, ply);
           }
+        }
+      });
+
+      anPanelEl.addEventListener('change', (e) => {
+        if (e.target && e.target.id === 'ca-an-pgn-file' && e.target.files && e.target.files[0]) {
+          const file = e.target.files[0];
+          const reader = new FileReader();
+          reader.onload = () => {
+            const txt = String(reader.result || '');
+            const res = loadImportedPGNOrFEN(shadowRoot, txt, 'pgn');
+            if (!res.ok) {
+              soundApi.showToast(shadowRoot, res.error || 'Invalid PGN file', getSettings().notificationsEnabled);
+            } else {
+              soundApi.showToast(
+                shadowRoot,
+                res.multiCount ? `Loaded 1/${res.multiCount} games (${res.moveCount} plies)` : `Loaded PGN (${res.moveCount} plies)`,
+                getSettings().notificationsEnabled
+              );
+            }
+          };
+          reader.readAsText(file);
+        }
+      });
+    }
+
+    const autoSaveToggleBtn = shadowRoot.getElementById('ca-an-autosave-toggle');
+    if (autoSaveToggleBtn) {
+      autoSaveToggleBtn.addEventListener('click', () => {
+        const nextVal = !(getSettings().autoSaveCompletedGames !== false);
+        syncAndApply({ autoSaveCompletedGames: nextVal }, nextVal ? 'Auto-save games on' : 'Auto-save games off', true);
+      });
+    }
+
+    const histPanelEl = shadowRoot.getElementById('ca-history-panel');
+    if (histPanelEl) {
+      histPanelEl.addEventListener('click', async (e) => {
+        const hitId = (id) => (e.target.closest ? e.target.closest(`#${id}`) : null);
+        if (hitId('ca-lib-back')) {
+          setHistoryWorkspace(false);
+          return;
+        }
+        if (hitId('ca-lib-save-cur')) {
+          const res = await saveCurrentGameToLibrary({ shadowRoot });
+          if (res && !res.ok) soundApi.showToast(shadowRoot, res.error || 'Cannot save game', getSettings().notificationsEnabled);
+          return;
+        }
+        const sortEl = e.target.closest ? e.target.closest('[data-lib-sort]') : null;
+        if (sortEl) {
+          syncAndApply({ librarySortOrder: sortEl.dataset.libSort }, null, true);
+          refreshHistoryPanel(shadowRoot);
+          return;
+        }
+        const openEl = e.target.closest ? e.target.closest('[data-lib-open]') : null;
+        if (openEl) {
+          await reopenSavedGameFromLibrary(shadowRoot, openEl.dataset.libOpen);
+          return;
+        }
+        const delEl = e.target.closest ? e.target.closest('[data-lib-del]') : null;
+        if (delEl && libraryApi()) {
+          await libraryApi().deleteGame(delEl.dataset.libDel);
+          refreshHistoryBadge(shadowRoot);
+          refreshHistoryPanel(shadowRoot);
+          soundApi.showToast(shadowRoot, 'Removed game from library', getSettings().notificationsEnabled);
+        }
+      });
+      histPanelEl.addEventListener('input', (e) => {
+        if (e.target && e.target.id === 'ca-lib-search') {
+          librarySearchQuery = e.target.value || '';
+          refreshHistoryPanel(shadowRoot);
+        }
+      });
+      histPanelEl.addEventListener('keydown', (e) => {
+        if (e.target && e.target.id === 'ca-lib-search') {
+          e.stopPropagation();
         }
       });
     }
@@ -8035,6 +8669,9 @@
         puzzleCustomOpen = false;
         gameScanActive = false;
         gameScanQueue = [];
+        historyViewActive = false;
+        multiGameImports = null;
+        librarySearchQuery = '';
         variationExplorer = null;
         varSelectedSq = null;
         coachActionMode = 'auto';
@@ -8046,7 +8683,8 @@
         refreshThreatDetection(shadowRoot, lastFEN);
         refreshSuggestionView(shadowRoot, lastFEN);
         refreshAnalysisPanel(shadowRoot);
-      refreshCoachPanel(shadowRoot);
+        refreshHistoryPanel(shadowRoot);
+        refreshCoachPanel(shadowRoot);
         refreshBoardForCurrentContext(shadowRoot);
         soundApi.showToast(shadowRoot, 'Preferences reset', def.notificationsEnabled);
         analyzeCurrentPosition(false);

@@ -115,6 +115,8 @@
     explanationDetail: 'concise',
     llmProviderEnabled: false,
     externalAnalysisConsent: false,
+    autoSaveCompletedGames: true,
+    librarySortOrder: 'newest',
     puzzleStats: {
       solved: 0,
       failed: 0,
@@ -272,6 +274,8 @@
     out.explanationDetail = VALID_EXPLANATION_DETAILS.includes(migrated.explanationDetail) ? migrated.explanationDetail : DEFAULTS.explanationDetail;
     out.llmProviderEnabled = typeof migrated.llmProviderEnabled === 'boolean' ? migrated.llmProviderEnabled : DEFAULTS.llmProviderEnabled;
     out.externalAnalysisConsent = typeof migrated.externalAnalysisConsent === 'boolean' ? migrated.externalAnalysisConsent : DEFAULTS.externalAnalysisConsent;
+    out.autoSaveCompletedGames = typeof migrated.autoSaveCompletedGames === 'boolean' ? migrated.autoSaveCompletedGames : DEFAULTS.autoSaveCompletedGames;
+    out.librarySortOrder = ['newest', 'oldest', 'result'].includes(migrated.librarySortOrder) ? migrated.librarySortOrder : DEFAULTS.librarySortOrder;
     if (migrated.puzzleStats && typeof migrated.puzzleStats === 'object') {
       const ps = migrated.puzzleStats;
       out.puzzleStats = {

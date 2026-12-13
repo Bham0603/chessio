@@ -25,6 +25,7 @@
       "js": [
         "src/core/namespace.js",
         "src/core/chess-rules.js",
+        "src/engine/move-reader.js",
         "src/engine/human-mode.js",
         "src/engine/threat-detection.js",
         "src/engine/suggestion-mode.js",
@@ -33,6 +34,7 @@
         "src/training/blind-mode.js",
         "src/training/puzzles.js",
         "src/core/storage.js",
+        "src/core/game-library.js",
         "src/core/sound.js",
         "src/ui/shortcuts.js",
         "content.js"
