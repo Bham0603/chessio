@@ -29,6 +29,7 @@
         "src/engine/threat-detection.js",
         "src/engine/suggestion-mode.js",
         "src/engine/advanced-analysis.js",
+        "src/engine/ai-coach.js",
         "src/training/blind-mode.js",
         "src/training/puzzles.js",
         "src/core/storage.js",

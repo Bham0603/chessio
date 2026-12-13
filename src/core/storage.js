@@ -43,6 +43,8 @@
     'skewer',
     'discovered_attack',
   ];
+  const VALID_LEARNING_LEVELS = ['beginner', 'intermediate', 'advanced'];
+  const VALID_EXPLANATION_DETAILS = ['concise', 'detailed'];
 
   const DEFAULT_SHORTCUTS = {
     togglePanel: 'Ctrl+Shift+A',
@@ -107,6 +109,12 @@
     analysisDeepDepth: 22,
     analysisShowGraph: true,
     analysisShowInsights: true,
+    aiCoachEnabled: true,
+    learningLevel: 'intermediate',
+    coachModeEnabled: false,
+    explanationDetail: 'concise',
+    llmProviderEnabled: false,
+    externalAnalysisConsent: false,
     puzzleStats: {
       solved: 0,
       failed: 0,
@@ -258,6 +266,12 @@
     out.analysisDeepDepth = Math.round(clamp(migrated.analysisDeepDepth, 20, 24, DEFAULTS.analysisDeepDepth));
     out.analysisShowGraph = typeof migrated.analysisShowGraph === 'boolean' ? migrated.analysisShowGraph : DEFAULTS.analysisShowGraph;
     out.analysisShowInsights = typeof migrated.analysisShowInsights === 'boolean' ? migrated.analysisShowInsights : DEFAULTS.analysisShowInsights;
+    out.aiCoachEnabled = typeof migrated.aiCoachEnabled === 'boolean' ? migrated.aiCoachEnabled : DEFAULTS.aiCoachEnabled;
+    out.learningLevel = VALID_LEARNING_LEVELS.includes(migrated.learningLevel) ? migrated.learningLevel : DEFAULTS.learningLevel;
+    out.coachModeEnabled = typeof migrated.coachModeEnabled === 'boolean' ? migrated.coachModeEnabled : DEFAULTS.coachModeEnabled;
+    out.explanationDetail = VALID_EXPLANATION_DETAILS.includes(migrated.explanationDetail) ? migrated.explanationDetail : DEFAULTS.explanationDetail;
+    out.llmProviderEnabled = typeof migrated.llmProviderEnabled === 'boolean' ? migrated.llmProviderEnabled : DEFAULTS.llmProviderEnabled;
+    out.externalAnalysisConsent = typeof migrated.externalAnalysisConsent === 'boolean' ? migrated.externalAnalysisConsent : DEFAULTS.externalAnalysisConsent;
     if (migrated.puzzleStats && typeof migrated.puzzleStats === 'object') {
       const ps = migrated.puzzleStats;
       out.puzzleStats = {
@@ -545,6 +559,8 @@
     VALID_BLIND_PRESETS,
     VALID_PUZZLE_DIFFS,
     VALID_PUZZLE_THEMES,
+    VALID_LEARNING_LEVELS,
+    VALID_EXPLANATION_DETAILS,
     load,
     get,
     update,

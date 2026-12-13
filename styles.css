@@ -2249,3 +2249,322 @@
 .chess-assistant[data-height-band='tall'] .ca-threat-list {
   max-height: 156px;
 }
+
+/* ============================================================================
+ * MILESTONE 9 — AI Coach & Learning Assistant
+ * ============================================================================ */
+
+.ca-coach-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: var(--ca-radius-sm);
+  border: 1px solid var(--ca-border-subtle);
+  background: var(--ca-bg-elevated);
+  min-width: 0;
+}
+
+.ca-coach-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ca-coach-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ca-coach-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ca-text-primary);
+  letter-spacing: 0.01em;
+}
+
+.ca-coach-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  border: 1px solid var(--ca-border-subtle);
+  background: var(--ca-bg-subtle);
+  color: var(--ca-text-secondary);
+}
+
+.ca-coach-badge.ca-tone-best {
+  border-color: var(--ca-positive-border, rgba(16, 185, 129, 0.45));
+  background: rgba(16, 185, 129, 0.14);
+  color: var(--ca-positive, #6ee7b7);
+}
+
+.ca-coach-badge.ca-tone-good,
+.ca-coach-badge.ca-tone-strong {
+  border-color: rgba(56, 189, 248, 0.35);
+  background: rgba(56, 189, 248, 0.12);
+  color: #7dd3fc;
+}
+
+.ca-coach-badge.ca-tone-warn {
+  border-color: rgba(245, 158, 11, 0.42);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fcd34d;
+}
+
+.ca-coach-badge.ca-tone-bad,
+.ca-coach-badge.ca-tone-blunder {
+  border-color: var(--ca-negative-border, rgba(248, 113, 113, 0.45));
+  background: rgba(248, 113, 113, 0.15);
+  color: var(--ca-negative, #fca5a5);
+}
+
+.ca-coach-badge.ca-tone-info {
+  border-color: var(--ca-accent-border);
+  background: var(--ca-accent-soft);
+  color: var(--ca-accent-text);
+}
+
+.chess-assistant[data-theme='frosted-light'] .ca-coach-badge.ca-tone-best {
+  color: #047857;
+}
+
+.chess-assistant[data-theme='frosted-light'] .ca-coach-badge.ca-tone-good,
+.chess-assistant[data-theme='frosted-light'] .ca-coach-badge.ca-tone-strong {
+  color: #0369a1;
+}
+
+.chess-assistant[data-theme='frosted-light'] .ca-coach-badge.ca-tone-warn {
+  color: #b45309;
+}
+
+.chess-assistant[data-theme='frosted-light'] .ca-coach-badge.ca-tone-bad,
+.chess-assistant[data-theme='frosted-light'] .ca-coach-badge.ca-tone-blunder {
+  color: #b91c1c;
+}
+
+.ca-coach-controls,
+.ca-coach-actions,
+.ca-coach-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ca-coach-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 7px;
+  min-height: 22px;
+  border-radius: var(--ca-radius-xs);
+  border: 1px solid var(--ca-border-subtle);
+  background: var(--ca-bg-subtle);
+  color: var(--ca-text-secondary);
+  font-size: 10px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.ca-coach-btn:hover {
+  border-color: var(--ca-border-strong);
+  color: var(--ca-text-primary);
+}
+
+.ca-coach-btn.ca-active {
+  border-color: var(--ca-accent-border);
+  background: var(--ca-accent-soft);
+  color: var(--ca-accent-text);
+}
+
+.ca-coach-summary {
+  font-size: 11px;
+  line-height: 1.42;
+  color: var(--ca-text-primary);
+  overflow-wrap: anywhere;
+}
+
+.ca-coach-eval-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 10px;
+  color: var(--ca-text-muted);
+}
+
+.ca-coach-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--ca-border-subtle);
+}
+
+.ca-coach-section-row {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 10.5px;
+  line-height: 1.38;
+  color: var(--ca-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.ca-coach-section-label {
+  font-size: 9.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ca-text-muted);
+}
+
+.ca-coach-compare-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  font-size: 10px;
+}
+
+.ca-coach-select {
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 6px;
+  border-radius: var(--ca-radius-xs);
+  border: 1px solid var(--ca-border-subtle);
+  background: var(--ca-bg-surface);
+  color: var(--ca-text-primary);
+  font-size: 10px;
+}
+
+.ca-coach-question-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 7px;
+  border-radius: var(--ca-radius-xs);
+  border: 1px solid var(--ca-accent-border);
+  background: var(--ca-bg-surface);
+}
+
+.ca-coach-q-prompt {
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--ca-text-primary);
+}
+
+.ca-coach-q-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ca-coach-input-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ca-coach-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 4px 7px;
+  border-radius: var(--ca-radius-xs);
+  border: 1px solid var(--ca-border-subtle);
+  background: var(--ca-bg-subtle);
+  color: var(--ca-text-primary);
+  font-size: 10.5px;
+  font-family: inherit;
+}
+
+.ca-coach-input:focus {
+  outline: none;
+  border-color: var(--ca-accent-border);
+}
+
+.ca-coach-feedback {
+  font-size: 10.5px;
+  line-height: 1.38;
+  padding: 5px 6px;
+  border-radius: var(--ca-radius-xs);
+  border: 1px solid var(--ca-border-subtle);
+  background: var(--ca-bg-subtle);
+  color: var(--ca-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.ca-coach-review-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 5px;
+  border-top: 1px solid var(--ca-border-subtle);
+}
+
+.ca-coach-review-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 128px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.ca-coach-moment-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  text-align: left;
+  padding: 4px 6px;
+  border-radius: var(--ca-radius-xs);
+  border: 1px solid var(--ca-border-subtle);
+  background: var(--ca-bg-subtle);
+  color: var(--ca-text-secondary);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.ca-coach-moment-btn:hover {
+  border-color: var(--ca-accent-border);
+  color: var(--ca-text-primary);
+}
+
+.ca-coach-disclosure {
+  font-size: 9.5px;
+  line-height: 1.3;
+  color: var(--ca-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.chess-assistant[data-width-band='narrow'] .ca-coach-head,
+.chess-assistant[data-width-band='narrow'] .ca-coach-controls,
+.chess-assistant[data-width-band='narrow'] .ca-coach-actions {
+  gap: 3px;
+}
+
+.chess-assistant[data-width-band='narrow'] .ca-coach-btn {
+  padding: 2px 5px;
+  font-size: 9.5px;
+}
+
+.chess-assistant[data-height-band='tall'] .ca-coach-review-list {
+  max-height: 168px;
+}

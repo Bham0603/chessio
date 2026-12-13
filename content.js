@@ -1228,6 +1228,17 @@
   let gameScanActive = false;
   let gameScanQueue = [];
   let gameScanReqId = null;
+  // Milestone 9: AI Coach & Learning Assistant state
+  let coachCacheInstance = null;
+  let coachActionMode = 'auto'; // 'auto' | 'position' | 'move' | 'compare'
+  let coachReviewTab = 'summary'; // 'summary' | 'moments' | 'plan'
+  let coachCompareIdxA = 0;
+  let coachCompareIdxB = 1;
+  let coachExpanded = false;
+  let coachQuestionState = null;
+  let coachLastAnswer = null;
+  let coachSelectedChoiceUci = null;
+  let coachGenerationId = 0;
   let activeRequestId = 0;
   let engineState = 'initializing';
   let observedBoardEl = null;
@@ -1412,6 +1423,9 @@
     }
 
     if (posChanged) {
+      if (!isViewingDetachedAnalysis()) {
+        resetCoachTransientState();
+      }
       syncLiveGameHistory(fen, prevLiveFen);
       console.log('[Chessio] New position detected:', fen);
       if (getSettings().puzzleMode && puzzleSession) {
@@ -1776,11 +1790,31 @@
     return (window.__chessio && window.__chessio.analysis) || null;
   }
 
+  function coachApi() {
+    return (window.__chessio && window.__chessio.coach) || null;
+  }
+
   function getEvalCache() {
     if (!evalCacheInstance && analysisApi()) {
       evalCacheInstance = analysisApi().createEvalCache(128);
     }
     return evalCacheInstance;
+  }
+
+  function getCoachCache() {
+    if (!coachCacheInstance && coachApi()) {
+      coachCacheInstance = coachApi().createExplanationCache(96);
+    }
+    return coachCacheInstance;
+  }
+
+  function resetCoachTransientState() {
+    coachGenerationId++;
+    coachQuestionState = null;
+    coachLastAnswer = null;
+    coachSelectedChoiceUci = null;
+    coachCompareIdxA = 0;
+    coachCompareIdxB = 1;
   }
 
   function getSettings() {
@@ -1829,6 +1863,12 @@
       analysisDeepDepth: 22,
       analysisShowGraph: true,
       analysisShowInsights: true,
+      aiCoachEnabled: true,
+      learningLevel: 'intermediate',
+      coachModeEnabled: false,
+      explanationDetail: 'concise',
+      llmProviderEnabled: false,
+      externalAnalysisConsent: false,
       puzzleStats: { solved: 0, failed: 0, streak: 0, bestStreak: 0, solvedIds: [], recent: [] },
       playerColor: 'auto',
       boardOrientation: 'auto',
@@ -4013,6 +4053,7 @@
     selectedSuggestionIdx = 0;
     selectedThreatId = null;
     currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
+    resetCoachTransientState();
     analyzeCurrentPosition(gameCursor !== -1 || !!variationExplorer);
   }
 
@@ -4027,6 +4068,7 @@
     selectedSuggestionIdx = 0;
     selectedThreatId = null;
     currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
+    resetCoachTransientState();
     analyzeCurrentPosition(true);
     return true;
   }
@@ -4038,6 +4080,7 @@
     varSelectedSq = null;
     lastLines = null;
     lastRawLines = null;
+    resetCoachTransientState();
     analyzeCurrentPosition(true);
   }
 
@@ -4160,6 +4203,7 @@
     varSelectedSq = null;
     lastLines = null;
     lastRawLines = null;
+    resetCoachTransientState();
 
     if (forcedKind === 'fen' || (!forcedKind && chess.parseFEN(text))) {
       const parsedFen = chess.parseFEN(text);
@@ -4198,6 +4242,7 @@
     varSelectedSq = null;
     lastLines = null;
     lastRawLines = null;
+    resetCoachTransientState();
     if (lastFEN) syncLiveGameHistory(lastFEN, null);
     analyzeCurrentPosition(false);
   }
@@ -4639,6 +4684,486 @@
 
       panel.appendChild(insBox);
     }
+
+    // 7. Milestone 9: AI Explanations & Chess Learning Assistant
+    renderCoachCard(panel, shadowRoot, {
+      activeFen,
+      activePly,
+      summary,
+      settings,
+      cache,
+      startFen,
+      activePlayerColor: detectPlayerColor(),
+    });
+  }
+
+  function renderCoachCard(panel, shadowRoot, ctx) {
+    const cApi = coachApi();
+    const chess = chessApi();
+    const settings = ctx.settings || getSettings();
+    if (!cApi || !chess || settings.aiCoachEnabled === false) return;
+
+    const { activeFen, activePly, summary, cache, startFen, activePlayerColor } = ctx;
+    const activeMatchesLast = lastRawLines && lastRawLines.length > 0 &&
+      (!lastAnalyzedFEN || fenPositionKey(lastAnalyzedFEN) === fenPositionKey(activeFen));
+    const activeCacheHit = cache ? cache.getByFenAny(activeFen) : null;
+    const activeLines = activeMatchesLast ? lastRawLines : (activeCacheHit?.result?.lines || null);
+
+    // Resolve played move context when inspecting a game ply or exploration variation move
+    let moveCtx = null;
+    if (variationExplorer && !variationExplorer.isAtAnchor()) {
+      const vc = variationExplorer.getCursor();
+      const vMoves = variationExplorer.getLineMoves();
+      const curNode = vMoves[vc - 1];
+      if (curNode) {
+        const fenBefore = vc <= 1 ? variationExplorer.anchorFen : (vMoves[vc - 2]?.fen || variationExplorer.anchorFen);
+        const beforeRes = cache ? cache.getByFenAny(fenBefore)?.result : null;
+        const afterRes = activeLines ? { lines: activeLines } : (cache ? cache.getByFenAny(activeFen)?.result : null);
+        moveCtx = { fenBefore, uciOrSan: curNode.uci || curNode.san, san: curNode.san, beforeRes, afterRes };
+      }
+    } else if (activePly > 0 && gameMoves[activePly - 1]) {
+      const mv = gameMoves[activePly - 1];
+      const beforeRes = cache ? cache.getByFenAny(mv.fenBefore)?.result : null;
+      const afterRes = activeLines ? { lines: activeLines } : (cache ? cache.getByFenAny(mv.fenAfter)?.result : null);
+      moveCtx = { fenBefore: mv.fenBefore, uciOrSan: mv.uci || mv.san, san: mv.san, beforeRes, afterRes };
+    }
+
+    let resolvedAction = coachActionMode;
+    if (resolvedAction === 'auto') {
+      const isForcedSingle = !!(moveCtx && moveCtx.fenBefore && chess.generateLegalMoves(moveCtx.fenBefore).length === 1);
+      resolvedAction = (moveCtx && (moveCtx.beforeRes || isForcedSingle)) ? 'move' : 'position';
+    }
+    if (resolvedAction === 'move' && !moveCtx) resolvedAction = 'position';
+
+    const level = settings.learningLevel || 'intermediate';
+    const detail = settings.explanationDetail || 'concise';
+    const cCache = getCoachCache();
+
+    const sigLines = (arr) => (Array.isArray(arr) && arr[0])
+      ? `${arr.length}:${arr[0].pv?.[0] || ''}:${arr[0].depth || 0}:${arr[0].score?.value ?? ''}`
+      : 'none';
+
+    const cacheParts = {
+      kind: resolvedAction,
+      fen: activeFen,
+      playedUci: moveCtx ? `${moveCtx.fenBefore}|${moveCtx.uciOrSan}` : '-',
+      evalSig: `${sigLines(activeLines)}|${sigLines(moveCtx?.beforeRes?.lines)}|${sigLines(moveCtx?.afterRes?.lines)}`,
+      level,
+      detail,
+      pairKey: `${coachCompareIdxA}-${coachCompareIdxB}`,
+      playerColor: activePlayerColor,
+    };
+
+    let coachRes = cCache ? cCache.get(cacheParts) : null;
+    if (!coachRes) {
+      if (resolvedAction === 'move' && moveCtx) {
+        coachRes = cApi.explainMove({
+          fenBefore: moveCtx.fenBefore,
+          playedUciOrSan: moveCtx.uciOrSan,
+          engineLinesBefore: moveCtx.beforeRes?.lines || null,
+          engineLinesAfter: moveCtx.afterRes?.lines || null,
+          bestMoveBefore: moveCtx.beforeRes?.bestMove || null,
+          playerColor: activePlayerColor,
+          learningLevel: level,
+          detail,
+        });
+      } else if (resolvedAction === 'compare') {
+        const cmpCount = Array.isArray(activeLines) ? activeLines.length : 0;
+        const safeA = Math.min(Math.max(0, coachCompareIdxA), Math.max(0, cmpCount - 1));
+        const safeB = Math.min(Math.max(0, coachCompareIdxB === safeA && cmpCount > 1 ? (safeA === 0 ? 1 : 0) : coachCompareIdxB), Math.max(0, cmpCount - 1));
+        coachCompareIdxA = safeA;
+        coachCompareIdxB = safeB;
+        coachRes = cApi.compareCandidates({
+          fen: activeFen,
+          engineLines: activeLines,
+          primaryIdx: safeA,
+          secondaryIdx: safeB,
+          learningLevel: level,
+          detail,
+        });
+      } else {
+        coachRes = cApi.explainPosition({
+          fen: activeFen,
+          engineLines: activeLines,
+          historyMoves: gameMoves.slice(0, activePly),
+          playerColor: activePlayerColor,
+          learningLevel: level,
+          detail,
+        });
+      }
+      if (cCache && coachRes) cCache.set(cacheParts, coachRes);
+    }
+
+    // Optional Layer 2 LLM enhancement ONLY if user explicitly enabled AND consented AND an endpoint exists
+    const extEndpoint = window.__chessio && window.__chessio.coachBackendEndpoint;
+    if (settings.llmProviderEnabled && settings.externalAnalysisConsent && extEndpoint && coachRes && coachRes.ok && !coachRes.llmEnhanced) {
+      const genAtStart = coachGenerationId;
+      cApi.enhanceExplanationWithLLM(coachRes, {
+        settings,
+        backendEndpoint: extEndpoint,
+        fetchImpl: typeof fetch === 'function' ? fetch.bind(window) : null,
+      }).then((enhancedResp) => {
+        if (genAtStart !== coachGenerationId || !enhancedResp || !enhancedResp.usedExternalLLM || !enhancedResp.result) return;
+        const nextCoach = {
+          ...enhancedResp.result,
+          shortSummary: enhancedResp.result.llmSummary || enhancedResp.result.shortSummary,
+          llmEnhanced: true,
+        };
+        if (cCache) cCache.set(cacheParts, nextCoach);
+        const ui = window.__chessAssistantUI;
+        if (ui && ui.shadowRoot && getSettings().advancedAnalysis) refreshAnalysisPanel(ui.shadowRoot);
+      });
+    }
+
+    const card = document.createElement('div');
+    card.className = 'ca-coach-card';
+    card.id = 'ca-coach-card';
+
+    const head = document.createElement('div');
+    head.className = 'ca-coach-head';
+
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'ca-coach-title-wrap';
+    const titleEl = document.createElement('span');
+    titleEl.className = 'ca-coach-title';
+    titleEl.textContent = 'AI Coach';
+    titleWrap.appendChild(titleEl);
+
+    const badgeEl = document.createElement('span');
+    const tone = (coachRes && coachRes.classification && coachRes.classification.tone) || 'info';
+    badgeEl.className = `ca-coach-badge ca-tone-${tone}`;
+    badgeEl.id = 'ca-coach-badge';
+    badgeEl.textContent = (coachRes && coachRes.classification && coachRes.classification.badgeLabel)
+      || (coachRes && coachRes.missingEngine ? 'Needs Engine' : 'Ready');
+    titleWrap.appendChild(badgeEl);
+    head.appendChild(titleWrap);
+
+    const headCtrl = document.createElement('div');
+    headCtrl.className = 'ca-coach-controls';
+    for (const lv of [
+      { id: 'beginner', text: 'Beg', title: 'Beginner explanations' },
+      { id: 'intermediate', text: 'Int', title: 'Intermediate explanations' },
+      { id: 'advanced', text: 'Adv', title: 'Advanced explanations' },
+    ]) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `ca-coach-btn${level === lv.id ? ' ca-active' : ''}`;
+      b.dataset.coachLevel = lv.id;
+      b.textContent = lv.text;
+      b.title = lv.title;
+      headCtrl.appendChild(b);
+    }
+
+    const qaBtn = document.createElement('button');
+    qaBtn.type = 'button';
+    qaBtn.className = `ca-coach-btn${settings.coachModeEnabled ? ' ca-active' : ''}`;
+    qaBtn.id = 'ca-coach-qa-toggle';
+    qaBtn.textContent = 'Coach';
+    qaBtn.title = 'Interactive Coach Q&A mode';
+    headCtrl.appendChild(qaBtn);
+    head.appendChild(headCtrl);
+    card.appendChild(head);
+
+    const actionsRow = document.createElement('div');
+    actionsRow.className = 'ca-coach-actions';
+    for (const act of [
+      { id: 'position', text: 'Explain Position', disabled: false },
+      { id: 'move', text: 'Explain Move', disabled: !moveCtx },
+      { id: 'compare', text: 'Compare Moves', disabled: false },
+    ]) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `ca-coach-btn${resolvedAction === act.id ? ' ca-active' : ''}`;
+      b.dataset.coachAction = act.id;
+      b.textContent = act.text;
+      if (act.disabled) {
+        b.disabled = true;
+        b.title = 'Select a played move in timeline first';
+      }
+      actionsRow.appendChild(b);
+    }
+    const detailBtn = document.createElement('button');
+    detailBtn.type = 'button';
+    detailBtn.className = `ca-coach-btn${detail === 'detailed' ? ' ca-active' : ''}`;
+    detailBtn.id = 'ca-coach-detail-toggle';
+    detailBtn.textContent = detail === 'detailed' ? 'Detailed' : 'Concise';
+    actionsRow.appendChild(detailBtn);
+    card.appendChild(actionsRow);
+
+    if (settings.coachModeEnabled) {
+      if (!coachQuestionState || coachQuestionState.fen !== activeFen || coachQuestionState.learningLevel !== level) {
+        coachQuestionState = cApi.createCoachQuestion({
+          fen: activeFen,
+          engineLines: activeLines,
+          learningLevel: level,
+        });
+      }
+      const qBox = document.createElement('div');
+      qBox.className = 'ca-coach-question-box';
+      qBox.id = 'ca-coach-question-box';
+
+      if (coachQuestionState && coachQuestionState.ok) {
+        const qPrompt = document.createElement('div');
+        qPrompt.className = 'ca-coach-q-prompt';
+        qPrompt.textContent = coachQuestionState.prompt;
+        qBox.appendChild(qPrompt);
+
+        const choicesRow = document.createElement('div');
+        choicesRow.className = 'ca-coach-q-choices';
+        for (const ch of coachQuestionState.choiceCandidates) {
+          const cb = document.createElement('button');
+          cb.type = 'button';
+          cb.className = `ca-coach-btn${coachSelectedChoiceUci === ch.uci ? ' ca-active' : ''}`;
+          cb.dataset.coachChoice = ch.uci;
+          cb.textContent = ch.san;
+          choicesRow.appendChild(cb);
+        }
+        qBox.appendChild(choicesRow);
+
+        const inpRow = document.createElement('div');
+        inpRow.className = 'ca-coach-input-row';
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.className = 'ca-coach-input';
+        inp.id = 'ca-coach-reason-input';
+        inp.placeholder = 'Your reasoning (e.g., fork, pin, center, safety)…';
+        inpRow.appendChild(inp);
+
+        const subBtn = document.createElement('button');
+        subBtn.type = 'button';
+        subBtn.className = 'ca-coach-btn ca-active';
+        subBtn.id = 'ca-coach-submit-btn';
+        subBtn.textContent = 'Check';
+        inpRow.appendChild(subBtn);
+
+        const revBtn = document.createElement('button');
+        revBtn.type = 'button';
+        revBtn.className = 'ca-coach-btn';
+        revBtn.id = 'ca-coach-reveal-btn';
+        revBtn.textContent = 'Reveal';
+        inpRow.appendChild(revBtn);
+        qBox.appendChild(inpRow);
+
+        if (coachLastAnswer && coachLastAnswer.ok) {
+          const fb = document.createElement('div');
+          fb.className = 'ca-coach-feedback';
+          fb.id = 'ca-coach-feedback';
+          fb.textContent = `${coachLastAnswer.verdict}: ${coachLastAnswer.understoodText} ${coachLastAnswer.correctionText}`.trim();
+          qBox.appendChild(fb);
+        }
+      } else {
+        const qMiss = document.createElement('div');
+        qMiss.className = 'ca-coach-q-prompt';
+        qMiss.textContent = (coachQuestionState && coachQuestionState.error) || 'Analyze this position with Stockfish first to start Coach Q&A.';
+        qBox.appendChild(qMiss);
+      }
+      card.appendChild(qBox);
+    }
+
+    if (resolvedAction === 'compare' && coachRes && coachRes.ok && Array.isArray(coachRes.candidates) && coachRes.candidates.length >= 2) {
+      const cmpRow = document.createElement('div');
+      cmpRow.className = 'ca-coach-compare-row';
+      const selA = document.createElement('select');
+      selA.className = 'ca-coach-select';
+      selA.id = 'ca-coach-cmp-a';
+      const selB = document.createElement('select');
+      selB.className = 'ca-coach-select';
+      selB.id = 'ca-coach-cmp-b';
+
+      coachRes.candidates.forEach((cand, idx) => {
+        const label = `#${cand.rank} ${cand.san} (${cand.evalText})`;
+        const oA = document.createElement('option');
+        oA.value = String(idx);
+        oA.textContent = label;
+        if (idx === coachCompareIdxA) oA.selected = true;
+        selA.appendChild(oA);
+
+        const oB = document.createElement('option');
+        oB.value = String(idx);
+        oB.textContent = label;
+        if (idx === coachCompareIdxB) oB.selected = true;
+        selB.appendChild(oB);
+      });
+
+      const vsEl = document.createElement('span');
+      vsEl.textContent = 'vs';
+      cmpRow.appendChild(selA);
+      cmpRow.appendChild(vsEl);
+      cmpRow.appendChild(selB);
+      card.appendChild(cmpRow);
+    }
+
+    if (!coachRes || !coachRes.ok) {
+      const errEl = document.createElement('div');
+      errEl.className = 'ca-coach-summary';
+      errEl.id = 'ca-coach-summary-text';
+      errEl.textContent = (coachRes && coachRes.error) || 'Run Stockfish analysis to generate an explanation.';
+      card.appendChild(errEl);
+
+      if (coachRes && coachRes.missingEngine) {
+        const runBtn = document.createElement('button');
+        runBtn.type = 'button';
+        runBtn.className = 'ca-coach-btn ca-active';
+        runBtn.id = 'ca-coach-run-engine';
+        runBtn.textContent = 'Analyze Position Now';
+        card.appendChild(runBtn);
+      }
+    } else {
+      const sumEl = document.createElement('div');
+      sumEl.className = 'ca-coach-summary';
+      sumEl.id = 'ca-coach-summary-text';
+      sumEl.textContent = coachRes.shortSummary;
+      card.appendChild(sumEl);
+
+      if (coachRes.sections || coachRes.bestSan || coachRes.evalText || coachRes.evalBeforeText) {
+        const metaRow = document.createElement('div');
+        metaRow.className = 'ca-coach-eval-meta';
+        const leftMeta = document.createElement('span');
+        leftMeta.textContent = coachRes.evalBeforeText && coachRes.evalAfterText
+          ? `Engine eval: ${coachRes.evalBeforeText} → ${coachRes.evalAfterText}`
+          : (coachRes.kind === 'compare' && coachRes.primary && coachRes.secondary
+            ? `Edge: ${coachRes.bestSan || '—'} (${coachRes.primary.evalText} vs ${coachRes.secondary.evalText})`
+            : `Engine eval: ${coachRes.evalText || (coachRes.terminal ? 'Terminal' : 'Verified')} · Best ${coachRes.bestSan || '—'}`);
+        metaRow.appendChild(leftMeta);
+
+        const expBtn = document.createElement('button');
+        expBtn.type = 'button';
+        expBtn.className = 'ca-coach-btn';
+        expBtn.id = 'ca-coach-expand-btn';
+        const showFull = detail === 'detailed' || coachExpanded;
+        expBtn.textContent = showFull ? 'Collapse' : 'Breakdown';
+        metaRow.appendChild(expBtn);
+        card.appendChild(metaRow);
+      }
+
+      const showFull = detail === 'detailed' || coachExpanded;
+      if (showFull && coachRes.sections) {
+        const secWrap = document.createElement('div');
+        secWrap.className = 'ca-coach-sections';
+        secWrap.id = 'ca-coach-sections';
+        for (const [lbl, val] of [
+          ['What Happened', coachRes.sections.whatHappened],
+          ['Why Good / Bad', coachRes.sections.whyGoodOrBad],
+          ['Alternative & PV', coachRes.sections.alternative],
+          ['Consequence', coachRes.sections.consequence],
+          ['Lesson', coachRes.sections.lesson],
+        ]) {
+          if (!val) continue;
+          const row = document.createElement('div');
+          row.className = 'ca-coach-section-row';
+          const lEl = document.createElement('span');
+          lEl.className = 'ca-coach-section-label';
+          lEl.textContent = lbl;
+          const vEl = document.createElement('span');
+          vEl.textContent = val;
+          row.appendChild(lEl);
+          row.appendChild(vEl);
+          secWrap.appendChild(row);
+        }
+        card.appendChild(secWrap);
+      }
+    }
+
+    if (gameMoves.length > 0) {
+      const review = cApi.buildGameReviewPlan({
+        startFen,
+        moves: gameMoves,
+        gameSummary: summary,
+        playerColor: activePlayerColor,
+        headers: gameHeaders,
+        learningLevel: level,
+      });
+      if (review && review.ok) {
+        const revBox = document.createElement('div');
+        revBox.className = 'ca-coach-review-box';
+        revBox.id = 'ca-coach-review-box';
+
+        const rTabs = document.createElement('div');
+        rTabs.className = 'ca-coach-tabs';
+        for (const t of [
+          { id: 'summary', text: 'Game Summary' },
+          { id: 'moments', text: 'Critical Moments' },
+          { id: 'plan', text: 'Improvement Plan' },
+        ]) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = `ca-coach-btn${coachReviewTab === t.id ? ' ca-active' : ''}`;
+          b.dataset.coachReviewTab = t.id;
+          b.textContent = t.text;
+          rTabs.appendChild(b);
+        }
+        revBox.appendChild(rTabs);
+
+        if (coachReviewTab === 'moments') {
+          const mList = document.createElement('div');
+          mList.className = 'ca-coach-review-list';
+          const combined = [
+            ...review.momentsTab.criticalMoments.map((m) => ({ ply: m.ply, text: m.headline })),
+            ...review.momentsTab.missedOpportunities,
+          ];
+          if (combined.length === 0) {
+            const p = document.createElement('div');
+            p.className = 'ca-coach-disclosure';
+            p.textContent = review.missingEvals ? 'Run Scan first to locate critical turning points.' : 'No sharp mistakes or missed tactics recorded in scanned moves.';
+            mList.appendChild(p);
+          } else {
+            for (const item of combined.slice(0, 6)) {
+              const mb = document.createElement('button');
+              mb.type = 'button';
+              mb.className = 'ca-coach-moment-btn';
+              mb.dataset.anPly = String(item.ply);
+              const tSpan = document.createElement('span');
+              tSpan.textContent = item.text;
+              const jSpan = document.createElement('span');
+              jSpan.textContent = 'Jump';
+              mb.appendChild(tSpan);
+              mb.appendChild(jSpan);
+              mList.appendChild(mb);
+            }
+          }
+          revBox.appendChild(mList);
+        } else if (coachReviewTab === 'plan') {
+          const pList = document.createElement('div');
+          pList.className = 'ca-coach-review-list';
+          const bullets = [
+            ...review.planTab.tacticalWeaknesses,
+            ...review.planTab.positionalWeaknesses,
+            ...review.planTab.recommendations,
+          ];
+          for (const txt of bullets.slice(0, 6)) {
+            const p = document.createElement('div');
+            p.className = 'ca-coach-section-row';
+            p.textContent = `• ${txt}`;
+            pList.appendChild(p);
+          }
+          revBox.appendChild(pList);
+        } else {
+          const sList = document.createElement('div');
+          sList.className = 'ca-coach-review-list';
+          for (const txt of [
+            review.summaryTab.headline,
+            review.summaryTab.openingAssessment,
+            review.summaryTab.middlegameAssessment,
+            review.summaryTab.endgameAssessment,
+          ]) {
+            const p = document.createElement('div');
+            p.className = 'ca-coach-section-row';
+            p.textContent = txt;
+            sList.appendChild(p);
+          }
+          revBox.appendChild(sList);
+        }
+
+        const disc = document.createElement('div');
+        disc.className = 'ca-coach-disclosure';
+        disc.id = 'ca-coach-review-badges';
+        disc.textContent = `${review.badges.engineEval} · ${review.badges.accuracyEstimate} · ${review.badges.interpretation}`;
+        revBox.appendChild(disc);
+        card.appendChild(revBox);
+      }
+    }
+
+    panel.appendChild(card);
   }
 
   /**
@@ -5716,6 +6241,115 @@
     anSec.appendChild(anNote);
     analysisPane.appendChild(anSec);
 
+    // ── Milestone 9: AI Coach & Privacy Controls inside Analysis Drawer ───
+    const coachSec = document.createElement('div');
+    coachSec.className = 'ca-setting-section';
+    const coachTitle = document.createElement('div');
+    coachTitle.className = 'ca-setting-title';
+    coachTitle.textContent = 'AI Learning Coach & Privacy';
+    coachSec.appendChild(coachTitle);
+
+    const coachEnRow = document.createElement('div');
+    coachEnRow.className = 'ca-setting-row';
+    const coachEnLbl = document.createElement('span');
+    coachEnLbl.textContent = 'AI Coach Explanations';
+    const coachEnBtn = document.createElement('button');
+    coachEnBtn.type = 'button';
+    coachEnBtn.className = 'ca-pill';
+    coachEnBtn.id = 'ca-coach-drawer-toggle';
+    coachEnBtn.textContent = 'Enabled';
+    coachEnRow.appendChild(coachEnLbl);
+    coachEnRow.appendChild(coachEnBtn);
+    coachSec.appendChild(coachEnRow);
+
+    const coachLvRow = document.createElement('div');
+    coachLvRow.className = 'ca-setting-row';
+    const coachLvLbl = document.createElement('span');
+    coachLvLbl.textContent = 'Learning Level';
+    const coachLvPills = document.createElement('div');
+    coachLvPills.className = 'ca-pill-group';
+    for (const lv of [
+      { id: 'beginner', text: 'Beg' },
+      { id: 'intermediate', text: 'Int' },
+      { id: 'advanced', text: 'Adv' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.drawerCoachLevel = lv.id;
+      p.textContent = lv.text;
+      coachLvPills.appendChild(p);
+    }
+    coachLvRow.appendChild(coachLvLbl);
+    coachLvRow.appendChild(coachLvPills);
+    coachSec.appendChild(coachLvRow);
+
+    const coachQaRow = document.createElement('div');
+    coachQaRow.className = 'ca-setting-row';
+    const coachQaLbl = document.createElement('span');
+    coachQaLbl.textContent = 'Interactive Coach Q&A';
+    const coachQaBtn = document.createElement('button');
+    coachQaBtn.type = 'button';
+    coachQaBtn.className = 'ca-pill';
+    coachQaBtn.id = 'ca-coach-qa-drawer-toggle';
+    coachQaBtn.textContent = 'Off';
+    coachQaRow.appendChild(coachQaLbl);
+    coachQaRow.appendChild(coachQaBtn);
+    coachSec.appendChild(coachQaRow);
+
+    const coachDetRow = document.createElement('div');
+    coachDetRow.className = 'ca-setting-row';
+    const coachDetLbl = document.createElement('span');
+    coachDetLbl.textContent = 'Explanation Detail';
+    const coachDetPills = document.createElement('div');
+    coachDetPills.className = 'ca-pill-group';
+    for (const dt of [
+      { id: 'concise', text: 'Concise' },
+      { id: 'detailed', text: 'Detailed' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.drawerCoachDetail = dt.id;
+      p.textContent = dt.text;
+      coachDetPills.appendChild(p);
+    }
+    coachDetRow.appendChild(coachDetLbl);
+    coachDetRow.appendChild(coachDetPills);
+    coachSec.appendChild(coachDetRow);
+
+    const llmRow = document.createElement('div');
+    llmRow.className = 'ca-setting-row';
+    const llmLbl = document.createElement('span');
+    llmLbl.textContent = 'Optional AI Phrasing';
+    const llmBtn = document.createElement('button');
+    llmBtn.type = 'button';
+    llmBtn.className = 'ca-pill';
+    llmBtn.id = 'ca-coach-llm-toggle';
+    llmBtn.textContent = 'Local Only';
+    llmRow.appendChild(llmLbl);
+    llmRow.appendChild(llmBtn);
+    coachSec.appendChild(llmRow);
+
+    const conRow = document.createElement('div');
+    conRow.className = 'ca-setting-row';
+    const conLbl = document.createElement('span');
+    conLbl.textContent = 'External Share Consent';
+    const conBtn = document.createElement('button');
+    conBtn.type = 'button';
+    conBtn.className = 'ca-pill';
+    conBtn.id = 'ca-coach-consent-toggle';
+    conBtn.textContent = 'Declined';
+    conRow.appendChild(conLbl);
+    conRow.appendChild(conBtn);
+    coachSec.appendChild(conRow);
+
+    const coachNote = document.createElement('div');
+    coachNote.className = 'ca-setting-note';
+    coachNote.textContent = 'Explanations are grounded strictly in Stockfish results and work 100% offline. No API keys are stored; optional external phrasing requires explicit consent and sends only sanitized board facts.';
+    coachSec.appendChild(coachNote);
+    analysisPane.appendChild(coachSec);
+
     drawer.appendChild(enginePane);
     drawer.appendChild(assistPane);
     drawer.appendChild(analysisPane);
@@ -5984,6 +6618,36 @@
     if (anInsBtn) {
       anInsBtn.classList.toggle('ca-active', settings.analysisShowInsights !== false);
       anInsBtn.textContent = settings.analysisShowInsights !== false ? 'Shown' : 'Hidden';
+    }
+
+    // Milestone 9: AI Coach & Privacy Drawer controls
+    const coachDrawerBtn = shadowRoot.getElementById('ca-coach-drawer-toggle');
+    if (coachDrawerBtn) {
+      coachDrawerBtn.classList.toggle('ca-active', settings.aiCoachEnabled !== false);
+      coachDrawerBtn.textContent = settings.aiCoachEnabled !== false ? 'Enabled' : 'Off';
+    }
+    const curLv = settings.learningLevel || 'intermediate';
+    shadowRoot.querySelectorAll('[data-drawer-coach-level]').forEach((btn) => {
+      btn.classList.toggle('ca-active', btn.dataset.drawerCoachLevel === curLv);
+    });
+    const coachQaDrawerBtn = shadowRoot.getElementById('ca-coach-qa-drawer-toggle');
+    if (coachQaDrawerBtn) {
+      coachQaDrawerBtn.classList.toggle('ca-active', !!settings.coachModeEnabled);
+      coachQaDrawerBtn.textContent = settings.coachModeEnabled ? 'Active' : 'Off';
+    }
+    const curDet = settings.explanationDetail || 'concise';
+    shadowRoot.querySelectorAll('[data-drawer-coach-detail]').forEach((btn) => {
+      btn.classList.toggle('ca-active', btn.dataset.drawerCoachDetail === curDet);
+    });
+    const llmBtn = shadowRoot.getElementById('ca-coach-llm-toggle');
+    if (llmBtn) {
+      llmBtn.classList.toggle('ca-active', !!settings.llmProviderEnabled);
+      llmBtn.textContent = settings.llmProviderEnabled ? 'Enabled' : 'Local Only';
+    }
+    const conBtn = shadowRoot.getElementById('ca-coach-consent-toggle');
+    if (conBtn) {
+      conBtn.classList.toggle('ca-active', !!settings.externalAnalysisConsent);
+      conBtn.textContent = settings.externalAnalysisConsent ? 'Granted' : 'Declined';
     }
   }
 
@@ -6508,6 +7172,7 @@
         variationExplorer = null;
         varSelectedSq = null;
         analysisIoOpen = false;
+        resetCoachTransientState();
         if (gameSource !== 'live') {
           gameSource = 'live';
           gameCursor = -1;
@@ -6520,6 +7185,7 @@
           gameCursor = (gameSource === 'live' && clamped === maxPly) ? -1 : clamped;
           variationExplorer = null;
           varSelectedSq = null;
+          resetCoachTransientState();
         }
       }
       const prevSetting = !!getSettings().advancedAnalysis;
@@ -6576,6 +7242,53 @@
         const nextVal = !(getSettings().analysisShowInsights !== false);
         syncAndApply({ analysisShowInsights: nextVal }, nextVal ? 'Insights shown' : 'Insights hidden', true);
         refreshAnalysisPanel(shadowRoot);
+      });
+    }
+
+    // Milestone 9: Drawer AI Coach & Privacy listeners
+    const coachDrawerToggleBtn = shadowRoot.getElementById('ca-coach-drawer-toggle');
+    if (coachDrawerToggleBtn) {
+      coachDrawerToggleBtn.addEventListener('click', () => {
+        const nextVal = !(getSettings().aiCoachEnabled !== false);
+        syncAndApply({ aiCoachEnabled: nextVal }, nextVal ? 'AI Coach enabled' : 'AI Coach hidden', true);
+        refreshAnalysisPanel(shadowRoot);
+      });
+    }
+    shadowRoot.querySelectorAll('[data-drawer-coach-level]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const lv = btn.dataset.drawerCoachLevel;
+        syncAndApply({ learningLevel: lv }, `Level: ${lv}`, true);
+        refreshAnalysisPanel(shadowRoot);
+      });
+    });
+    const coachQaDrawerToggleBtn = shadowRoot.getElementById('ca-coach-qa-drawer-toggle');
+    if (coachQaDrawerToggleBtn) {
+      coachQaDrawerToggleBtn.addEventListener('click', () => {
+        const nextVal = !getSettings().coachModeEnabled;
+        coachLastAnswer = null;
+        syncAndApply({ coachModeEnabled: nextVal }, nextVal ? 'Coach Q&A active' : 'Coach Q&A off', true);
+        refreshAnalysisPanel(shadowRoot);
+      });
+    }
+    shadowRoot.querySelectorAll('[data-drawer-coach-detail]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const dt = btn.dataset.drawerCoachDetail;
+        syncAndApply({ explanationDetail: dt }, `Detail: ${dt}`, true);
+        refreshAnalysisPanel(shadowRoot);
+      });
+    });
+    const coachLlmToggleBtn = shadowRoot.getElementById('ca-coach-llm-toggle');
+    if (coachLlmToggleBtn) {
+      coachLlmToggleBtn.addEventListener('click', () => {
+        const nextVal = !getSettings().llmProviderEnabled;
+        syncAndApply({ llmProviderEnabled: nextVal }, nextVal ? 'Optional AI phrasing enabled' : 'Local-only explanations', true);
+      });
+    }
+    const coachConsentToggleBtn = shadowRoot.getElementById('ca-coach-consent-toggle');
+    if (coachConsentToggleBtn) {
+      coachConsentToggleBtn.addEventListener('click', () => {
+        const nextVal = !getSettings().externalAnalysisConsent;
+        syncAndApply({ externalAnalysisConsent: nextVal }, nextVal ? 'External share consent granted' : 'External share consent declined', true);
       });
     }
 
@@ -6682,7 +7395,103 @@
         if (plyEl) {
           const rawPly = (plyEl.dataset && plyEl.dataset.anPly) || (plyEl.getAttribute && plyEl.getAttribute('data-an-ply'));
           const ply = parseInt(rawPly, 10);
-          if (!Number.isNaN(ply)) jumpToAnalysisPly(shadowRoot, ply);
+          if (!Number.isNaN(ply)) {
+            jumpToAnalysisPly(shadowRoot, ply);
+            return;
+          }
+        }
+
+        // Milestone 9: AI Coach & Game Review controls (all preserve zero duplicate searches)
+        const lvEl = e.target.closest ? e.target.closest('[data-coach-level]') : null;
+        if (lvEl) {
+          const lv = lvEl.dataset.coachLevel;
+          syncAndApply({ learningLevel: lv }, null, true);
+          coachLastAnswer = null;
+          refreshAnalysisPanel(shadowRoot);
+          return;
+        }
+        if (hitId('ca-coach-qa-toggle')) {
+          const nextVal = !getSettings().coachModeEnabled;
+          coachLastAnswer = null;
+          syncAndApply({ coachModeEnabled: nextVal }, null, true);
+          refreshAnalysisPanel(shadowRoot);
+          return;
+        }
+        const actEl = e.target.closest ? e.target.closest('[data-coach-action]') : null;
+        if (actEl && !actEl.disabled) {
+          coachActionMode = actEl.dataset.coachAction;
+          refreshAnalysisPanel(shadowRoot);
+          return;
+        }
+        if (hitId('ca-coach-detail-toggle')) {
+          const curDet = getSettings().explanationDetail === 'detailed' ? 'concise' : 'detailed';
+          syncAndApply({ explanationDetail: curDet }, null, true);
+          refreshAnalysisPanel(shadowRoot);
+          return;
+        }
+        if (hitId('ca-coach-expand-btn')) {
+          coachExpanded = !coachExpanded;
+          refreshAnalysisPanel(shadowRoot);
+          return;
+        }
+        if (hitId('ca-coach-run-engine')) {
+          analyzeCurrentPosition(true);
+          return;
+        }
+        const choiceEl = e.target.closest ? e.target.closest('[data-coach-choice]') : null;
+        if (choiceEl) {
+          coachSelectedChoiceUci = choiceEl.dataset.coachChoice;
+          anPanelEl.querySelectorAll('[data-coach-choice]').forEach((b) => {
+            b.classList.toggle('ca-active', b.dataset.coachChoice === coachSelectedChoiceUci);
+          });
+          return;
+        }
+        if (hitId('ca-coach-submit-btn') && coachApi() && coachQuestionState) {
+          const inp = shadowRoot.getElementById('ca-coach-reason-input');
+          const reasonText = inp ? inp.value : '';
+          coachLastAnswer = coachApi().evaluateCoachAnswer(coachQuestionState, {
+            selectedUci: coachSelectedChoiceUci,
+            reasoningText: reasonText,
+          });
+          coachExpanded = true;
+          refreshAnalysisPanel(shadowRoot);
+          return;
+        }
+        if (hitId('ca-coach-reveal-btn') && coachApi() && coachQuestionState) {
+          coachSelectedChoiceUci = coachQuestionState.bestUci;
+          coachLastAnswer = coachApi().evaluateCoachAnswer(coachQuestionState, {
+            selectedUci: coachQuestionState.bestUci,
+            reasoningText: '',
+          });
+          coachExpanded = true;
+          refreshAnalysisPanel(shadowRoot);
+          return;
+        }
+        const revTabEl = e.target.closest ? e.target.closest('[data-coach-review-tab]') : null;
+        if (revTabEl) {
+          coachReviewTab = revTabEl.dataset.coachReviewTab;
+          refreshAnalysisPanel(shadowRoot);
+        }
+      });
+
+      anPanelEl.addEventListener('change', (e) => {
+        if (e.target && e.target.id === 'ca-coach-cmp-a') {
+          coachCompareIdxA = parseInt(e.target.value, 10) || 0;
+          refreshAnalysisPanel(shadowRoot);
+        } else if (e.target && e.target.id === 'ca-coach-cmp-b') {
+          coachCompareIdxB = parseInt(e.target.value, 10) || 0;
+          refreshAnalysisPanel(shadowRoot);
+        }
+      });
+
+      anPanelEl.addEventListener('keydown', (e) => {
+        if (e.target && e.target.id === 'ca-coach-reason-input') {
+          e.stopPropagation();
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            const sub = shadowRoot.getElementById('ca-coach-submit-btn');
+            if (sub) sub.click();
+          }
         }
       });
     }
@@ -7129,6 +7938,10 @@
         gameScanQueue = [];
         variationExplorer = null;
         varSelectedSq = null;
+        coachActionMode = 'auto';
+        coachReviewTab = 'summary';
+        coachExpanded = false;
+        resetCoachTransientState();
         refreshBlindModeView(shadowRoot);
         startOrRefreshPuzzleMode(shadowRoot, false);
         refreshThreatDetection(shadowRoot, lastFEN);
