@@ -361,19 +361,42 @@
 
     // Check Removal of Defender on capture/attack:
     // If m1 captures a piece that was defending a valuable enemy piece in baseThreatReport
-    if (m1.move.captured && baseThreatReport && baseThreatReport.squareMap) {
+    if (
+      m1.move.captured &&
+      baseThreatReport &&
+      baseThreatReport.valid !== false &&
+      baseThreatReport.squareMap &&
+      typeof baseThreatReport.squareMap === 'object' &&
+      !Array.isArray(baseThreatReport.squareMap) &&
+      r1 &&
+      r1.valid &&
+      r1.squareMap &&
+      typeof r1.squareMap === 'object'
+    ) {
       const capturedSq = m1.move.to;
       const capPieceName = PIECE_NAMES[m1.move.captured.toLowerCase()] || 'piece';
-      if (threatsApi && s0.board) {
+      const enemySide = moverSide === 'white' ? 'black' : 'white';
+      if (threatsApi && typeof threatsApi.getEffectiveDefenders === 'function' && s0.board) {
         for (const sqName of Object.keys(baseThreatReport.squareMap)) {
+          if (sqName === capturedSq) continue;
           const sqInfo = baseThreatReport.squareMap[sqName];
-          if (!sqInfo || sqInfo.owner !== (moverSide === 'white' ? 'black' : 'white')) continue;
+          if (!sqInfo || typeof sqInfo !== 'object') continue;
+          const beforeColor = sqInfo.color || sqInfo.owner;
+          if (beforeColor !== enemySide) continue;
+          if (typeof sqInfo.piece !== 'string' || !sqInfo.piece || sqInfo.type === 'k' || sqInfo.piece.toLowerCase() === 'k') continue;
           const coords = chess.sqToCoords(sqName);
-          if (!coords) continue;
+          if (!coords || !s0.board[coords[0]]) continue;
+          const boardPiece = s0.board[coords[0]][coords[1]];
+          if (!boardPiece || boardPiece !== sqInfo.piece) continue;
           const defsBefore = threatsApi.getEffectiveDefenders(s0.board, coords[0], coords[1], enemyChar);
-          if (defsBefore.some((d) => d.sq === capturedSq) && defsBefore.length === 1) {
-            const victimAfter = r1 && r1.squareMap ? r1.squareMap[sqName] : null;
-            if (victimAfter && victimAfter.attackers > 0 && victimAfter.isHanging) {
+          if (Array.isArray(defsBefore) && defsBefore.some((d) => d.sq === capturedSq) && defsBefore.length === 1) {
+            const victimAfter = r1.squareMap[sqName];
+            const afterColor = victimAfter && (victimAfter.color || victimAfter.owner);
+            const afterAttCount = victimAfter && Array.isArray(victimAfter.attackers) ? victimAfter.attackers.length : 0;
+            const afterDefCount = victimAfter && Array.isArray(victimAfter.defenders)
+              ? victimAfter.defenders.length
+              : (victimAfter && victimAfter.isDefended ? 1 : 0);
+            if (victimAfter && afterColor === enemySide && afterAttCount > 0 && afterDefCount === 0 && victimAfter.isHanging === true) {
               motifs.push({
                 key: 'removal_of_defender',
                 label: 'Removal of Defender',

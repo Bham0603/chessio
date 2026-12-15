@@ -1103,6 +1103,37 @@
         }
       }
     }
+    if (site === 'lichess') {
+      // When logged into Lichess, match authenticated username (body[data-user] / #user_tag)
+      // against explicit White/Black seat metadata (.game__meta__players .player.white / .black),
+      // which remain orientation-independent even when flipping the board.
+      try {
+        const rawMe = (
+          document.body?.getAttribute?.('data-user') ||
+          document.body?.dataset?.user ||
+          document.getElementById?.('user_tag')?.textContent ||
+          ''
+        ).trim().toLowerCase();
+        if (rawMe) {
+          const whiteLink = document.querySelector?.('.game__meta__players .player.white .user-link, .game__meta__players .player.white .text');
+          const blackLink = document.querySelector?.('.game__meta__players .player.black .user-link, .game__meta__players .player.black .text');
+          const matchesMe = (el) => {
+            if (!el) return false;
+            const href = el.getAttribute?.('href') || '';
+            const m = href.match(/\/@\/([^/?#]+)/i);
+            if (m && m[1].toLowerCase() === rawMe) return true;
+            const toks = String(el.textContent || '').trim().split(/\s+/).filter(Boolean);
+            return toks.length > 0 && toks[toks.length - 1].toLowerCase() === rawMe;
+          };
+          const inW = matchesMe(whiteLink);
+          const inB = matchesMe(blackLink);
+          if (inW && !inB) return 'white';
+          if (inB && !inW) return 'black';
+        }
+      } catch (_) {
+        // Fall through safely to board orientation fallback
+      }
+    }
     return autoDetectBoardOrientation();
   }
 
@@ -1177,19 +1208,23 @@
       watchdogRetries++;
       if (ui) ui.setStatus('Engine slow — retrying…', true);
       console.warn(`[Chess Assistant] Engine silent — retry ${watchdogRetries}/${MAX_WATCHDOG_RETRIES}`);
-      const retryReq = lastAnalyzeRequest && lastAnalyzeRequest.fen === fen
+      const retryReq = lastAnalyzeRequest &&
+        (lastAnalyzeRequest.fen === fen || fenPositionKey(lastAnalyzeRequest.fen) === fenPositionKey(fen))
         ? lastAnalyzeRequest
-        : { depth: analysisDepth, elo: engineElo };
-      chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId });
-      chrome.runtime.sendMessage({
+        : { depth: analysisDepth, elo: engineElo, movetimeMs: null };
+      const stopMsg = chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId });
+      if (stopMsg && typeof stopMsg.catch === 'function') stopMsg.catch(() => {});
+      const retryMsg = chrome.runtime.sendMessage({
         type: 'ANALYZE_FEN',
         fen,
         depth: retryReq.depth,
         elo: retryReq.elo,
         multiPV: retryReq.multiPV,
         hashMB: retryReq.hashMB,
+        movetimeMs: typeof retryReq.movetimeMs === 'number' ? retryReq.movetimeMs : null,
         requestId: activeRequestId,
       });
+      if (retryMsg && typeof retryMsg.catch === 'function') retryMsg.catch(() => {});
       armWatchdog(fen, true); // keep watching, preserving the retry count
     }, getWatchdogTimeout());
   }
