@@ -1,8 +1,43 @@
+<div align="center">
+
+<img src="icons/icon128.png" width="72" alt="Chessio icon">
+
 # Chessio 2.0
 
-Chessio is a Chrome extension for reviewing games and studying positions from Chess.com and Lichess. It includes a mini-board, an evaluation bar that follows board orientation, and arrows for suggested moves. Engine analysis runs locally.
+**A Chrome companion for chess analysis, game review, and practice.**
 
-[Download Chessio 2.0](https://github.com/Bham0603/chessio/releases/tag/v2.0.0)
+![Version 2.0.0](https://img.shields.io/badge/Chessio-2.0.0-9B72CF?style=flat-square)
+![Chrome Manifest V3](https://img.shields.io/badge/Chrome-Manifest%20V3-4285F4?style=flat-square&logo=googlechrome&logoColor=white)
+![Stockfish 18 Lite](https://img.shields.io/badge/Stockfish-18%20Lite-769656?style=flat-square)
+![Local engine analysis](https://img.shields.io/badge/Analysis-Local-168C82?style=flat-square)
+
+[See the screenshots](#screenshots) · [Explore engine modes](#engine-modes) · [Download Chessio 2.0](https://github.com/Bham0603/chessio/releases/tag/v2.0.0)
+
+</div>
+
+Chessio brings a mini-board, an evaluation bar, and suggested moves to Chess.com and Lichess. Review a finished game, explore a position, or revisit a saved match. Engine analysis runs locally in Chrome.
+
+## Screenshots
+
+<table>
+  <tr>
+    <th width="33%">♟ Live</th>
+    <th width="33%">📊 Analysis</th>
+    <th width="33%">📚 History</th>
+  </tr>
+  <tr>
+    <td valign="top"><a href="docs/screenshots/live.png"><img src="docs/screenshots/live.png" alt="Chessio Live workspace with a mini-board, evaluation bar, and move arrows"></a></td>
+    <td valign="top"><a href="docs/screenshots/analysis.png"><img src="docs/screenshots/analysis.png" alt="Chessio Analysis workspace showing a completed game review"></a></td>
+    <td valign="top"><a href="docs/screenshots/history.png"><img src="docs/screenshots/history.png" alt="Chessio History workspace with a saved practice game"></a></td>
+  </tr>
+  <tr>
+    <td>Read the position and compare suggested moves.</td>
+    <td>Review the evaluation graph, accuracy, and move classifications.</td>
+    <td>Find a saved game and reopen it for analysis.</td>
+  </tr>
+</table>
+
+Click any screenshot for the full-size view. The captures use a sample game.
 
 ## Install
 
