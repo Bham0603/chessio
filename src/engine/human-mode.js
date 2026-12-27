@@ -1,182 +1,179 @@
 // =============================================================================
-// src/engine/human-mode.js — Human Decision-Making & Playing Style Layer
+// src/engine/human-mode.js — Phase 3 Continuous Elo Human Mode Facade
 // =============================================================================
-// Separate move-selection layer built on top of Stockfish evaluations and the
-// Chess Rules Core (window.__chessio.chess). Does NOT modify Stockfish's search
-// algorithm and never relies solely on Stockfish Skill Level.
+// Exposed on window.__chessio.human.
+// Integrates the empirically calibrated M4.1 Phase 2.1 Continuous Elo model
+// (400..2400 Lichess Elo, default 1200) and six orthogonal playing styles built
+// cleanly over Stockfish MultiPV-5 + pure-JS 1-ply SEE (chess-eval-fast.js).
 //
-// Models:
-//   - Skill-calibrated softmax temperature & acceptable centipawn loss
-//   - Tactical oversight probability (missing sharp one-move tactics at low Elo)
-//   - Blunder probability (including suboptimal legal moves at lower skill)
-//   - Six distinct playing styles computed from real board geometry
+// Replaces the legacy discrete tier selector (Beginner/Intermediate/Advanced/
+// Expert/Custom). Never silently reverts to tier-based logic; validates every
+// move against window.__chessio.chess legal move generation and surfaces explicit
+// fallback diagnostics (`fallbackActivated: true`) if safe legal fallback runs.
 // =============================================================================
 
 (function (global) {
   'use strict';
 
   const ns = (global.__chessio = global.__chessio || { modules: {} });
+  const exp = global.__chessioExp || (typeof window !== 'undefined' ? window.__chessioExp : null);
 
-  const PIECE_VALUES = { p: 100, n: 320, b: 330, r: 500, q: 900, k: 0 };
+  const MIN_ELO = 400;
+  const MAX_ELO = 2400;
+  const DEFAULT_ELO = 1200;
 
-  const SKILL_PROFILES = {
-    beginner: {
-      id: 'beginner',
-      label: 'Beginner',
-      rating: 600,
-      rangeLabel: '400–800',
-      temperature: 145,
-      maxAcceptableLoss: 380,
-      blunderChance: 0.22,
-      tacticalBlindness: 0.45,
-      depthCap: 10,
-      summary: 'Frequent tactical oversights and loose positional play.',
-    },
-    intermediate: {
-      id: 'intermediate',
-      label: 'Intermediate',
-      rating: 1000,
-      rangeLabel: '800–1200',
-      temperature: 85,
-      maxAcceptableLoss: 220,
-      blunderChance: 0.11,
-      tacticalBlindness: 0.25,
-      depthCap: 12,
-      summary: 'Solid fundamentals with occasional tactical slips.',
-    },
-    advanced: {
-      id: 'advanced',
-      label: 'Advanced',
-      rating: 1400,
-      rangeLabel: '1200–1600',
-      temperature: 45,
-      maxAcceptableLoss: 115,
-      blunderChance: 0.045,
-      tacticalBlindness: 0.10,
-      depthCap: 14,
-      summary: 'Consistent calculation with infrequent inaccuracies.',
-    },
-    expert: {
-      id: 'expert',
-      label: 'Expert',
-      rating: 1800,
-      rangeLabel: '1600–2000',
-      temperature: 20,
-      maxAcceptableLoss: 55,
-      blunderChance: 0.015,
-      tacticalBlindness: 0.03,
-      depthCap: 16,
-      summary: 'Strong, disciplined choices that still reflect human tendencies.',
-    },
+  // Backward-compatible reference labels strictly for programmatic shims when an external
+  // caller omits `elo` and explicitly passes an old `skill` token. Never exposed in UI.
+  const LEGACY_SHIM_ELO = {
+    beginner: 600,
+    intermediate: 1000,
+    advanced: 1400,
+    expert: 1800,
   };
 
-  const STYLE_PROFILES = {
+  const FALLBACK_STYLE_DEFS = {
     balanced: {
       id: 'balanced',
       label: 'Balanced',
-      summary: 'General-purpose human decision-making.',
-      tempMult: 1.0,
-      lossMult: 1.0,
-      blindnessMult: 1.0,
+      description: 'Natural human decision-making for the target rating without directional bias.',
     },
     aggressive: {
       id: 'aggressive',
       label: 'Aggressive',
-      summary: 'Prefers attacking chances, checks, and complications.',
-      tempMult: 1.1,
-      lossMult: 1.15,
-      blindnessMult: 1.0,
+      description: 'Prioritizes king-zone attacks, forward storm space, and keeping queens on.',
     },
     defensive: {
       id: 'defensive',
       label: 'Defensive',
-      summary: 'Prioritizes king safety, castling, and reducing risk.',
-      tempMult: 0.9,
-      lossMult: 0.85,
-      blindnessMult: 1.0,
+      description: 'Prioritizes castling, king shelter, rescuing hanging pieces, and sound simplifications.',
     },
     positional: {
       id: 'positional',
       label: 'Positional',
-      summary: 'Values pawn structure, center control, and piece activity.',
-      tempMult: 0.92,
-      lossMult: 0.9,
-      blindnessMult: 1.05,
+      description: 'Prioritizes central control, minor development, pawn structure, and endgame king activity.',
     },
     tactical: {
       id: 'tactical',
       label: 'Tactical',
-      summary: 'Seeks forks, pins, double attacks, and forcing lines.',
-      tempMult: 1.05,
-      lossMult: 1.05,
-      blindnessMult: 0.72,
+      description: 'Prioritizes double attacks, SEE-positive captures, forcing checks, and sharper tactics.',
     },
     risky: {
       id: 'risky',
       label: 'Risky',
-      summary: 'Willing to enter sharp, double-edged, or speculative lines.',
-      tempMult: 1.45,
-      lossMult: 1.4,
-      blindnessMult: 1.15,
+      description: 'Favors sharp double-edged complications and dynamic imbalances within rating bounds.',
     },
   };
 
-  function lerp(a, b, t) {
-    return a + (b - a) * t;
+  function clamp(v, lo, hi) {
+    return v < lo ? lo : v > hi ? hi : v;
   }
 
-  /**
-   * Build continuous skill parameters for any rating (400..2400).
-   */
-  function getSkillProfile(skillId, customRating = 1200) {
-    if (skillId !== 'custom' && SKILL_PROFILES[skillId]) {
-      return { ...SKILL_PROFILES[skillId] };
+  function getExpNamespace() {
+    return global.__chessioExp || (typeof window !== 'undefined' ? window.__chessioExp : null) || exp;
+  }
+
+  function normalizeElo(rawElo) {
+    const expNs = getExpNamespace();
+    if (expNs && expNs.elo && typeof expNs.elo.normalizeElo === 'function') {
+      return expNs.elo.normalizeElo(rawElo);
     }
+    const n = Number(rawElo);
+    if (!Number.isFinite(n)) return DEFAULT_ELO;
+    return clamp(Math.round(n), MIN_ELO, MAX_ELO);
+  }
 
-    const r = Math.max(400, Math.min(2400, Number(customRating) || 1200));
-    const anchors = [
-      { rating: 400,  temp: 175, loss: 460, blunder: 0.28, blind: 0.55, depth: 9 },
-      { rating: 800,  temp: 110, loss: 280, blunder: 0.15, blind: 0.32, depth: 11 },
-      { rating: 1200, temp: 62,  loss: 160, blunder: 0.07, blind: 0.16, depth: 13 },
-      { rating: 1600, temp: 30,  loss: 80,  blunder: 0.025, blind: 0.06, depth: 15 },
-      { rating: 2000, temp: 14,  loss: 40,  blunder: 0.008, blind: 0.02, depth: 17 },
-      { rating: 2400, temp: 7,   loss: 22,  blunder: 0.002, blind: 0.005, depth: 18 },
-    ];
+  function resolveEloOption(options = {}) {
+    if (options.elo !== undefined && options.elo !== null && Number.isFinite(Number(options.elo))) {
+      return normalizeElo(options.elo);
+    }
+    if (options.humanElo !== undefined && options.humanElo !== null && Number.isFinite(Number(options.humanElo))) {
+      return normalizeElo(options.humanElo);
+    }
+    if (options.customRating !== undefined && options.customRating !== null && Number.isFinite(Number(options.customRating))) {
+      return normalizeElo(options.customRating);
+    }
+    if (typeof options.skill === 'string') {
+      const k = options.skill.toLowerCase().trim();
+      if (LEGACY_SHIM_ELO[k] != null) return LEGACY_SHIM_ELO[k];
+    }
+    return DEFAULT_ELO;
+  }
 
-    let lo = anchors[0];
-    let hi = anchors[anchors.length - 1];
-    for (let i = 0; i < anchors.length - 1; i++) {
-      if (r >= anchors[i].rating && r <= anchors[i + 1].rating) {
-        lo = anchors[i];
-        hi = anchors[i + 1];
-        break;
+  function ensureCalibratedParams() {
+    const expNs = getExpNamespace();
+    if (!expNs || !expNs.elo) return { ready: false, reason: 'CONTINUOUS_ELO_MODULE_MISSING' };
+    const current = expNs.elo.getModelParams();
+    if (!current || current.version === 'fallback-prior') {
+      if (ns.humanEloParams && typeof expNs.elo.setModelParams === 'function') {
+        expNs.elo.setModelParams(ns.humanEloParams);
       }
     }
-    const span = Math.max(1, hi.rating - lo.rating);
-    const t = (r - lo.rating) / span;
-
+    const loaded = expNs.elo.getModelParams();
+    const valid = Boolean(loaded && loaded.version && loaded.version !== 'fallback-prior' && loaded.weights);
     return {
-      id: 'custom',
-      label: 'Custom',
-      rating: Math.round(r),
-      rangeLabel: `~${Math.round(r)}`,
-      temperature: Math.round(lerp(lo.temp, hi.temp, t)),
-      maxAcceptableLoss: Math.round(lerp(lo.loss, hi.loss, t)),
-      blunderChance: Number(lerp(lo.blunder, hi.blunder, t).toFixed(3)),
-      tacticalBlindness: Number(lerp(lo.blind, hi.blind, t).toFixed(3)),
-      depthCap: Math.round(lerp(lo.depth, hi.depth, t)),
-      summary: `Custom target ~${Math.round(r)} (approximate strength simulation).`,
+      ready: valid,
+      version: loaded ? loaded.version : null,
+      reason: valid ? null : 'CALIBRATED_PARAMS_MISSING',
     };
   }
 
   function getStyleProfile(styleId) {
-    return STYLE_PROFILES[styleId] || STYLE_PROFILES.balanced;
+    const expNs = getExpNamespace();
+    const key = String(styleId || 'balanced').toLowerCase().trim();
+    const def = (expNs && expNs.styles && typeof expNs.styles.getStyleProfile === 'function')
+      ? expNs.styles.getStyleProfile(key)
+      : (FALLBACK_STYLE_DEFS[key] || FALLBACK_STYLE_DEFS.balanced);
+    return {
+      ...def,
+      summary: def.description || (FALLBACK_STYLE_DEFS[def.id] && FALLBACK_STYLE_DEFS[def.id].description) || '',
+    };
   }
 
-  /**
-   * Convert a White-positive score ({ type: 'cp'|'mate', value }) to centipawns
-   * from the perspective of the side to move ('w' | 'b').
-   */
+  function getRecommendedSearchConfig(rawElo, options = {}) {
+    const elo = normalizeElo(rawElo);
+    const expNs = getExpNamespace();
+    if (expNs && expNs.elo && typeof expNs.elo.getRecommendedSearchConfig === 'function') {
+      return expNs.elo.getRecommendedSearchConfig(elo, options);
+    }
+    const u = (elo - MIN_ELO) / (MAX_ELO - MIN_ELO);
+    return {
+      profile: 'adaptive_complete_d14',
+      elo,
+      targetMultiPV: 5,
+      depthCap: Math.round(11 + 3 * u),
+      movetimeMs: 900,
+      completeFirst: true,
+      rescueDepth: 12,
+      rescueMovetimeMs: 900,
+    };
+  }
+
+  function describeEloProfile(rawElo, paramsOverride) {
+    const elo = normalizeElo(rawElo);
+    ensureCalibratedParams();
+    const expNs = getExpNamespace();
+    if (expNs && expNs.elo && typeof expNs.elo.describeEloProfile === 'function') {
+      return expNs.elo.describeEloProfile(elo, paramsOverride);
+    }
+    let regionConfidence = 'high';
+    let uncertaintyNote = 'Calibrated on Lichess standard-pool games (Rapid/Blitz/Classical).';
+    if (elo < 600) {
+      regionConfidence = 'sparse_boundary_low';
+      uncertaintyNote = 'Lower-boundary sparse data (<600 Lichess Elo); smoothed estimate with wider CI.';
+    } else if (elo >= 2300) {
+      regionConfidence = 'sparse_boundary_high';
+      uncertaintyNote = 'Upper-boundary Lichess region (>=2300 Elo); do not treat as FIDE Elo.';
+    }
+    return {
+      elo,
+      depthCap: Math.round(12 + 6 * ((elo - MIN_ELO) / (MAX_ELO - MIN_ELO))),
+      recommendedSearch: getRecommendedSearchConfig(elo),
+      regionConfidence,
+      uncertaintyNote,
+      calibrationSource: 'unloaded',
+    };
+  }
+
   function scoreToMoverCP(whiteScore, turn) {
     if (!whiteScore || typeof whiteScore.value !== 'number') return 0;
     const sign = turn === 'b' ? -1 : 1;
@@ -189,334 +186,288 @@
     return raw;
   }
 
+  function buildUiLinesFromCandidates(candidatesSorted, pickedUci, rawLinesByUci, turn) {
+    const ordered = [];
+    const seen = new Set();
+    const pickedCand = candidatesSorted.find((c) => c.uci === pickedUci) || candidatesSorted[0];
+    if (pickedCand) {
+      ordered.push(pickedCand);
+      seen.add(pickedCand.uci);
+    }
+    // Fill top alternatives cleanly (Stockfish MultiPV lines plus up to 6 total candidates)
+    const remaining = candidatesSorted
+      .filter((c) => !seen.has(c.uci))
+      .sort((a, b) => {
+        if (a.inEngine !== b.inEngine) return a.inEngine ? -1 : 1;
+        if (a.inEngine && b.inEngine) return b.moverCP - a.moverCP;
+        return b.probability - a.probability;
+      });
+    for (const c of remaining) {
+      if (ordered.length >= 6 && !c.inEngine) break;
+      ordered.push(c);
+      seen.add(c.uci);
+    }
+
+    return ordered.map((c, idx) => {
+      const raw = rawLinesByUci.get(c.uci);
+      if (raw) {
+        return {
+          rank: idx + 1,
+          score: raw.score,
+          pv: raw.pv,
+          depth: raw.depth,
+          provenance: c.provenance,
+          humanProbability: c.probability,
+        };
+      }
+      const whiteCp = Math.round(turn === 'b' ? -c.moverCP : c.moverCP);
+      const score = c.deliversMate
+        ? { type: 'mate', value: turn === 'b' ? -1 : 1 }
+        : { type: 'cp', value: whiteCp };
+      return {
+        rank: idx + 1,
+        score,
+        pv: Array.isArray(c.pv) && c.pv.length > 0 ? c.pv : [c.uci],
+        depth: c.sfDepth || 1,
+        provenance: c.provenance,
+        humanProbability: c.probability,
+      };
+    });
+  }
+
   /**
-   * Evaluate chess-specific tactical and positional features of a legal move
-   * using window.__chessio.chess board geometry.
+   * Emergency safe legal fallback ONLY when the calibrated Phase 2.1 runtime
+   * cannot run or fails verification. Never poses as the calibrated model and
+   * explicitly surfaces `fallbackActivated: true` + `fallbackReason` in meta.
    */
-  function extractMoveFeatures(fen, uciMove) {
+  function safeLegalFallback(fen, parsed, legalMoves, engineLines, elo, style, reason) {
     const chess = ns.chess;
-    const fallback = {
-      isCheck: false,
-      isCapture: false,
-      isQueenTrade: false,
-      isCastling: false,
-      isCenterMove: false,
-      isDevelopment: false,
-      attacksEnemyKingZone: false,
-      doubleAttackCount: 0,
-      createsDoubledPawn: false,
-      kingPawnShieldBroken: false,
-      sacrificeMargin: 0,
-    };
-    if (!chess) return fallback;
+    const legalSet = new Set(legalMoves.map((m) => m.uci));
+    const validEngineLines = [];
+    const seen = new Set();
 
-    const before = chess.parseFEN(fen);
-    if (!before) return fallback;
-
-    const legal = chess.generateLegalMoves(before);
-    const move = legal.find((m) => m.uci === String(uciMove).toLowerCase());
-    if (!move) return fallback;
-
-    const made = chess.makeMove(before, move.uci);
-    if (!made) return fallback;
-    const after = made.state;
-    const moverColor = before.turn;
-    const enemyColor = moverColor === 'w' ? 'b' : 'w';
-
-    const isCheck = chess.isInCheck(after.board, enemyColor);
-    const isCapture = !!move.captured;
-    const capturedPiece = move.captured ? move.captured.toLowerCase() : null;
-    const moverType = move.piece.toLowerCase();
-    const isQueenTrade = moverType === 'q' && capturedPiece === 'q';
-    const isCastling = !!move.isCastle;
-
-    // Central squares: d4(4,3), e4(4,4), d5(3,3), e5(3,4), c4(4,2), c5(3,2), f4(4,5), f5(3,5)
-    const isCenterMove = move.tr >= 3 && move.tr <= 4 && move.tc >= 2 && move.tc <= 5;
-    const backRow = moverColor === 'w' ? 7 : 0;
-    const isDevelopment = (moverType === 'n' || moverType === 'b') && move.fr === backRow && move.tr !== backRow;
-
-    // Enemy king zone proximity
-    let enemyKingPos = null;
-    let ownKingPos = null;
-    const ownKingChar = moverColor === 'w' ? 'K' : 'k';
-    const enemyKingChar = moverColor === 'w' ? 'k' : 'K';
-    for (let r = 0; r < 8; r++) {
-      for (let c = 0; c < 8; c++) {
-        if (after.board[r][c] === enemyKingChar) enemyKingPos = [r, c];
-        if (after.board[r][c] === ownKingChar) ownKingPos = [r, c];
+    if (Array.isArray(engineLines)) {
+      for (const l of engineLines) {
+        const uci = l && Array.isArray(l.pv) && l.pv[0] ? String(l.pv[0]).trim().toLowerCase() : null;
+        if (!uci || !legalSet.has(uci) || seen.has(uci)) continue;
+        seen.add(uci);
+        validEngineLines.push({
+          rank: validEngineLines.length + 1,
+          score: l.score || { type: 'cp', value: 0 },
+          pv: l.pv,
+          depth: l.depth || 0,
+          provenance: 'safe_legal_fallback',
+        });
       }
     }
 
-    const attacksEnemyKingZone = !!(
-      enemyKingPos &&
-      Math.abs(move.tr - enemyKingPos[0]) <= 2 &&
-      Math.abs(move.tc - enemyKingPos[1]) <= 2
-    );
+    const chosenMove = validEngineLines.length > 0
+      ? String(validEngineLines[0].pv[0]).trim().toLowerCase()
+      : legalMoves[0].uci;
 
-    // Count enemy pieces attacked by the moved piece on its new square (fork / double attack heuristic)
-    let doubleAttackCount = 0;
-    if (moverType !== 'k') {
-      const pieceMovesAfter = chess.generateLegalMoves({ ...after, turn: moverColor });
-      const attackedTargets = new Set();
-      for (const pm of pieceMovesAfter) {
-        if (pm.fr === move.tr && pm.fc === move.tc && pm.captured) {
-          const val = PIECE_VALUES[pm.captured.toLowerCase()] || 0;
-          if (val >= 300 || !chess.isSquareAttacked(after.board, pm.tr, pm.tc, enemyColor)) {
-            attackedTargets.add(pm.to);
-          }
-        }
-      }
-      doubleAttackCount = attackedTargets.size;
-    }
+    const lines = validEngineLines.length > 0
+      ? validEngineLines
+      : [{ rank: 1, score: { type: 'cp', value: 0 }, pv: [chosenMove], depth: 0, provenance: 'safe_legal_fallback' }];
+    const san = chess && typeof chess.moveToSAN === 'function' ? chess.moveToSAN(fen, chosenMove) : chosenMove;
 
-    // Doubled pawn check
-    let createsDoubledPawn = false;
-    if (moverType === 'p') {
-      const ownPawn = moverColor === 'w' ? 'P' : 'p';
-      let pawnsOnFile = 0;
-      for (let r = 0; r < 8; r++) {
-        if (after.board[r][move.tc] === ownPawn) pawnsOnFile++;
-      }
-      createsDoubledPawn = pawnsOnFile >= 2;
-    }
-
-    // Moving pawns in front of a castled king
-    let kingPawnShieldBroken = false;
-    if (moverType === 'p' && ownKingPos && (ownKingPos[1] >= 6 || ownKingPos[1] <= 2)) {
-      if (Math.abs(move.fc - ownKingPos[1]) <= 1 && Math.abs(move.fr - ownKingPos[0]) <= 2) {
-        kingPawnShieldBroken = true;
-      }
-    }
-
-    // Sacrifice margin: mover lands on square attacked by enemy and worth more than captured piece
-    let sacrificeMargin = 0;
-    const isAttackedAfter = chess.isSquareAttacked(after.board, move.tr, move.tc, enemyColor);
-    if (isAttackedAfter) {
-      const lost = PIECE_VALUES[moverType] || 0;
-      const gained = capturedPiece ? (PIECE_VALUES[capturedPiece] || 0) : 0;
-      if (lost > gained + 50) sacrificeMargin = lost - gained;
+    if (typeof console !== 'undefined' && console.warn) {
+      console.warn(`[Chessio Human Mode] Safe legal fallback activated (${reason}) — selected verified legal move ${chosenMove}`);
     }
 
     return {
-      isCheck,
-      isCapture,
-      isQueenTrade,
-      isCastling,
-      isCenterMove,
-      isDevelopment,
-      attacksEnemyKingZone,
-      doubleAttackCount,
-      createsDoubledPawn,
-      kingPawnShieldBroken,
-      sacrificeMargin,
+      selectedMove: chosenMove,
+      san,
+      pv: lines[0].pv,
+      provenance: 'safe_legal_fallback',
+      selectedLine: lines[0],
+      lines,
+      meta: {
+        mode: 'human',
+        engineSource: 'human',
+        engineLabel: 'Human Mode',
+        underlyingEngineSource: validEngineLines.length > 0 ? 'stockfish' : 'legal_fallback',
+        modelVersion: 'safe-legal-fallback',
+        calibratedModelActive: false,
+        fallbackActivated: true,
+        fallbackReason: reason,
+        elo,
+        rating: elo,
+        skillLabel: `~${elo}`,
+        style: style.id,
+        styleLabel: style.label,
+        cpLoss: 0,
+        estCpLoss: 0,
+        probability: null,
+        inEngine: validEngineLines.length > 0,
+        engineLineCount: validEngineLines.length,
+        fullTop5Returned: false,
+        recommendedSearch: getRecommendedSearchConfig(elo),
+      },
     };
   }
 
-  /**
-   * Compute a centipawn-equivalent style preference bonus for a move.
-   */
-  function computeStyleBonus(features, styleId, skillRating) {
-    // Scale style bias gently at high ratings so Expert stays strong and realistic
-    const strengthScale = skillRating >= 1700 ? 0.72 : skillRating >= 1300 ? 0.88 : 1.0;
-    let bonus = 0;
+  function scorePosition(fen, engineLines, options = {}) {
+    const chess = ns.chess;
+    const parsed = chess ? chess.parseFEN(fen) : null;
+    if (!parsed) return null;
+    const paramCheck = ensureCalibratedParams();
+    const expNs = getExpNamespace();
+    if (!paramCheck.ready || !expNs || !expNs.humanV2) return null;
 
-    switch (styleId) {
-      case 'aggressive':
-        if (features.isCheck) bonus += 34;
-        if (features.attacksEnemyKingZone) bonus += 30;
-        if (features.isCapture && !features.isQueenTrade) bonus += 16;
-        if (features.isQueenTrade) bonus -= 28;
-        if (features.sacrificeMargin > 0) bonus += 14;
-        break;
-
-      case 'defensive':
-        if (features.isCastling) bonus += 44;
-        if (features.isQueenTrade) bonus += 30;
-        if (features.kingPawnShieldBroken) bonus -= 38;
-        if (features.sacrificeMargin > 0) bonus -= 35;
-        if (features.attacksEnemyKingZone && !features.isCheck) bonus -= 8;
-        break;
-
-      case 'positional':
-        if (features.isCenterMove) bonus += 26;
-        if (features.isDevelopment) bonus += 24;
-        if (features.isCastling) bonus += 22;
-        if (features.createsDoubledPawn) bonus -= 32;
-        if (features.sacrificeMargin > 120) bonus -= 20;
-        break;
-
-      case 'tactical':
-        if (features.doubleAttackCount >= 2) bonus += 46;
-        if (features.isCheck) bonus += 32;
-        if (features.isCapture) bonus += 20;
-        if (features.attacksEnemyKingZone) bonus += 18;
-        break;
-
-      case 'risky':
-        if (features.sacrificeMargin > 0) bonus += 38;
-        if (features.isCheck) bonus += 22;
-        if (features.attacksEnemyKingZone) bonus += 26;
-        if (features.isQueenTrade) bonus -= 34;
-        if (features.isCastling) bonus -= 10;
-        break;
-
-      case 'balanced':
-      default:
-        if (features.isCastling) bonus += 8;
-        if (features.isDevelopment) bonus += 6;
-        break;
-    }
-
-    return Math.round(bonus * strengthScale);
+    const elo = resolveEloOption(options);
+    const style = getStyleProfile(options.style);
+    const res = expNs.humanV2.scorePosition(fen, engineLines, {
+      elo,
+      style: style.id,
+      clockSec: options.clockSec,
+      maxCandidates: options.maxCandidates,
+      checkAllowsMateIn1: options.checkAllowsMateIn1,
+    });
+    if (!res) return null;
+    return {
+      ...res,
+      calibratedModelActive: true,
+      fallbackActivated: false,
+      modelVersion: paramCheck.version,
+    };
   }
 
-  /**
-   * Sample index from normalized softmax distribution over scores.
-   */
-  function sampleSoftmax(items, temperature, rng = Math.random) {
-    if (items.length === 1) return items[0];
-    const T = Math.max(5, temperature);
-    let maxS = -Infinity;
-    for (const it of items) {
-      if (it.adjustedScore > maxS) maxS = it.adjustedScore;
-    }
-
-    const weights = items.map((it) => Math.exp(Math.max(-20, (it.adjustedScore - maxS) / T)));
-    const sum = weights.reduce((a, b) => a + b, 0);
-    if (!Number.isFinite(sum) || sum <= 0) return items[0];
-
-    let r = rng() * sum;
-    for (let i = 0; i < items.length; i++) {
-      r -= weights[i];
-      if (r <= 0) return items[i];
-    }
-    return items[items.length - 1];
-  }
-
-  /**
-   * Select a human-like legal move given Stockfish MultiPV lines and options.
-   *
-   * @param {string} fen
-   * @param {Array} engineLines - Stockfish lines with White-positive scores
-   * @param {Object} options - { skill, customRating, style, rng }
-   */
   function selectHumanMove(fen, engineLines, options = {}) {
     const chess = ns.chess;
     const parsed = chess ? chess.parseFEN(fen) : null;
     if (!parsed) return null;
 
-    const rng = typeof options.rng === 'function' ? options.rng : Math.random;
-    const skill = getSkillProfile(options.skill || 'intermediate', options.customRating);
-    const style = getStyleProfile(options.style || 'balanced');
-
     const legalMoves = chess.generateLegalMoves(parsed);
-    if (legalMoves.length === 0) return null;
+    if (!legalMoves || legalMoves.length === 0) return null;
+    const legalSet = new Set(legalMoves.map((m) => m.uci));
 
-    // 1) Deduplicate & validate engine candidate moves against legal moves
-    const candidateMap = new Map();
+    const elo = resolveEloOption(options);
+    const style = getStyleProfile(options.style);
+
+    const paramCheck = ensureCalibratedParams();
+    const expNs = getExpNamespace();
+    if (!paramCheck.ready || !expNs || !expNs.humanV2) {
+      return safeLegalFallback(
+        fen,
+        parsed,
+        legalMoves,
+        engineLines,
+        elo,
+        style,
+        paramCheck.reason || 'HUMAN_V2_RUNTIME_UNAVAILABLE'
+      );
+    }
+
+    let res = null;
+    try {
+      res = expNs.humanV2.selectHumanMoveV2(fen, engineLines, {
+        elo,
+        style: style.id,
+        clockSec: options.clockSec,
+        rng: options.rng,
+        seed: options.seed,
+        maxCandidates: options.maxCandidates,
+        checkAllowsMateIn1: options.checkAllowsMateIn1,
+      });
+    } catch (err) {
+      return safeLegalFallback(
+        fen,
+        parsed,
+        legalMoves,
+        engineLines,
+        elo,
+        style,
+        `SELECTOR_EXCEPTION:${(err && err.message) || 'unknown'}`
+      );
+    }
+
+    if (!res || !res.selectedMove || !legalSet.has(res.selectedMove)) {
+      return safeLegalFallback(
+        fen,
+        parsed,
+        legalMoves,
+        engineLines,
+        elo,
+        style,
+        res && res.selectedMove ? `ILLEGAL_OR_INVALID_MOVE:${res.selectedMove}` : 'EMPTY_SELECTION'
+      );
+    }
+
+    // Index raw normalized Stockfish lines to retain exact White-positive Stockfish evals for display
+    const rawByUci = new Map();
     if (Array.isArray(engineLines)) {
-      for (const line of engineLines) {
-        if (!line || !Array.isArray(line.pv) || line.pv.length === 0) continue;
-        const uci = String(line.pv[0]).trim().toLowerCase();
-        if (!legalMoves.some((m) => m.uci === uci)) continue;
-        if (!candidateMap.has(uci)) {
-          candidateMap.set(uci, {
-            uci,
-            line,
-            moverCP: scoreToMoverCP(line.score, parsed.turn),
-            depth: line.depth || 0,
-            score: line.score || { type: 'cp', value: 0 },
-          });
+      for (const l of engineLines) {
+        const uci = l && Array.isArray(l.pv) && l.pv[0] ? String(l.pv[0]).trim().toLowerCase() : null;
+        if (!uci || !legalSet.has(uci)) continue;
+        // Prefer matching exact selectedEngineDepth when multi-depth arrays were passed
+        const selDepth = res.meta && res.meta.selectedEngineDepth;
+        if (!rawByUci.has(uci) || (selDepth && Number(l.depth) === selDepth)) {
+          rawByUci.set(uci, l);
         }
       }
     }
 
-    // Fallback when engine lines are missing or incomplete: build from legal moves
-    if (candidateMap.size === 0) {
-      for (const lm of legalMoves.slice(0, 6)) {
-        candidateMap.set(lm.uci, {
-          uci: lm.uci,
-          line: { rank: candidateMap.size + 1, score: { type: 'cp', value: 0 }, pv: [lm.uci], depth: 0 },
-          moverCP: 0,
-          depth: 0,
-          score: { type: 'cp', value: 0 },
-        });
-      }
-    }
-
-    const candidates = Array.from(candidateMap.values()).sort((a, b) => b.moverCP - a.moverCP);
-    const bestCP = candidates[0].moverCP;
-
-    // 2) Enrich candidates with board features & style bias
-    for (const cand of candidates) {
-      cand.features = extractMoveFeatures(fen, cand.uci);
-      cand.styleBonus = computeStyleBonus(cand.features, style.id, skill.rating);
-      cand.cpLoss = Math.max(0, bestCP - cand.moverCP);
-      cand.adjustedScore = cand.moverCP + cand.styleBonus;
-    }
-
-    // 3) Check tactical oversight: if #1 move is a sharp tactical win (big gap over #2)
-    let pool = candidates;
-    let tacticalOversight = false;
-    if (candidates.length >= 2) {
-      const gap = candidates[0].moverCP - candidates[1].moverCP;
-      const isSharpTactic = gap >= 140 && (candidates[0].features.isCapture || candidates[0].features.isCheck || candidates[0].features.doubleAttackCount >= 2);
-      const oversightChance = Math.min(0.75, skill.tacticalBlindness * style.blindnessMult);
-      if (isSharpTactic && rng() < oversightChance) {
-        pool = candidates.slice(1);
-        tacticalOversight = true;
-      }
-    }
-
-    // 4) Blunder probability vs acceptable CP-loss pool
-    const maxLoss = Math.round(skill.maxAcceptableLoss * style.lossMult);
-    const blunderRoll = rng() < skill.blunderChance;
-    let filteredPool;
-    if (blunderRoll && pool.length > 1) {
-      // Simulate realistic inaccuracy/blunder: allow weaker Stockfish lines or legal non-trivial moves
-      const weaker = pool.filter((c) => c.cpLoss > 35 && c.cpLoss <= maxLoss * 2.2);
-      filteredPool = weaker.length > 0 ? weaker : pool;
-    } else {
-      const acceptable = pool.filter((c) => c.cpLoss <= maxLoss);
-      filteredPool = acceptable.length > 0 ? acceptable : [pool[0]];
-    }
-
-    const temp = Math.max(5, skill.temperature * style.tempMult);
-    const chosen = sampleSoftmax(filteredPool, temp, rng);
-
-    // Build re-ranked lines with chosen human move promoted to rank 1 (keeping true White-positive evals!)
-    const reorderedLines = [chosen.line];
-    for (const c of candidates) {
-      if (c.uci !== chosen.uci) reorderedLines.push(c.line);
-    }
-    const rankedLines = reorderedLines.map((l, idx) => ({ ...l, rank: idx + 1 }));
+    const uiLines = buildUiLinesFromCandidates(res.candidates, res.selectedMove, rawByUci, parsed.turn);
+    const san = res.san || (typeof chess.moveToSAN === 'function' ? chess.moveToSAN(fen, res.selectedMove) : res.selectedMove);
 
     return {
-      selectedMove: chosen.uci,
-      selectedLine: rankedLines[0],
-      lines: rankedLines,
+      selectedMove: res.selectedMove,
+      san,
+      pv: uiLines[0] ? uiLines[0].pv : [res.selectedMove],
+      provenance: res.provenance,
+      probability: res.probability,
+      selectedLine: uiLines[0],
+      lines: uiLines,
+      candidates: res.candidates,
+      posCtx: res.posCtx,
       meta: {
         mode: 'human',
-        skill: skill.id,
-        skillLabel: skill.label,
-        rating: skill.rating,
+        engineSource: 'human',
+        engineLabel: 'Human Mode',
+        underlyingEngineSource: (res.meta && res.meta.engineLineCount > 0) ? 'stockfish' : 'js_1ply',
+        modelVersion: paramCheck.version || 'phase2-cont-elo-v1',
+        calibratedModelActive: true,
+        fallbackActivated: false,
+        fallbackReason: null,
+        elo: res.elo,
+        rating: res.elo,
+        skillLabel: `Lichess ~${res.elo}`,
         style: style.id,
         styleLabel: style.label,
-        cpLoss: chosen.cpLoss,
-        wasBlunder: chosen.cpLoss >= 150,
-        tacticalOversight,
-        candidateCount: candidates.length,
+        cpLoss: Math.round(res.estCpLoss || 0),
+        estCpLoss: Math.round(res.estCpLoss || 0),
+        probability: res.probability,
+        modelRank: res.meta ? res.meta.modelRank : null,
+        sfRank: res.meta ? res.meta.sfRank : null,
+        inEngine: res.meta ? res.meta.inEngine : false,
+        provenance: res.provenance,
+        engineLineCount: res.meta ? res.meta.engineLineCount : 0,
+        fullTop5Returned: res.meta ? res.meta.fullTop5Returned : false,
+        engineCompleteness: res.meta ? res.meta.engineCompleteness : 0,
+        selectedEngineDepth: res.meta ? res.meta.selectedEngineDepth : 0,
+        recommendedSearch: res.meta ? res.meta.recommendedSearch : getRecommendedSearchConfig(res.elo),
+        regionConfidence: res.meta ? res.meta.regionConfidence : 'high',
+        slipRate: res.meta ? res.meta.slipRate : 0,
+        effTemp: res.meta ? res.meta.effTemp : 1,
       },
     };
   }
 
   ns.human = {
-    SKILL_PROFILES,
-    STYLE_PROFILES,
-    getSkillProfile,
+    MIN_ELO,
+    MAX_ELO,
+    DEFAULT_ELO,
+    STYLE_PROFILES: FALLBACK_STYLE_DEFS,
+    normalizeElo,
+    describeEloProfile,
+    getRecommendedSearchConfig,
     getStyleProfile,
-    extractMoveFeatures,
-    computeStyleBonus,
+    scoreToMoverCP,
+    scorePosition,
     selectHumanMove,
   };
-})(typeof window !== 'undefined' ? window : globalThis);
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = ns.human;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : this));

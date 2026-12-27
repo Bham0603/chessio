@@ -1296,6 +1296,8 @@
   display: none !important;
 }
 
+/* ── Settings Drawer: Continuous Elo Human Simulation ───────────────────────── */
+
 .ca-human-settings {
   padding-top: 8px;
   border-top: 1px solid var(--ca-border-subtle);
@@ -1320,7 +1322,114 @@
 .ca-human-badge {
   font-family: var(--ca-font-mono);
   font-size: 9.5px;
+  color: var(--ca-ui-accent);
+  padding: 1.5px 6px;
+  border-radius: 999px;
+  background: var(--ca-ui-accent-bg);
+  border: 1px solid var(--ca-ui-accent-border);
+  white-space: nowrap;
+}
+
+.ca-human-subblock {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ca-human-style-block {
+  padding-top: 6px;
+  border-top: 1px solid var(--ca-border-subtle);
+}
+
+.ca-human-subheader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ca-style-scope-note {
+  font-size: 9.5px;
   color: var(--ca-text-secondary);
+  opacity: 0.78;
+}
+
+.ca-slider-full {
+  width: 100%;
+  max-width: none !important;
+}
+
+.ca-elo-num-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ca-elo-num-input {
+  width: 58px;
+  padding: 2px 6px;
+  border-radius: var(--ca-radius-sm);
+  border: 1px solid var(--ca-border);
+  background: var(--ca-bg-elevated);
+  color: var(--ca-text-primary);
+  font-family: var(--ca-font-mono);
+  font-size: 11px;
+  text-align: right;
+  outline: none;
+}
+
+.ca-elo-num-input:focus {
+  border-color: var(--ca-ui-accent-border);
+}
+
+.ca-elo-num-input.ca-invalid {
+  border-color: var(--ca-accent-amber-border);
+  color: var(--ca-accent-amber);
+}
+
+.ca-elo-unit {
+  font-family: var(--ca-font-mono);
+  font-size: 9.5px;
+  color: var(--ca-text-secondary);
+}
+
+.ca-elo-ticks {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px;
+}
+
+.ca-elo-tick {
+  background: transparent;
+  border: none;
+  padding: 1px 4px;
+  border-radius: 3px;
+  font-family: var(--ca-font-mono);
+  font-size: 9px;
+  color: var(--ca-text-secondary);
+  opacity: 0.65;
+  cursor: pointer;
+}
+
+.ca-elo-tick:hover,
+.ca-elo-tick.ca-active {
+  opacity: 1;
+  color: var(--ca-ui-accent);
+  background: var(--ca-ui-accent-bg);
+}
+
+.ca-human-elo-help {
+  font-size: 9.5px;
+  line-height: 1.32;
+  color: var(--ca-text-secondary);
+  opacity: 0.85;
+}
+
+.ca-human-validation-msg {
+  font-size: 9.5px;
+  line-height: 1.3;
+  color: var(--ca-accent-amber);
 }
 
 .ca-setting-col {
@@ -1341,7 +1450,13 @@
   color: var(--ca-text-secondary);
 }
 
-.ca-elo-select:disabled {
+.ca-human-summary.ca-boundary-warn {
+  border-color: var(--ca-accent-amber-border);
+}
+
+.ca-elo-select:disabled,
+.ca-depth-select:disabled,
+.ca-pill:disabled {
   opacity: 0.48;
   cursor: not-allowed;
 }
@@ -2643,6 +2758,7 @@
 .chess-assistant.ca-workspace-history .ca-body,
 .chess-assistant.ca-workspace-history .ca-best-move-card,
 .chess-assistant.ca-workspace-history .ca-pv-lines,
+.chess-assistant.ca-workspace-history .ca-neural-panel,
 .chess-assistant.ca-workspace-history .ca-gameover-banner,
 .chess-assistant.ca-workspace-history .ca-suggest-panel,
 .chess-assistant.ca-workspace-history .ca-threat-panel,
@@ -2859,4 +2975,244 @@
 
 .chess-assistant[data-theme='frosted-light'] .ca-tl-grid {
   background: rgba(15, 23, 42, 0.04);
+}
+
+/* ============================================================================
+ * MILESTONE 11.3.4 — Chessio Neural Engine UI
+ * ============================================================================ */
+
+.ca-neural-settings {
+  padding-top: 8px;
+  border-top: 1px solid var(--ca-border-subtle);
+}
+
+.ca-neural-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  border-radius: var(--ca-radius-md);
+  background: var(--ca-bg-elevated);
+  border: 1px solid var(--ca-border-subtle);
+}
+
+.ca-neural-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.ca-neural-brand {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  color: var(--ca-ui-accent);
+}
+
+.ca-neural-meta-pill {
+  font-family: var(--ca-font-mono);
+  font-size: 9.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--ca-border-subtle);
+  color: var(--ca-text-secondary);
+}
+
+.chess-assistant[data-theme='frosted-light'] .ca-neural-meta-pill {
+  background: rgba(15, 23, 42, 0.05);
+}
+
+.ca-neural-status-line {
+  font-size: 10.5px;
+  color: var(--ca-text-secondary);
+}
+
+.ca-neural-error {
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--ca-accent-red);
+}
+
+.ca-neural-wdl-bar {
+  display: flex;
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--ca-border-subtle);
+}
+
+.ca-neural-wdl-seg {
+  height: 100%;
+  transition: width var(--ca-transition);
+}
+
+.ca-wdl-win {
+  background: rgba(241, 245, 249, 0.92);
+}
+
+.chess-assistant[data-theme='frosted-light'] .ca-wdl-win {
+  background: rgba(255, 255, 255, 0.96);
+}
+
+.ca-wdl-draw {
+  background: rgba(148, 163, 184, 0.65);
+}
+
+.ca-wdl-loss {
+  background: rgba(15, 23, 42, 0.88);
+}
+
+.chess-assistant[data-theme='frosted-light'] .ca-wdl-loss {
+  background: rgba(30, 41, 59, 0.88);
+}
+
+.chess-assistant[data-theme='frosted-light'] .ca-neural-wdl-bar {
+  border-color: rgba(15, 23, 42, 0.22);
+  background: rgba(15, 23, 42, 0.08);
+}
+
+.ca-neural-readout-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10px;
+  font-family: var(--ca-font-mono);
+  color: var(--ca-text-primary);
+  flex-wrap: wrap;
+}
+
+.ca-neural-sub {
+  color: var(--ca-text-secondary);
+  font-size: 9.5px;
+}
+
+.ca-neural-policy-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  padding-top: 3px;
+  border-top: 1px dashed var(--ca-border-subtle);
+}
+
+.ca-neural-policy-lbl {
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ca-text-secondary);
+  font-weight: 600;
+  margin-right: 2px;
+}
+
+.ca-neural-policy-chip {
+  font-family: var(--ca-font-mono);
+  font-size: 9.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  color: var(--ca-text-primary);
+}
+
+.chess-assistant[data-theme='frosted-light'] .ca-neural-policy-chip {
+  background: rgba(2, 132, 199, 0.1);
+  border-color: rgba(2, 132, 199, 0.25);
+}
+
+/* ============================================================================
+ * MILESTONE 11.3.5 — Provenance Badges, Dual-Source Graph & Library Attribution
+ * ============================================================================ */
+
+.ca-graph-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ca-eval-graph-legend {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 9.5px;
+  font-family: var(--ca-font-mono);
+  color: var(--ca-text-secondary);
+  padding: 2px 4px 0;
+}
+
+.ca-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ca-legend-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.ca-swatch-sf {
+  background: #cbd5e1;
+}
+
+.ca-swatch-neural {
+  background: #c084fc;
+}
+
+.ca-swatch-legacy {
+  background: #94a3b8;
+  border: 1px dashed rgba(255, 255, 255, 0.45);
+}
+
+.ca-src-pill {
+  font-family: var(--ca-font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--ca-border-subtle);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--ca-text-secondary);
+}
+
+.ca-src-pill.ca-src-neural {
+  border-color: rgba(192, 132, 252, 0.4);
+  background: rgba(192, 132, 252, 0.12);
+  color: #e9d5ff;
+}
+
+.chess-assistant[data-theme='frosted-light'] .ca-src-pill.ca-src-neural {
+  color: #6b21a8;
+  background: rgba(168, 85, 247, 0.12);
+  border-color: rgba(147, 51, 234, 0.35);
+}
+
+.ca-src-pill.ca-src-sf {
+  border-color: rgba(148, 163, 184, 0.35);
+  background: rgba(148, 163, 184, 0.12);
+}
+
+.ca-src-pill.ca-src-unknown {
+  border-style: dashed;
+}
+
+.ca-lib-source-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.ca-mini-action:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }

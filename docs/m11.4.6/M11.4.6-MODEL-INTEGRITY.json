@@ -1,0 +1,166 @@
+{
+  "milestone": "M11.4.6",
+  "title": "Chessio V2.0 Neural V2-C Model & Frozen Artifact Integrity Manifest",
+  "repository": "C:\\Users\\bham0\\Downloads\\chessio-v1.0",
+  "gitState": {
+    "branch": "dev",
+    "devHead": "cb546a4664b3dcff70191b253f0f6c17a12518ca",
+    "mainHeadUntouched": "5ea4c54073c0567e26030e0d718e85e79651a3f8"
+  },
+  "primaryProductionModel": {
+    "key": "v2c",
+    "engineSource": "chessio-neural-v2c",
+    "file": "engine/neural-v2/v2_c_l384_h64x64_eval_wdl_policy.chn2.bin",
+    "sourceBenchmarkFile": "C:\\Users\\bham0\\Downloads\\chessio-strength-bench\\M11.4.5\\models\\v2_c_l384_h64x64_eval_wdl_policy.chn2.bin",
+    "format": "CHN2",
+    "formatVersion": 2,
+    "modelVersion": "CHN2-v2-L384-H64x64-G26-P48-i8",
+    "sizeBytes": 8007280,
+    "sha256": "de7511145bad0deb1e3e9d09e64265739b7073e46fdab6a456b22bf38b7aed2a",
+    "benchmarkSha256Match": true,
+    "dimensions": {
+      "l1": 384,
+      "h1": 64,
+      "h2": 64,
+      "globalDim": 26,
+      "policyDim": 48,
+      "denseBits": 8
+    },
+    "heads": {
+      "eval": true,
+      "wdl": true,
+      "policy": true
+    }
+  },
+  "liveSearchConfiguration": {
+    "frozenSearchEngine": "v2c",
+    "policyOrdering": false,
+    "policyOrderingRejectionCode": "POLICY_ORDERING_FORBIDDEN",
+    "maxTimeMs": 50,
+    "maxDepth": 12,
+    "quiescenceDepth": 2,
+    "maxPly": 64,
+    "nodeLimit": 250000,
+    "multiPV": 1,
+    "ttSize": 65536,
+    "useTT": true,
+    "useAlphaBeta": true,
+    "useMoveOrdering": true,
+    "clearTT": false,
+    "exactRootAllMoves": false,
+    "useCheckExtensions": true,
+    "quietChecksInQ": 1,
+    "maxCheckExtensions": 2,
+    "staticRootPolicyHints": {
+      "enabled": true,
+      "computedOncePostSearchAtRoot": true,
+      "affectsLiveMoveOrdering": false
+    }
+  },
+  "frozenV2Modules": [
+    {
+      "productionPath": "engine/neural-v2/chessio-nnue-v2.js",
+      "benchmarkSourcePath": "C:\\Users\\bham0\\Downloads\\chessio-strength-bench\\M11.4.5\\scripts\\vendor\\chessio-nnue-v2.js",
+      "sizeBytes": 25620,
+      "sha256": "c6138f8cfcdf413f3dba42f84662663aec10d83d7efe23d2cea9de386753a663",
+      "exactByteMatch": true
+    },
+    {
+      "productionPath": "engine/neural-v2/search-utils.js",
+      "benchmarkSourcePath": "C:\\Users\\bham0\\Downloads\\chessio-strength-bench\\engines\\neural-v2-search\\search-utils.js",
+      "sizeBytes": 4746,
+      "sha256": "28bc26bf45653d94649eb43e506a5d955b059bf047f1a7b1ecfff9a6b52cc9cc",
+      "exactByteMatch": true
+    },
+    {
+      "productionPath": "engine/neural-v2/transposition-table.js",
+      "benchmarkSourcePath": "C:\\Users\\bham0\\Downloads\\chessio-strength-bench\\engines\\neural-v2-search\\transposition-table.js",
+      "sizeBytes": 10657,
+      "sha256": "20a546080b7fd70a7335b0f87482a354c6a3775bf2d43338c988070101d93f2b",
+      "exactByteMatch": true
+    },
+    {
+      "productionPath": "engine/neural-v2/move-ordering.js",
+      "benchmarkSourcePath": "C:\\Users\\bham0\\Downloads\\chessio-strength-bench\\engines\\neural-v2-search\\move-ordering.js",
+      "sizeBytes": 7005,
+      "sha256": "453450bd882ecf84ae0c7825a458a61b70a8e671d3120e88139db551369abee8",
+      "exactByteMatch": true
+    },
+    {
+      "productionPath": "engine/neural-v2/search-time-manager.js",
+      "benchmarkSourcePath": "C:\\Users\\bham0\\Downloads\\chessio-strength-bench\\engines\\neural-v2-search\\search-time-manager.js",
+      "sizeBytes": 5530,
+      "sha256": "49c43d1666bf6df0f2c152354405ccbaf71915f7626e0b55734094066c563910",
+      "exactByteMatch": true
+    },
+    {
+      "productionPath": "engine/neural-v2/neural-search-v2.js",
+      "benchmarkSourcePath": "C:\\Users\\bham0\\Downloads\\chessio-strength-bench\\engines\\neural-v2-search\\neural-search-v2.js",
+      "sizeBytes": 32613,
+      "sha256": "d4518648cbae05a62aac8202a37deb3eb2d11b0f2c4d5d0218837251cfe3f99b",
+      "exactByteMatch": true
+    },
+    {
+      "productionPath": "engine/neural-v2/neural-worker-v2.js",
+      "role": "Dedicated Chrome Extension MV3 Web Worker wrapper",
+      "sizeBytes": 20160,
+      "sha256": "bb5ccb858b35ed03cba9522f39ca931958fce0bd0eb087446c57c50b334b344b",
+      "newFile": true
+    }
+  ],
+  "preservedRollbackV1Artifacts": [
+    {
+      "path": "engine/neural/chessio_nnue_256_qat_i8.bin",
+      "sizeBytes": 5303244,
+      "sha256": "81c051674b444388db089171e69f8493bca0e793f8758e9c701fd65e6ef9c8f9",
+      "modelVersion": "CHNN-v1-L256-H32x32-i8"
+    },
+    {
+      "path": "engine/neural/chess-rules-compat.js",
+      "sizeBytes": 27124,
+      "sha256": "298b91811ab101ccdc11edec5407b1543af694216e4de62186ffc063824cd51f"
+    },
+    {
+      "path": "engine/neural/neural-inference.js",
+      "sizeBytes": 22392,
+      "sha256": "615629906dea5910cb37b0685e263525fb3c3b9f7f5088468647fd28264f6e51"
+    },
+    {
+      "path": "engine/neural/quiescence-search.js",
+      "sizeBytes": 20857,
+      "sha256": "bfeb7f9c504de13760a60e52515cd9132b2168a6c4921da89287e614dfe04ab2"
+    },
+    {
+      "path": "engine/neural/neural-worker.js",
+      "sizeBytes": 10877,
+      "sha256": "93036103f2e298839844d450acd196db96e1ad75c4d24db24c3edf54d4526b3e"
+    }
+  ],
+  "preservedStockfishEngineArtifacts": [
+    {
+      "path": "engine/stockfish-18-lite-single.js",
+      "sizeBytes": 20680,
+      "sha256": "2c02445abf3a13af1c5cb5a2be80ef0d62c3b3e1903823a10b7d6ddb87a94a15"
+    },
+    {
+      "path": "engine/stockfish-18-lite-single.wasm",
+      "sizeBytes": 7295411,
+      "sha256": "a8fbc05ec6920b56d7485826dcb02c5ffd2826bcbf751cf973046f237a9096f1"
+    }
+  ],
+  "parityAndRuntimeVerification": {
+    "nodeParity2513": {
+      "positions": 2513,
+      "maxEvalCpDiff": 0,
+      "maxRawZDiff": 4.44e-16,
+      "maxWdlLogitDiff": 4.44e-16
+    },
+    "chrome159Parity2513": {
+      "positions": 2513,
+      "elapsedMs": 243.9,
+      "maxEvalCpDiff": 0,
+      "maxRawZDiff": 4.440892098500626e-16,
+      "maxWdlLogitDiff": 4.440892098500626e-16
+    }
+  }
+}

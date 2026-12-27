@@ -1222,6 +1222,10 @@
         multiPV: retryReq.multiPV,
         hashMB: retryReq.hashMB,
         movetimeMs: typeof retryReq.movetimeMs === 'number' ? retryReq.movetimeMs : null,
+        completeFirst: Boolean(retryReq.completeFirst),
+        expectedMultiPV: typeof retryReq.expectedMultiPV === 'number' ? retryReq.expectedMultiPV : null,
+        rescueDepth: typeof retryReq.rescueDepth === 'number' ? retryReq.rescueDepth : null,
+        rescueMovetimeMs: typeof retryReq.rescueMovetimeMs === 'number' ? retryReq.rescueMovetimeMs : null,
         requestId: activeRequestId,
       });
       if (retryMsg && typeof retryMsg.catch === 'function') retryMsg.catch(() => {});
@@ -1233,6 +1237,9 @@
   let lastLines = null;
   let lastRawLines = null;
   let lastAnalyzedFEN = null;
+  let lastNeuralResult = null;
+  let lastNeuralFen = null;
+  let neuralAnalyzeToken = 0;
   let currentThreatReport = null;
   let currentSuggestions = null;
   let selectedSuggestionIdx = 0;
@@ -1250,6 +1257,10 @@
   let puzzleCustomPendingReqId = null;
   let puzzlePendingCandidateMove = null;
   let evalCacheInstance = null;
+  let neuralCacheInstance = null;
+  let neuralHistoryInstance = null;
+  let neuralPositionResults = new Map();
+  let legacySnapshotCache = null; // read-only unattributed legacy snapshots from reopened v1 records
   let gameSource = 'live'; // 'live' | 'pgn' | 'fen'
   let gameStartFen = null;
   let gameHeaders = {};
@@ -1261,6 +1272,7 @@
   let analysisIoOpen = false;
   let analysisDeepPending = false;
   let gameScanActive = false;
+  let gameScanSource = 'stockfish';
   let gameScanQueue = [];
   let gameScanReqId = null;
   // Milestone 10: Move Reader & Game Library state
@@ -1346,6 +1358,9 @@
         gameScanActive = false;
         gameScanQueue = [];
         analysisDeepPending = false;
+        legacySnapshotCache = null;
+        neuralPositionResults.clear();
+        if (neuralHistoryInstance) neuralHistoryInstance.clear();
         resetCoachTransientState();
       }
       gameStartFen = res.startFen;
@@ -1522,6 +1537,8 @@
       lastLines = null;
       lastRawLines = null;
       lastAnalyzedFEN = null;
+      lastNeuralResult = null;
+      lastNeuralFen = null;
       currentThreatReport = null;
       currentSuggestions = null;
       selectedSuggestionIdx = 0;
@@ -1558,10 +1575,31 @@
     const isReviewContext = isDetached || settings.advancedAnalysis || gameSource !== 'live' || !!completion.ended;
     const playerColor = detectPlayerColor();
     const boardOrientation = resolveBoardOrientation();
-    const isHumanMode = !opts.deep && (settings.engineMode || 'engine') === 'human' && !!humanApi();
+    const curMode = opts.deep ? 'engine' : normalizeEngineMode(settings.engineMode);
+    if (curMode === 'neural' && neuralApi()) {
+      analyzeNeuralPosition(fen, settings, {
+        forceRun,
+        isReviewContext,
+        playerColor,
+        boardOrientation,
+        fromScan: !!opts.fromScan,
+      });
+      return;
+    }
+    const isHumanMode = !opts.deep && curMode === 'human' && !!humanApi();
     const hApi = humanApi();
-    const skillProfile = isHumanMode ? hApi.getSkillProfile(settings.humanSkill, settings.humanCustomRating) : null;
+    const humanElo = isHumanMode ? hApi.normalizeElo(settings.humanElo) : 1200;
+    const eloProfile = isHumanMode && typeof hApi.describeEloProfile === 'function'
+      ? hApi.describeEloProfile(humanElo)
+      : null;
+    const recSearch = isHumanMode && typeof hApi.getRecommendedSearchConfig === 'function'
+      ? hApi.getRecommendedSearchConfig(humanElo, { latencyProfile: 'fast_complete' })
+      : null;
     const styleProfile = isHumanMode ? hApi.getStyleProfile(settings.humanStyle) : null;
+    const chess = chessApi();
+    const parsedForCount = chess ? chess.parseFEN(fen) : null;
+    const legalMovesCount = parsedForCount ? chess.generateLegalMoves(parsedForCount).length : 5;
+    const expectedMultiPV = isHumanMode ? Math.min(5, Math.max(1, legalMovesCount)) : null;
     const baseMultiPV = settings.multiPV || 3;
     const multiPV = isHumanMode
       ? Math.max(5, baseMultiPV)
@@ -1569,13 +1607,19 @@
     const hashMB = settings.hashMB || 16;
     const autoAnalysis = settings.autoAnalysis !== false;
     const deepDepth = Math.max(settings.analysisDeepDepth || 22, analysisDepth);
+    const humanDepthCap = recSearch ? recSearch.depthCap : (eloProfile ? eloProfile.depthCap : 14);
     const effectiveDepth = opts.deep
       ? deepDepth
-      : (isHumanMode ? Math.min(analysisDepth, skillProfile.depthCap) : analysisDepth);
+      : (isHumanMode ? Math.min(analysisDepth, humanDepthCap) : analysisDepth);
     const effectiveElo = (isHumanMode || opts.deep) ? 3600 : engineElo;
-    const movetimeMs = opts.deep ? Math.min(18000, 4000 + Math.max(0, deepDepth - 18) * 2000) : null;
+    const movetimeMs = opts.deep
+      ? Math.min(18000, 4000 + Math.max(0, deepDepth - 18) * 2000)
+      : (isHumanMode && recSearch ? recSearch.movetimeMs : null);
+    const completeFirst = Boolean(isHumanMode && (!recSearch || recSearch.completeFirst !== false));
+    const rescueDepth = isHumanMode && recSearch ? recSearch.rescueDepth : null;
+    const rescueMovetimeMs = isHumanMode && recSearch ? recSearch.rescueMovetimeMs : null;
     const eloLabel = effectiveElo >= 3600 ? 'Max' : String(effectiveElo);
-    const modeLabel = isHumanMode ? `Human (${skillProfile.label} · ${styleProfile.label})` : `${eloLabel}`;
+    const modeLabel = isHumanMode ? `Human (Lichess ~${humanElo} · ${styleProfile.label})` : `${eloLabel}`;
 
     const bestLabelEl = ui.shadowRoot ? ui.shadowRoot.getElementById('ca-best-label') : null;
     if (bestLabelEl) {
@@ -1667,7 +1711,14 @@
     const cache = getEvalCache();
     if (cache && !opts.deep && !opts.forceFresh) {
       const hit = cache.lookupBestAvailable(fen, { elo: effectiveElo, multiPV, minDepth: effectiveDepth });
-      if (hit && hit.result) {
+      const hitCompleteForHuman = !isHumanMode || (
+        hit &&
+        hit.result &&
+        Array.isArray(hit.result.lines) &&
+        hit.result.lines.length >= expectedMultiPV &&
+        hit.result.isCompleteMultiPV !== false
+      );
+      if (hit && hit.result && hitCompleteForHuman) {
         clearTimeout(analysisWatchdog);
         analysisDeepPending = false;
         lastAnalyzeRequest = null;
@@ -1684,7 +1735,7 @@
       opts.deep
         ? `Deep analyzing D${effectiveDepth} · MPV ${multiPV}…`
         : isHumanMode
-          ? `Human thinking · ${skillProfile.label} (~${skillProfile.rating}) · ${styleProfile.label}`
+          ? `Human thinking · Lichess ~${humanElo} · ${styleProfile.label}`
           : `Analyzing D${effectiveDepth} · MPV ${multiPV} · ${eloLabel}`,
       'active'
     );
@@ -1705,6 +1756,10 @@
       multiPV,
       hashMB,
       movetimeMs,
+      completeFirst,
+      expectedMultiPV,
+      rescueDepth,
+      rescueMovetimeMs,
       deep: !!opts.deep,
     };
     chrome.runtime.sendMessage({
@@ -1715,6 +1770,10 @@
       multiPV,
       hashMB,
       movetimeMs,
+      completeFirst,
+      expectedMultiPV,
+      rescueDepth,
+      rescueMovetimeMs,
       requestId: reqId,
     });
     armWatchdog(fen);
@@ -1727,12 +1786,21 @@
     gameScanQueue = [];
     gameScanReqId = null;
     activeRequestId++;
-    chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
+    neuralAnalyzeToken++;
+    const curMode = normalizeEngineMode(getSettings().engineMode);
+    if (curMode === 'neural' && neuralApi()) {
+      neuralApi().stop();
+    } else {
+      chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
+    }
     const ui = window.__chessAssistantUI;
     if (ui) {
       ui.setStatus('Stopped by user', 'idle');
-      updateEngineCenterState('stopped');
-      if (ui.shadowRoot) refreshAnalysisPanel(ui.shadowRoot);
+      updateEngineCenterState('stopped', curMode === 'neural' ? 'Neural' : null);
+      if (ui.shadowRoot) {
+        renderNeuralPanel(ui.shadowRoot, lastNeuralResult);
+        refreshAnalysisPanel(ui.shadowRoot);
+      }
     }
   }
 
@@ -1865,6 +1933,14 @@
     return (window.__chessio && window.__chessio.human) || null;
   }
 
+  function neuralApi() {
+    return (window.__chessio && window.__chessio.neural) || null;
+  }
+
+  function normalizeEngineMode(mode) {
+    return (mode === 'human' || mode === 'neural') ? mode : 'engine';
+  }
+
   function threatsApi() {
     return (window.__chessio && window.__chessio.threats) || null;
   }
@@ -1902,6 +1978,78 @@
       evalCacheInstance = analysisApi().createEvalCache(128);
     }
     return evalCacheInstance;
+  }
+
+  function getNeuralCache() {
+    if (!neuralCacheInstance && analysisApi() && typeof analysisApi().createNeuralEvalCache === 'function') {
+      neuralCacheInstance = analysisApi().createNeuralEvalCache({ maxEntries: 128, ttlMs: 30 * 60 * 1000 });
+    }
+    return neuralCacheInstance;
+  }
+
+  function getNeuralHistory() {
+    if (!neuralHistoryInstance && analysisApi() && typeof analysisApi().createNeuralHistory === 'function') {
+      neuralHistoryInstance = analysisApi().createNeuralHistory(200);
+    }
+    return neuralHistoryInstance;
+  }
+
+  function getActiveNeuralFilter(settings = getSettings()) {
+    const nApi = neuralApi();
+    const modelKey = (nApi && typeof nApi.normalizeModelKey === 'function'
+      ? nApi.normalizeModelKey(settings?.neuralModelVersion)
+      : (settings?.neuralModelVersion === 'v1' ? 'v1' : 'v2c')) || 'v2c';
+    const spec = nApi && typeof nApi.getModelSpec === 'function' ? nApi.getModelSpec(modelKey) : null;
+    const meta = nApi ? nApi.getModelMetadata() : null;
+    const metaMatches = meta && meta.modelKey === modelKey;
+    const d = spec?.defaults || {};
+    if (modelKey === 'v2c') {
+      return {
+        modelKey: 'v2c',
+        engineSource: 'chessio-neural-v2c',
+        modelHash: (metaMatches && meta.modelHash) || spec?.modelHash || 'de7511145bad0deb1e3e9d09e64265739b7073e46fdab6a456b22bf38b7aed2a',
+        modelVersion: (metaMatches && meta.modelVersion) || spec?.modelVersion || 'CHN2-v2-L384-H64x64-G26-P48-i8',
+        searchDepth: d.maxDepth || 12,
+        maxTimeMs: d.maxTimeMs || 50,
+        quiescenceDepth: d.quiescenceDepth ?? 2,
+        multiPV: settings?.multiPV || 3,
+        nodeLimit: d.nodeLimit || 250000,
+        policyOrdering: false,
+        exactRootRanking: true,
+        useAlphaBeta: true,
+      };
+    }
+    return {
+      modelKey: 'v1',
+      engineSource: 'chessio-neural-v1',
+      modelHash: (metaMatches && meta.modelHash) || spec?.modelHash || (nApi && nApi.APPROVED_MODEL_HASH) || '81c051674b444388db089171e69f8493bca0e793f8758e9c701fd65e6ef9c8f9',
+      modelVersion: (metaMatches && meta.modelVersion) || spec?.modelVersion || (nApi && nApi.APPROVED_MODEL_VERSION) || 'CHNN-v1-L256-H32x32-i8',
+      searchDepth: 1,
+      maxTimeMs: 0,
+      quiescenceDepth: 2,
+      multiPV: settings?.multiPV || 3,
+      nodeLimit: 25000,
+      policyOrdering: false,
+      exactRootRanking: true,
+      useAlphaBeta: true,
+    };
+  }
+
+  function lookupActiveNeuralForFen(fen, settings = getSettings()) {
+    if (!fen) return null;
+    const f = getActiveNeuralFilter(settings);
+    if (
+      lastNeuralResult &&
+      lastNeuralFen &&
+      fenPositionKey(lastNeuralFen) === fenPositionKey(fen) &&
+      (!lastNeuralResult.modelHash || lastNeuralResult.modelHash === f.modelHash)
+    ) {
+      return lastNeuralResult;
+    }
+    const nCache = getNeuralCache();
+    if (!nCache) return null;
+    const hit = nCache.getByFenAny(fen, { modelHash: f.modelHash, engineSource: f.engineSource });
+    return hit && hit.result ? hit.result : null;
   }
 
   function getCoachCache() {
@@ -1947,8 +2095,7 @@
       autoAnalysis: true,
       myMovesOnly: true,
       engineMode: 'engine',
-      humanSkill: 'intermediate',
-      humanCustomRating: 1200,
+      humanElo: 1200,
       humanStyle: 'balanced',
       suggestionMode: false,
       showExplanations: true,
@@ -1966,6 +2113,7 @@
       analysisDeepDepth: 22,
       analysisShowGraph: true,
       analysisShowInsights: true,
+      analysisGraphSource: 'active',
       aiCoachEnabled: true,
       learningLevel: 'intermediate',
       coachModeEnabled: false,
@@ -2695,6 +2843,10 @@
     statusBar.appendChild(statusDot);
     statusBar.appendChild(statusText);
 
+    const neuralPanel = document.createElement('div');
+    neuralPanel.className = 'ca-neural-panel ca-hidden';
+    neuralPanel.id = 'ca-neural-panel';
+
     const suggestPanel = document.createElement('div');
     suggestPanel.className = 'ca-suggest-panel ca-hidden';
     suggestPanel.id = 'ca-suggest-panel';
@@ -2726,6 +2878,7 @@
     footer.appendChild(gameOverBanner);
     footer.appendChild(bestCard);
     footer.appendChild(pvLinesEl);
+    footer.appendChild(neuralPanel);
     footer.appendChild(suggestPanel);
     footer.appendChild(threatPanel);
     footer.appendChild(analysisPanel);
@@ -2794,6 +2947,9 @@
 
     // ── Wire up event listeners ───────────────────────────────────────────
     setupUIEventListeners(shadowRoot, container);
+    if (normalizeEngineMode(initialSettings.engineMode) === 'neural' && neuralApi()) {
+      neuralApi().init({ modelVersion: initialSettings.neuralModelVersion || 'v2c' }).catch(() => {});
+    }
     if (initialSettings.blindMode) refreshBlindModeView(shadowRoot);
     if (initialSettings.puzzleMode) startOrRefreshPuzzleMode(shadowRoot, false);
     if (initialSettings.advancedAnalysis && !initialSettings.puzzleMode) refreshAnalysisPanel(shadowRoot);
@@ -3341,6 +3497,608 @@
   }
 
   // ===========================================================================
+  // MILESTONE 11.3.4 — Chessio Neural Engine UI & Isolated Pipeline
+  // ===========================================================================
+
+  function syncNeuralDrawerSummary(shadowRoot) {
+    if (!shadowRoot) return;
+    const nApi = neuralApi();
+    const settings = getSettings();
+    const modelKey = settings.neuralModelVersion === 'v1' ? 'v1' : 'v2c';
+    const spec = nApi && typeof nApi.getModelSpec === 'function' ? nApi.getModelSpec(modelKey) : null;
+    shadowRoot.querySelectorAll('[data-setting-neural-model]').forEach((el) => {
+      el.classList.toggle('ca-active', el.dataset.settingNeuralModel === modelKey);
+    });
+    const badgeEl = shadowRoot.getElementById('ca-neural-model-badge');
+    const summaryEl = shadowRoot.getElementById('ca-neural-summary');
+    if (!nApi) {
+      if (badgeEl) badgeEl.textContent = 'Unavailable';
+      if (summaryEl) summaryEl.textContent = 'Neural engine service script not loaded.';
+      return;
+    }
+    const st = nApi.getStatus();
+    if (badgeEl) {
+      badgeEl.textContent = modelKey === 'v2c' ? 'V2-C · CHN2 L384' : 'V1 · CHNN L256 (Rollback)';
+    }
+    if (summaryEl) {
+      if (st.status === 'error' && st.lastError) {
+        summaryEl.textContent = `Neural error: ${st.lastError}`;
+      } else if (st.ready && st.modelMetadata && st.modelMetadata.modelKey === modelKey) {
+        const meta = st.modelMetadata;
+        const shortHash = meta.modelHash
+          ? `${meta.modelHash.slice(0, 8)}…${meta.modelHash.slice(-6)}`
+          : 'verified';
+        const mb = meta.fileSizeBytes ? `${(meta.fileSizeBytes / (1024 * 1024)).toFixed(1)} MB` : '';
+        if (modelKey === 'v2c') {
+          summaryEl.textContent = `Active: ${meta.modelVersion} (${mb}, sha256: ${shortHash}). Live search: 50ms ID+AB · TT 64K · Q2 · CheckExt · PolicyOrdering OFF. Policy hints & WDL shown as static model outputs.`;
+        } else {
+          summaryEl.textContent = `Rollback active: ${meta.modelVersion} (${mb}, sha256: ${shortHash}). Fixed D1+Q2 baseline search, isolated cache, offline & independent of Stockfish.`;
+        }
+      } else if (st.status === 'initializing') {
+        summaryEl.textContent = `Loading local ${spec ? spec.modelVersion : modelKey.toUpperCase()} quantized weights in background offscreen worker…`;
+      } else {
+        summaryEl.textContent = modelKey === 'v2c'
+          ? 'Independent offline CHN2 V2-C (L384, H64x64) + 50ms iterative-deepening search (PolicyOrdering OFF). Weights load lazily only when Neural Mode is active.'
+          : 'V1 Rollback: CHNN-v1 (L256, H32x32) fixed D1+Q2 baseline. Switch anytime without losing preferences or caches.';
+      }
+    }
+  }
+
+  function renderNeuralPanel(shadowRoot, stateOrResult) {
+    if (!shadowRoot) return;
+    const panel = shadowRoot.getElementById('ca-neural-panel');
+    if (!panel) return;
+
+    const settings = getSettings();
+    const curMode = normalizeEngineMode(settings.engineMode);
+    if (curMode !== 'neural' || settings.puzzleMode) {
+      panel.classList.add('ca-hidden');
+      panel.textContent = '';
+      return;
+    }
+
+    panel.classList.remove('ca-hidden');
+    panel.textContent = '';
+
+    const nApi = neuralApi();
+    const filter = getActiveNeuralFilter(settings);
+    const st = nApi ? nApi.getStatus() : null;
+    const res = stateOrResult || lastNeuralResult || null;
+    const activeModelKey = (res && res.modelKey) || filter.modelKey || 'v2c';
+    const isV2C = activeModelKey === 'v2c';
+
+    const head = document.createElement('div');
+    head.className = 'ca-neural-head';
+
+    const brand = document.createElement('span');
+    brand.className = 'ca-neural-brand';
+    brand.textContent = isV2C ? 'Chessio Neural V2-C' : 'Chessio Neural V1';
+
+    const verPill = document.createElement('span');
+    verPill.className = 'ca-neural-meta-pill';
+    verPill.id = 'ca-neural-version';
+    verPill.textContent = (res && res.modelVersion) || filter.modelVersion || (st && st.modelVersion) || 'CHN2-v2-L384-H64x64-G26-P48-i8';
+
+    const depthPill = document.createElement('span');
+    depthPill.className = 'ca-neural-meta-pill';
+    depthPill.id = 'ca-neural-depth';
+    if (res && res.terminal) {
+      depthPill.textContent = res.terminalReason === 'checkmate' ? 'MATE' : 'DRAW';
+    } else if (res && res.depthLabel) {
+      depthPill.textContent = res.depthLabel;
+    } else {
+      depthPill.textContent = isV2C ? '50ms·Q2' : 'D1+Q2';
+    }
+
+    head.appendChild(brand);
+    head.appendChild(verPill);
+    head.appendChild(depthPill);
+    if (isV2C) {
+      const cfgPill = document.createElement('span');
+      cfgPill.className = 'ca-neural-meta-pill';
+      cfgPill.id = 'ca-neural-config-pill';
+      cfgPill.textContent = '50ms · PO:OFF';
+      cfgPill.title = 'Validated V2-C search (maxTimeMs=50, TT 64K, CheckExt, Policy Ordering OFF)';
+      head.appendChild(cfgPill);
+    }
+    panel.appendChild(head);
+
+    if (res && res.error) {
+      const errBox = document.createElement('div');
+      errBox.className = 'ca-neural-error';
+      errBox.id = 'ca-neural-error-msg';
+      errBox.textContent = `${res.error}${res.code ? ` (${res.code})` : ''}`;
+
+      const retryRow = document.createElement('div');
+      retryRow.className = 'ca-training-actions';
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'ca-mini-action ca-active';
+      retryBtn.id = 'ca-neural-retry-btn';
+      retryBtn.dataset.neuralAction = 'retry';
+      retryBtn.textContent = 'Retry Neural';
+      retryRow.appendChild(retryBtn);
+
+      panel.appendChild(errBox);
+      panel.appendChild(retryRow);
+      return;
+    }
+
+    if (!res || res.loading || res.analyzing) {
+      const info = document.createElement('div');
+      info.className = 'ca-neural-status-line';
+      info.id = 'ca-neural-status-line';
+      info.textContent = (res && res.loading)
+        ? `Initializing offline ${isV2C ? 'CHN2 V2-C' : 'CHNN V1'} weights & verifying SHA-256…`
+        : ((res && res.analyzing)
+            ? `Evaluating with ${isV2C ? 'V2-C search (50ms · PO:OFF)' : 'V1 D1+Q2 search'}…`
+            : 'Ready — click Analyze (▶) or make a move.');
+      panel.appendChild(info);
+      return;
+    }
+
+    const wPct = res.wdlWhitePct || { win: 0, draw: 100, loss: 0 };
+    const wdlBar = document.createElement('div');
+    wdlBar.className = 'ca-neural-wdl-bar';
+    wdlBar.title = `Model WDL estimate (not engine verdict) — White W ${wPct.win.toFixed(1)}% · D ${wPct.draw.toFixed(1)}% · L ${wPct.loss.toFixed(1)}%`;
+
+    const segW = document.createElement('div');
+    segW.className = 'ca-neural-wdl-seg ca-wdl-win';
+    segW.style.width = `${Math.max(0, Math.min(100, wPct.win))}%`;
+    const segD = document.createElement('div');
+    segD.className = 'ca-neural-wdl-seg ca-wdl-draw';
+    segD.style.width = `${Math.max(0, Math.min(100, wPct.draw))}%`;
+    const segL = document.createElement('div');
+    segL.className = 'ca-neural-wdl-seg ca-wdl-loss';
+    segL.style.width = `${Math.max(0, Math.min(100, wPct.loss))}%`;
+    wdlBar.appendChild(segW);
+    wdlBar.appendChild(segD);
+    wdlBar.appendChild(segL);
+    panel.appendChild(wdlBar);
+
+    const wdlTextRow = document.createElement('div');
+    wdlTextRow.className = 'ca-neural-readout-row';
+    wdlTextRow.id = 'ca-neural-wdl-readout';
+
+    const whiteWdlSpan = document.createElement('span');
+    whiteWdlSpan.textContent = `White W ${wPct.win.toFixed(0)}% · D ${wPct.draw.toFixed(0)}% · L ${wPct.loss.toFixed(0)}%`;
+
+    const stmWinPct = Math.round((res.winProbStm ?? 0.5) * 100);
+    const stmTurnLbl = res.sideToMove === 'black' ? 'Black' : 'White';
+    const stmSpan = document.createElement('span');
+    stmSpan.textContent = `STM (${stmTurnLbl}) Win ${stmWinPct}%`;
+
+    wdlTextRow.appendChild(whiteWdlSpan);
+    wdlTextRow.appendChild(stmSpan);
+    panel.appendChild(wdlTextRow);
+
+    const cpRow = document.createElement('div');
+    cpRow.className = 'ca-neural-readout-row ca-neural-sub';
+    cpRow.id = 'ca-neural-eval-meta';
+
+    const whiteCpText = res.whiteScore && res.whiteScore.type === 'mate'
+      ? (res.whiteScore.value === 0 ? '#' : `M${res.whiteScore.value}`)
+      : `${res.evaluationWhiteCp >= 0 ? '+' : ''}${(res.evaluationWhiteCp / 100).toFixed(2)}`;
+    const stmCpText = `${res.evaluationStmCp >= 0 ? '+' : ''}${(res.evaluationStmCp / 100).toFixed(2)}`;
+
+    const evalSpan = document.createElement('span');
+    evalSpan.textContent = `Eval: White ${whiteCpText} · STM ${stmCpText}`;
+
+    const statsSpan = document.createElement('span');
+    const npsTxt = res.nps ? ` · ${Math.round(res.nps / 1000)}kn/s` : '';
+    statsSpan.textContent = `${res.nodes || 0} nodes · ${Math.round(res.elapsedMs || 0)}ms${npsTxt}`;
+
+    cpRow.appendChild(evalSpan);
+    cpRow.appendChild(statsSpan);
+    panel.appendChild(cpRow);
+
+    if (Array.isArray(res.policyHints) && res.policyHints.length > 0 && !res.terminal) {
+      const polRow = document.createElement('div');
+      polRow.className = 'ca-neural-policy-row';
+      polRow.id = 'ca-neural-policy-hints';
+      polRow.title = 'Static root legal-move policy head hints (display only; live search move ordering uses PolicyOrdering OFF)';
+
+      const lbl = document.createElement('span');
+      lbl.className = 'ca-neural-policy-lbl';
+      lbl.textContent = 'Policy Hints';
+      polRow.appendChild(lbl);
+
+      for (const h of res.policyHints.slice(0, 4)) {
+        const chip = document.createElement('span');
+        chip.className = 'ca-neural-policy-chip';
+        chip.dataset.policyUci = h.uci;
+        chip.textContent = `${h.san} ${Math.round(h.probPct != null ? h.probPct : (h.prob || 0) * 100)}%`;
+        polRow.appendChild(chip);
+      }
+      panel.appendChild(polRow);
+    }
+  }
+
+  function updateNeuralPVLines(shadowRoot, neuralRes, displayLinesOverride = null) {
+    const pvContainer = shadowRoot.getElementById('ca-pv-lines');
+    if (!pvContainer) return;
+
+    const settings = getSettings();
+    const rankColors = getArrowPalette(settings);
+    const api = chessApi();
+    const anApi = analysisApi();
+    const isSuggest = !!settings.suggestionMode && currentSuggestions && (anApi ? anApi.isNeuralSource(currentSuggestions.engineSource) : currentSuggestions.engineSource?.startsWith('chessio-neural')) && Array.isArray(currentSuggestions.candidates);
+    const quizLocked = isSuggest && !!settings.suggestionQuizMode && !currentQuizState.revealed;
+    pvContainer.textContent = '';
+
+    if (quizLocked) {
+      setBestMoveSummary(shadowRoot, {
+        evalText: '?',
+        moveText: 'Quiz: Pick Best',
+        depthText: neuralRes?.depthLabel || (settings.neuralModelVersion === 'v1' ? 'D1+Q2' : '50ms'),
+        tone: 'neutral',
+      });
+      const qMsg = document.createElement('div');
+      qMsg.className = 'ca-pv-line ca-pv-loading';
+      qMsg.textContent = 'Quiz active — pick the strongest Neural candidate below';
+      pvContainer.appendChild(qMsg);
+      return;
+    }
+
+    const ranked = (neuralRes && Array.isArray(neuralRes.rankedMoves)) ? neuralRes.rankedMoves : [];
+    const maxShow = Math.min(ranked.length, settings.multiPV || 3, 5);
+    if (maxShow === 0) {
+      showPVMessage(shadowRoot, 'No candidate moves available.');
+      return;
+    }
+
+    if (isSuggest && ranked[0]) {
+      const topMeta = formatScoreMeta(ranked[0].whiteScore);
+      setBestMoveSummary(shadowRoot, {
+        evalText: topMeta.text,
+        moveText: ranked[0].san || ranked[0].uci || '—',
+        depthText: neuralRes.depthLabel || 'D1+Q2',
+        tone: topMeta.tone,
+      });
+    }
+
+    for (let i = 0; i < maxShow; i++) {
+      const mv = ranked[i];
+      const pvEl = document.createElement('div');
+      pvEl.className = 'ca-pv-line';
+      if (isSuggest) {
+        pvEl.classList.add('ca-pv-selectable');
+        pvEl.dataset.candidateIdx = String(i);
+        if (i === selectedSuggestionIdx) pvEl.classList.add('ca-pv-selected');
+      }
+
+      const scoreMeta = formatScoreMeta(mv.whiteScore);
+      let scoreClass = 'ca-pv-score';
+      if (scoreMeta.tone === 'pos') scoreClass += ' ca-score-pos';
+      else if (scoreMeta.tone === 'neg') scoreClass += ' ca-score-neg';
+
+      const rawMoves = (mv.pv || (mv.uci ? [mv.uci] : [])).slice(0, 5);
+      const movesText = (api && neuralRes.fen && rawMoves.length > 0)
+        ? api.pvToSAN(neuralRes.fen, rawMoves).join(' ')
+        : (mv.san || rawMoves.join(' ') || '—');
+
+      const rankSpan = document.createElement('span');
+      rankSpan.className = 'ca-pv-rank';
+      rankSpan.style.color = rankColors[i] || '#9ca3af';
+      rankSpan.textContent = String(i + 1);
+
+      const scoreSpan = document.createElement('span');
+      scoreSpan.className = scoreClass;
+      scoreSpan.textContent = scoreMeta.text;
+
+      const movesSpan = document.createElement('span');
+      movesSpan.className = 'ca-pv-moves';
+      movesSpan.textContent = movesText;
+
+      const wdlTag = document.createElement('span');
+      wdlTag.className = 'ca-pv-tag';
+      wdlTag.textContent = `W${Math.round(mv.wdlStmPct ? mv.wdlStmPct.win : (mv.winProbStm || 0) * 100)}%`;
+      wdlTag.title = `Side-to-move Win ${(mv.wdlStmPct ? mv.wdlStmPct.win : 0).toFixed(1)}% / Draw ${(mv.wdlStmPct ? mv.wdlStmPct.draw : 0).toFixed(1)}% / Loss ${(mv.wdlStmPct ? mv.wdlStmPct.loss : 0).toFixed(1)}%`;
+
+      pvEl.appendChild(rankSpan);
+      pvEl.appendChild(scoreSpan);
+      pvEl.appendChild(movesSpan);
+      pvEl.appendChild(wdlTag);
+
+      if (isSuggest && currentSuggestions.candidates[i]) {
+        const cand = currentSuggestions.candidates[i];
+        const tag = document.createElement('span');
+        tag.className = 'ca-pv-tag';
+        if (cand.tone === 'best') tag.classList.add('ca-tag-best');
+        else if (cand.tone === 'warn') tag.classList.add('ca-tag-warn');
+        else if (cand.tone === 'blunder') tag.classList.add('ca-tag-blunder');
+        tag.textContent = cand.tag;
+        pvEl.appendChild(tag);
+      }
+
+      pvContainer.appendChild(pvEl);
+    }
+    void displayLinesOverride;
+  }
+
+  function handleNeuralAnalysisPayload(neuralRes, settings, fromCache = false) {
+    const ui = window.__chessAssistantUI;
+    if (!ui || !neuralRes) return;
+    if (normalizeEngineMode(settings.engineMode) !== 'neural') return;
+
+    const currentFen = neuralRes.fen || getActiveAnalysisFEN() || lastFEN;
+    const boardOrientation = resolveBoardOrientation();
+    const bestLabelEl = ui.shadowRoot ? ui.shadowRoot.getElementById('ca-best-label') : null;
+    if (bestLabelEl) {
+      bestLabelEl.textContent = settings.puzzleMode ? 'Puzzle' : 'Neural Best';
+    }
+
+    const activeFilter = getActiveNeuralFilter(settings);
+    const resolvedSource = neuralRes.engineSource || activeFilter.engineSource;
+    const enrichedRes = {
+      ...neuralRes,
+      modelKey: neuralRes.modelKey || activeFilter.modelKey,
+      engineSource: resolvedSource,
+      source: resolvedSource,
+      engineLabel: resolvedSource === 'chessio-neural-v2c' ? 'Chessio Neural V2-C' : 'Chessio Neural V1',
+      policyOrdering: false,
+      scorePerspective: 'white',
+      fen: currentFen,
+    };
+    lastNeuralResult = enrichedRes;
+    lastNeuralFen = currentFen;
+
+    // Store strictly into isolated Neural cache & history (NEVER Stockfish evalCache / lastRawLines)
+    if (!fromCache && currentFen) {
+      const anApi = analysisApi();
+      const nCache = getNeuralCache();
+      if (nCache) {
+        nCache.set(currentFen, {
+          modelKey: enrichedRes.modelKey,
+          engineSource: enrichedRes.engineSource,
+          modelHash: enrichedRes.modelHash,
+          modelVersion: enrichedRes.modelVersion,
+          searchDepth: enrichedRes.searchDepth ?? activeFilter.searchDepth,
+          maxTimeMs: enrichedRes.searchConfig?.maxTimeMs ?? activeFilter.maxTimeMs ?? 0,
+          quiescenceDepth: enrichedRes.quiescenceDepth ?? activeFilter.quiescenceDepth,
+          multiPV: settings.multiPV || enrichedRes.rankedMoves?.length || 3,
+          nodeLimit: enrichedRes.searchConfig?.nodeLimit ?? activeFilter.nodeLimit,
+          policyOrdering: false,
+          exactRootRanking: true,
+          useAlphaBeta: true,
+        }, enrichedRes);
+      }
+      if (anApi) {
+        neuralPositionResults.set(anApi.positionCoreKey(currentFen), enrichedRes);
+        while (neuralPositionResults.size > 128) {
+          const oldest = neuralPositionResults.keys().next().value;
+          neuralPositionResults.delete(oldest);
+        }
+      }
+      const nHist = getNeuralHistory();
+      if (nHist) {
+        nHist.record(enrichedRes, {
+          ply: gameCursor >= 0 ? gameCursor : gameMoves.length,
+          fen: currentFen,
+          multiPV: settings.multiPV || 3,
+        });
+      }
+    }
+
+    if (enrichedRes.whiteScore) {
+      ui.updateEval(enrichedRes.whiteScore);
+    }
+
+    if (enrichedRes.terminal) {
+      currentSuggestions = null;
+      ui.updateArrows([], boardOrientation);
+      const isMate = enrichedRes.terminalReason === 'checkmate';
+      const isStalemate = enrichedRes.terminalReason === 'stalemate';
+      const winnerSide = isMate
+        ? (enrichedRes.whiteScore && enrichedRes.whiteScore.winner === 'black' ? 'Black' : 'White')
+        : null;
+      const statusText = isMate
+        ? `Checkmate — ${winnerSide} wins`
+        : (isStalemate ? 'Stalemate — Draw' : `Draw (${enrichedRes.terminalReason || 'game over'})`);
+      ui.setStatus(`Chessio Neural — ${statusText}`, 'active');
+      updateEngineCenterState('ready', `Neural · ${isMate ? 'Checkmate' : 'Draw'}`);
+      const liveComp = currentFen ? detectGameCompletion(currentFen) : {};
+      showTerminalAnalysisCard(ui.shadowRoot, {
+        ...liveComp,
+        ended: true,
+        reason: enrichedRes.terminalReason,
+        label: statusText,
+      });
+      setBestMoveSummary(ui.shadowRoot, {
+        evalText: isMate ? (winnerSide === 'White' ? '+M#' : '-M#') : (isStalemate ? '0.0' : '½'),
+        moveText: isMate
+          ? `${winnerSide} Wins (${winnerSide === 'White' ? '1-0' : '0-1'})`
+          : (isStalemate ? 'Stalemate (½-½)' : 'Draw (½-½)'),
+        depthText: isMate ? 'MATE' : 'DRAW',
+        tone: isMate ? (winnerSide === 'White' ? 'pos' : 'neg') : 'neutral',
+      });
+      renderNeuralPanel(ui.shadowRoot, enrichedRes);
+      syncNeuralDrawerSummary(ui.shadowRoot);
+      if (suggestionsApi()) refreshSuggestionView(ui.shadowRoot, currentFen);
+      refreshAnalysisPanel(ui.shadowRoot);
+      return;
+    }
+
+    const validLines = (enrichedRes.lines || []).filter(
+      (l) => l && l.pv && l.pv[0] && (!currentFen || isMoveLegalForFEN(currentFen, l.pv[0]))
+    );
+    const bestLegal = enrichedRes.bestMove && (!currentFen || isMoveLegalForFEN(currentFen, enrichedRes.bestMove));
+    if (!bestLegal && validLines.length === 0) {
+      console.warn('[Chessio] Rejected illegal/stale Neural bestMove:', enrichedRes.bestMove, 'for FEN:', currentFen);
+      return;
+    }
+
+    const topMeta = formatScoreMeta(enrichedRes.whiteScore);
+    const bestSan = enrichedRes.bestMoveSan || formatMoveLabel(currentFen, enrichedRes.bestMove || validLines[0].pv[0]);
+    const depthLabel = enrichedRes.depthLabel || 'D1+Q2';
+
+    setBestMoveSummary(ui.shadowRoot, {
+      evalText: topMeta.text,
+      moveText: bestSan,
+      depthText: depthLabel,
+      tone: topMeta.tone,
+    });
+    if (suggestionsApi()) {
+      refreshSuggestionView(ui.shadowRoot, currentFen);
+    } else {
+      ui.updateArrows(validLines, boardOrientation);
+      updateNeuralPVLines(ui.shadowRoot, enrichedRes);
+    }
+    renderNeuralPanel(ui.shadowRoot, enrichedRes);
+    syncNeuralDrawerSummary(ui.shadowRoot);
+    refreshThreatDetection(ui.shadowRoot, currentFen);
+    refreshAnalysisPanel(ui.shadowRoot);
+
+    const wPct = enrichedRes.wdlWhitePct || { win: 0, draw: 100, loss: 0 };
+    updateEngineCenterState('ready', `${fromCache ? 'Cached ' : ''}Neural ${depthLabel} · ${bestSan}`);
+    ui.setStatus(
+      `${fromCache ? 'Cached ' : ''}Chessio Neural (${depthLabel}) — ${bestSan} · White W ${Math.round(wPct.win)}% / D ${Math.round(wPct.draw)}% / L ${Math.round(wPct.loss)}%`,
+      'active'
+    );
+    if (!fromCache) soundApi.playCue('result');
+  }
+
+  function analyzeNeuralPosition(fen, settings, ctx = {}) {
+    const ui = window.__chessAssistantUI;
+    const nApi = neuralApi();
+    if (!ui || !nApi || !fen) return;
+
+    const { forceRun, forceFresh, isReviewContext, playerColor, boardOrientation, fromScan } = ctx;
+    const multiPV = settings.multiPV || 3;
+    const autoAnalysis = settings.autoAnalysis !== false;
+
+    const bestLabelEl = ui.shadowRoot ? ui.shadowRoot.getElementById('ca-best-label') : null;
+    if (bestLabelEl) {
+      bestLabelEl.textContent = settings.puzzleMode ? 'Puzzle' : 'Neural Best';
+    }
+
+    lastEffectiveColor = playerColor;
+    lastEffectiveOrientation = boardOrientation;
+
+    ui.updateBoard(fen, boardOrientation);
+    refreshThreatDetection(ui.shadowRoot, fen);
+    refreshSuggestionView(ui.shadowRoot, fen);
+    refreshAnalysisPanel(ui.shadowRoot);
+    refreshCoachPanel(ui.shadowRoot);
+
+    if (!fromScan && gameScanActive) {
+      gameScanActive = false;
+      gameScanQueue = [];
+      gameScanReqId = null;
+      refreshAnalysisPanel(ui.shadowRoot);
+    }
+
+    clearTimeout(analysisWatchdog);
+    activeRequestId++;
+    const token = ++neuralAnalyzeToken;
+
+    const sideToMove = fen.split(' ')[1] === 'b' ? 'black' : 'white';
+    const isMyTurn = sideToMove === playerColor;
+
+    if (!isReviewContext && myMovesOnly && !isMyTurn && !forceRun) {
+      nApi.stop();
+      lastNeuralResult = null;
+      lastNeuralFen = null;
+      ui.updateArrows([], boardOrientation);
+      ui.updatePVLines([], fen);
+      renderNeuralPanel(ui.shadowRoot, null);
+      ui.setStatus(
+        `Waiting (${sideToMove === 'white' ? 'White' : 'Black'} turn · You: ${playerColor === 'white' ? 'White' : 'Black'}) · Chessio Neural`,
+        'idle'
+      );
+      updateEngineCenterState('ready', 'Opponent turn · Neural');
+      showPVMessage(ui.shadowRoot, 'Opponent to move…');
+      setBestMoveSummary(ui.shadowRoot, { evalText: '—', moveText: 'Opponent turn', depthText: 'WAIT', tone: 'neutral' });
+      return;
+    }
+
+    const activeFilter = getActiveNeuralFilter(settings);
+    const activeBrand = activeFilter.modelKey === 'v2c' ? 'Chessio Neural V2-C' : 'Chessio Neural V1';
+    const waitingDepthTag = activeFilter.modelKey === 'v2c' ? '50ms' : 'D1+Q2';
+
+    if (!autoAnalysis && !forceRun) {
+      nApi.stop();
+      lastNeuralResult = null;
+      lastNeuralFen = null;
+      ui.updateArrows([], boardOrientation);
+      ui.updatePVLines([], fen);
+      renderNeuralPanel(ui.shadowRoot, null);
+      ui.setStatus(`Paused (Manual) · ${activeBrand}`, 'paused');
+      updateEngineCenterState('paused', activeFilter.modelKey === 'v2c' ? 'Neural V2-C' : 'Neural V1');
+      showPVMessage(ui.shadowRoot, 'Manual mode — click Analyze (▶)');
+      setBestMoveSummary(ui.shadowRoot, { evalText: '—', moveText: 'Paused', depthText: waitingDepthTag, tone: 'neutral' });
+      return;
+    }
+
+    // Check isolated Neural cache first (matching exact position, model hash, and search config)
+    const nCache = getNeuralCache();
+    if (nCache && !forceFresh) {
+      const hit = nCache.lookup(fen, activeFilter);
+      if (hit && hit.result) {
+        nApi.stop();
+        handleNeuralAnalysisPayload({ ...hit.result, fen }, settings, true);
+        return;
+      }
+    }
+
+    const needsInit = !nApi.isReady() || nApi.getModelKey() !== activeFilter.modelKey;
+    ui.updateArrows([], boardOrientation);
+    ui.setStatus(
+      needsInit ? `Loading ${activeBrand} model…` : `${activeBrand} evaluating · MPV ${multiPV}`,
+      'active'
+    );
+    updateEngineCenterState('analyzing', needsInit ? `Neural ${activeFilter.modelKey.toUpperCase()} · Init` : `Neural · ${waitingDepthTag}`);
+    showPVMessage(ui.shadowRoot, needsInit ? `Loading ${activeFilter.modelKey.toUpperCase()} model weights…` : `Evaluating with ${activeBrand}…`);
+    setBestMoveSummary(ui.shadowRoot, {
+      evalText: '…',
+      moveText: needsInit ? 'Loading Neural…' : 'Thinking…',
+      depthText: waitingDepthTag,
+      tone: 'neutral',
+    });
+    renderNeuralPanel(ui.shadowRoot, { loading: needsInit, analyzing: !needsInit, fen, modelKey: activeFilter.modelKey });
+
+    const reqOpts = { modelVersion: activeFilter.modelKey, multiPV, policyOrdering: false };
+    const reqPromise = forceRun
+      ? nApi.analyze(fen, reqOpts)
+      : nApi.analyzeDebounced(fen, { ...reqOpts, debounceMs: 120 });
+
+    reqPromise.then(
+      (neuralRes) => {
+        if (token !== neuralAnalyzeToken) return;
+        const latestSettings = getSettings();
+        if (normalizeEngineMode(latestSettings.engineMode) !== 'neural') return;
+        if (latestSettings.puzzleMode && puzzleSession) return;
+        const targetFen = getActiveAnalysisFEN() || lastFEN;
+        if (targetFen && fenPositionKey(neuralRes.fen) !== fenPositionKey(targetFen)) return;
+        handleNeuralAnalysisPayload(neuralRes, latestSettings);
+      },
+      (err) => {
+        if (token !== neuralAnalyzeToken) return;
+        const latestSettings = getSettings();
+        if (normalizeEngineMode(latestSettings.engineMode) !== 'neural') return;
+        if (err && (
+          err.aborted ||
+          err.code === 'SUPERSEDED' ||
+          err.code === 'STOPPED' ||
+          err.code === 'ABORTED' ||
+          err.code === 'RESTARTED' ||
+          err.code === 'DISPOSED' ||
+          err.code === 'CANCELLED'
+        )) {
+          return;
+        }
+        const msg = (err && err.message) || 'Neural inference failed';
+        updateEngineCenterState('error', msg);
+        ui.setStatus(`Neural error: ${msg}`, 'error');
+        setBestMoveSummary(ui.shadowRoot, { evalText: '!', moveText: 'Neural Error', depthText: 'ERR', tone: 'neg' });
+        showPVMessage(ui.shadowRoot, msg);
+        renderNeuralPanel(ui.shadowRoot, { error: msg, code: (err && err.code) || 'NEURAL_ERROR' });
+        syncNeuralDrawerSummary(ui.shadowRoot);
+      }
+    );
+  }
+
+  // ===========================================================================
   // MILESTONE 5 — Suggestion Mode & Threat Detection Rendering
   // ===========================================================================
 
@@ -3563,6 +4321,26 @@
 
   function getArrowsLinesForView() {
     const settings = getSettings();
+    const curMode = normalizeEngineMode(settings.engineMode);
+    if (curMode === 'neural') {
+      const targetFen = getActiveAnalysisFEN() || lastFEN;
+      const neuralMatch = lookupActiveNeuralForFen(targetFen, settings);
+      const baseNeuralLines = (neuralMatch && Array.isArray(neuralMatch.lines)) ? neuralMatch.lines : [];
+      if (baseNeuralLines.length === 0) return [];
+      if (!settings.suggestionMode) return baseNeuralLines;
+      if (settings.suggestionQuizMode && !currentQuizState.revealed) return [];
+      if (currentSuggestions && currentSuggestions.engineSource === 'chessio-neural' && currentSuggestions.candidates.length > 0) {
+        const idx = Math.min(selectedSuggestionIdx, currentSuggestions.candidates.length - 1);
+        const chosen = currentSuggestions.candidates[idx];
+        if (chosen && idx > 0) {
+          const altLine = { rank: 1, score: chosen.score, pv: chosen.pvUci, depth: chosen.depth };
+          const best = currentSuggestions.candidates[0];
+          const bestLine = best ? { rank: 2, score: best.score, pv: best.pvUci, depth: best.depth } : null;
+          return bestLine && best.uci !== chosen.uci ? [altLine, bestLine] : [altLine];
+        }
+      }
+      return baseNeuralLines;
+    }
     if (!lastLines || lastLines.length === 0) return lastLines;
     if (!settings.suggestionMode) return lastLines;
     if (settings.suggestionQuizMode && !currentQuizState.revealed) return [];
@@ -3602,9 +4380,10 @@
     return pool;
   }
 
-  function refreshSuggestionView(shadowRoot, fen = (lastFEN || lastAnalyzedFEN)) {
+  function refreshSuggestionView(shadowRoot, fen = (getActiveAnalysisFEN() || lastFEN || lastAnalyzedFEN)) {
     if (!shadowRoot) return;
     const settings = getSettings();
+    const curMode = normalizeEngineMode(settings.engineMode);
     const panel = shadowRoot.getElementById('ca-suggest-panel');
     const sApi = suggestionsApi();
 
@@ -3614,7 +4393,13 @@
         panel.classList.add('ca-hidden');
         panel.textContent = '';
       }
-      if (lastLines && lastLines.length > 0) {
+      if (curMode === 'neural') {
+        const nMatch = lookupActiveNeuralForFen(fen, settings);
+        if (nMatch && !nMatch.terminal) {
+          updateNeuralPVLines(shadowRoot, nMatch);
+          updateArrows(shadowRoot, nMatch.lines || [], resolveBoardOrientation());
+        }
+      } else if (lastLines && lastLines.length > 0) {
         updatePVLines(shadowRoot, lastLines, fen);
         updateArrows(shadowRoot, lastLines, resolveBoardOrientation());
       }
@@ -3622,9 +4407,52 @@
       return;
     }
 
-    const sourceLines = (settings.engineMode === 'human' && lastRawLines && lastRawLines.length > 0)
-      ? lastRawLines
-      : (lastRawLines || lastLines);
+    let sourceLines = null;
+    let sugOpts = { maxCandidates: 5, engineSource: 'stockfish' };
+
+    if (curMode === 'neural') {
+      const nRes = lookupActiveNeuralForFen(fen, settings);
+      if (nRes && nRes.terminal) {
+        currentSuggestions = null;
+        if (panel) {
+          panel.classList.add('ca-hidden');
+          panel.textContent = '';
+        }
+        applyBoardHighlights(shadowRoot);
+        return;
+      }
+      if (!nRes || !Array.isArray(nRes.lines) || nRes.lines.length === 0) {
+        currentSuggestions = null;
+        if (panel) {
+          panel.classList.remove('ca-hidden');
+          panel.textContent = '';
+          const note = document.createElement('div');
+          note.className = 'ca-explain-text';
+          note.textContent = 'Chessio Neural suggestion view waiting for ranked Neural candidates (will not substitute Stockfish).';
+          panel.appendChild(note);
+        }
+        applyBoardHighlights(shadowRoot);
+        return;
+      }
+      sourceLines = nRes.lines;
+      const nFilterNow = getActiveNeuralFilter(settings);
+      sugOpts = {
+        maxCandidates: 5,
+        engineSource: nRes.engineSource || nFilterNow.engineSource,
+        modelVersion: nRes.modelVersion,
+        modelHash: nRes.modelHash,
+        requestId: nRes.requestId,
+        policyHints: Array.isArray(nRes.policyHints) ? nRes.policyHints : [],
+      };
+    } else {
+      sourceLines = (curMode === 'human' && lastRawLines && lastRawLines.length > 0)
+        ? lastRawLines
+        : (lastRawLines || lastLines);
+      sugOpts = {
+        maxCandidates: 5,
+        engineSource: curMode === 'human' ? 'human' : 'stockfish',
+      };
+    }
 
     if (!sourceLines || sourceLines.length === 0) {
       currentSuggestions = null;
@@ -3640,7 +4468,7 @@
       return;
     }
 
-    currentSuggestions = sApi.buildSuggestions(fen, sourceLines, { maxCandidates: 5 });
+    currentSuggestions = sApi.buildSuggestions(fen, sourceLines, sugOpts);
     if (!currentSuggestions || !currentSuggestions.valid || currentSuggestions.candidates.length === 0) {
       if (panel) {
         panel.classList.add('ca-hidden');
@@ -3654,11 +4482,16 @@
       selectedSuggestionIdx = 0;
     }
 
-    // Re-render PV lines using Suggestion metadata (or Quiz lock)
-    const displayLinesForPV = settings.engineMode === 'human'
-      ? currentSuggestions.candidates.map((c) => ({ rank: c.rank, score: c.score, pv: c.pvUci, depth: c.depth }))
-      : lastLines;
-    updatePVLines(shadowRoot, displayLinesForPV, fen);
+    // Re-render PV lines using Suggestion metadata (or Quiz lock) cleanly per source
+    if (curMode === 'neural') {
+      const nRes = lookupActiveNeuralForFen(fen, settings);
+      updateNeuralPVLines(shadowRoot, nRes);
+    } else {
+      const displayLinesForPV = curMode === 'human'
+        ? currentSuggestions.candidates.map((c) => ({ rank: c.rank, score: c.score, pv: c.pvUci, depth: c.depth }))
+        : lastLines;
+      updatePVLines(shadowRoot, displayLinesForPV, fen);
+    }
     updateArrows(shadowRoot, getArrowsLinesForView(), resolveBoardOrientation());
 
     if (panel) {
@@ -3671,9 +4504,12 @@
       const selectedCand = currentSuggestions.candidates[selectedSuggestionIdx];
       const titleSpan = document.createElement('span');
       const isQuizLocked = !!settings.suggestionQuizMode && !currentQuizState.revealed;
+      const srcTagText = curMode === 'neural'
+        ? ((currentSuggestions && currentSuggestions.engineLabel) || 'Chessio Neural')
+        : (curMode === 'human' ? 'Human' : 'Stockfish');
       titleSpan.textContent = isQuizLocked
-        ? 'Practice · Find Best Move'
-        : `#${selectedCand.rank} ${selectedCand.san} (${selectedCand.evalText} · ${selectedCand.deltaText})`;
+        ? `Practice (${srcTagText}) · Find Best Move`
+        : `#${selectedCand.rank} ${selectedCand.san} (${selectedCand.evalText} · ${selectedCand.deltaText} · ${srcTagText})`;
 
       const quizBtn = document.createElement('button');
       quizBtn.type = 'button';
@@ -3922,7 +4758,8 @@
       refreshCoachPanel(shadowRoot);
       const bestLabelEl = shadowRoot.getElementById('ca-best-label');
       if (bestLabelEl) {
-        bestLabelEl.textContent = settings.engineMode === 'human' ? 'Human Move' : 'Best Move';
+        const curMode = normalizeEngineMode(settings.engineMode);
+        bestLabelEl.textContent = curMode === 'human' ? 'Human Move' : (curMode === 'neural' ? 'Neural Best' : 'Best Move');
       }
       if (lastFEN) {
         analyzeCurrentPosition(false);
@@ -3962,6 +4799,10 @@
     // Stop host search so it doesn't clutter puzzle state
     clearTimeout(analysisWatchdog);
     activeRequestId++;
+    neuralAnalyzeToken++;
+    if (normalizeEngineMode(settings.engineMode) === 'neural' && neuralApi()) {
+      neuralApi().stop();
+    }
     chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
 
     const bestLabelEl = shadowRoot.getElementById('ca-best-label');
@@ -4197,6 +5038,8 @@
     varSelectedSq = null;
     lastLines = null;
     lastRawLines = null;
+    lastNeuralResult = null;
+    lastNeuralFen = null;
     selectedSuggestionIdx = 0;
     selectedThreatId = null;
     currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
@@ -4212,6 +5055,8 @@
     varSelectedSq = null;
     lastLines = null;
     lastRawLines = null;
+    lastNeuralResult = null;
+    lastNeuralFen = null;
     selectedSuggestionIdx = 0;
     selectedThreatId = null;
     currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
@@ -4227,13 +5072,17 @@
     varSelectedSq = null;
     lastLines = null;
     lastRawLines = null;
+    lastNeuralResult = null;
+    lastNeuralFen = null;
     resetCoachTransientState();
     analyzeCurrentPosition(true);
   }
 
   function stepNextPVMove(shadowRoot) {
-    const idx = Math.min(selectedSuggestionIdx || 0, (lastLines?.length || 1) - 1);
-    const pvMove = lastLines && lastLines[idx] && lastLines[idx].pv && lastLines[idx].pv[0];
+    const curMode = normalizeEngineMode(getSettings().engineMode);
+    const activeLines = curMode === 'neural' ? (lastNeuralResult && lastNeuralResult.lines) : lastLines;
+    const idx = Math.min(selectedSuggestionIdx || 0, (activeLines?.length || 1) - 1);
+    const pvMove = activeLines && activeLines[idx] && activeLines[idx].pv && activeLines[idx].pv[0];
     if (pvMove) {
       playVariationMove(shadowRoot, pvMove);
     }
@@ -4244,8 +5093,122 @@
     analyzeCurrentPosition(true, { deep: true, forceFresh: true });
   }
 
+  function runNextNeuralScanStep(shadowRoot) {
+    if (!gameScanActive || gameScanSource !== 'chessio-neural') return;
+    const nApi = neuralApi();
+    const nCache = getNeuralCache();
+    const anApi = analysisApi();
+    const settings = getSettings();
+    if (!nApi || normalizeEngineMode(settings.engineMode) !== 'neural') {
+      gameScanActive = false;
+      gameScanQueue = [];
+      gameScanReqId = null;
+      refreshAnalysisPanel(shadowRoot);
+      refreshCoachPanel(shadowRoot);
+      return;
+    }
+
+    const filter = getActiveNeuralFilter(settings);
+    while (gameScanQueue.length > 0) {
+      const fen = gameScanQueue[0];
+      if (nCache && nCache.getByFenAny(fen, { modelHash: filter.modelHash })) {
+        gameScanQueue.shift();
+        continue;
+      }
+      break;
+    }
+
+    if (gameScanQueue.length === 0) {
+      gameScanActive = false;
+      gameScanReqId = null;
+      refreshAnalysisPanel(shadowRoot);
+      refreshCoachPanel(shadowRoot);
+      const curFen = getActiveAnalysisFEN();
+      if (curFen) analyzeCurrentPosition(false);
+      soundApi.showToast(shadowRoot, 'Neural game scan complete', getSettings().notificationsEnabled);
+      return;
+    }
+
+    const nextFen = gameScanQueue[0];
+    clearTimeout(analysisWatchdog);
+    activeRequestId++;
+    const scanId = ++neuralAnalyzeToken;
+    gameScanReqId = scanId;
+    const ui = window.__chessAssistantUI;
+    if (ui) {
+      ui.setStatus(`Scanning game with Chessio Neural (${gameScanQueue.length} pos left)…`, 'active');
+    }
+    refreshAnalysisPanel(shadowRoot);
+
+    const scanSettings = getSettings();
+    const scanFilter = getActiveNeuralFilter(scanSettings);
+    nApi.analyze(nextFen, { modelVersion: scanFilter.modelKey, multiPV: 1, policyOrdering: false }).then(
+      (neuralRes) => {
+        if (!gameScanActive || gameScanSource !== 'chessio-neural' || gameScanReqId !== scanId) return;
+        if (normalizeEngineMode(getSettings().engineMode) !== 'neural') return;
+
+        const scannedFen = gameScanQueue.shift();
+        if (scannedFen && neuralRes) {
+          const resolvedSrc = neuralRes.engineSource || scanFilter.engineSource;
+          const enriched = {
+            ...neuralRes,
+            fen: scannedFen,
+            modelKey: neuralRes.modelKey || scanFilter.modelKey,
+            engineSource: resolvedSrc,
+            source: resolvedSrc,
+            engineLabel: resolvedSrc === 'chessio-neural-v2c' ? 'Chessio Neural V2-C' : 'Chessio Neural V1',
+            policyOrdering: false,
+            scorePerspective: 'white',
+          };
+          if (nCache) {
+            nCache.set(scannedFen, {
+              modelKey: enriched.modelKey,
+              engineSource: enriched.engineSource,
+              modelHash: enriched.modelHash,
+              modelVersion: enriched.modelVersion,
+              searchDepth: enriched.searchDepth ?? scanFilter.searchDepth,
+              maxTimeMs: enriched.searchConfig?.maxTimeMs ?? scanFilter.maxTimeMs ?? 0,
+              quiescenceDepth: enriched.quiescenceDepth ?? scanFilter.quiescenceDepth,
+              multiPV: 1,
+              nodeLimit: enriched.searchConfig?.nodeLimit ?? scanFilter.nodeLimit,
+              policyOrdering: false,
+              exactRootRanking: true,
+              useAlphaBeta: true,
+            }, enriched);
+          }
+          if (anApi) {
+            neuralPositionResults.set(anApi.positionCoreKey(scannedFen), enriched);
+          }
+          const matchedPly = (() => {
+            if (gameStartFen && fenPositionKey(gameStartFen) === fenPositionKey(scannedFen)) return 0;
+            const mv = gameMoves.find((m) => fenPositionKey(m.fenAfter) === fenPositionKey(scannedFen));
+            return mv ? mv.ply : null;
+          })();
+          const nHist = getNeuralHistory();
+          if (nHist) nHist.record(enriched, { ply: matchedPly, fen: scannedFen, multiPV: 1 });
+        }
+        runNextNeuralScanStep(window.__chessAssistantUI ? window.__chessAssistantUI.shadowRoot : shadowRoot);
+      },
+      (err) => {
+        if (!gameScanActive || gameScanSource !== 'chessio-neural' || gameScanReqId !== scanId) return;
+        gameScanActive = false;
+        gameScanQueue = [];
+        gameScanReqId = null;
+        if (ui && err && !err.aborted && err.code !== 'STOPPED' && err.code !== 'CANCELLED') {
+          ui.setStatus(`Neural scan stopped: ${err.message || err.code}`, 'error');
+        }
+        refreshAnalysisPanel(window.__chessAssistantUI ? window.__chessAssistantUI.shadowRoot : shadowRoot);
+        refreshCoachPanel(window.__chessAssistantUI ? window.__chessAssistantUI.shadowRoot : shadowRoot);
+      }
+    );
+  }
+
   function runNextGameScanStep(shadowRoot) {
     if (!gameScanActive) return;
+    if (gameScanSource === 'chessio-neural') {
+      runNextNeuralScanStep(shadowRoot);
+      return;
+    }
     const cache = getEvalCache();
     const anApi = analysisApi();
     while (gameScanQueue.length > 0) {
@@ -4258,7 +5221,8 @@
         ? anApi.resolveTerminalScore(fen)
         : null;
       if (termScore && cache) {
-        cache.set(fen, { elo: 3600, depth: 0, multiPV: 1 }, {
+        cache.set(fen, { elo: 3600, depth: 0, multiPV: 1, engineSource: 'stockfish' }, {
+          engineSource: 'stockfish',
           bestMove: '(none)',
           lines: [{ rank: 1, depth: 0, score: termScore, pv: [] }],
           depth: 0,
@@ -4305,15 +5269,25 @@
 
   function startOrStopGameScan(shadowRoot) {
     if (gameScanActive) {
+      const wasNeural = gameScanSource === 'chessio-neural';
       gameScanActive = false;
       gameScanQueue = [];
       gameScanReqId = null;
       activeRequestId++;
-      chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
+      neuralAnalyzeToken++;
+      if (wasNeural && neuralApi()) {
+        neuralApi().stop();
+      } else {
+        chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
+      }
       refreshAnalysisPanel(shadowRoot);
       refreshCoachPanel(shadowRoot);
       return;
     }
+
+    const settings = getSettings();
+    const curMode = normalizeEngineMode(settings.engineMode);
+    gameScanSource = curMode === 'neural' ? 'chessio-neural' : 'stockfish';
 
     const fens = [];
     const seen = new Set();
@@ -4328,12 +5302,23 @@
     addFen(gameStartFen || (chessApi() ? chessApi().START_FEN : null));
     for (const m of gameMoves) addFen(m.fenAfter);
 
-    const cache = getEvalCache();
-    gameScanQueue = fens.filter((f) => !(cache && cache.getByFenAny(f)));
+    if (gameScanSource === 'chessio-neural') {
+      const nCache = getNeuralCache();
+      const filter = getActiveNeuralFilter(settings);
+      gameScanQueue = fens.filter((f) => !(nCache && nCache.getByFenAny(f, { modelHash: filter.modelHash, engineSource: filter.engineSource })));
+    } else {
+      const cache = getEvalCache();
+      gameScanQueue = fens.filter((f) => !(cache && cache.getByFenAny(f)));
+    }
+
     if (gameScanQueue.length === 0) {
       refreshAnalysisPanel(shadowRoot);
       refreshCoachPanel(shadowRoot);
-      soundApi.showToast(shadowRoot, 'All game positions already evaluated', getSettings().notificationsEnabled);
+      soundApi.showToast(
+        shadowRoot,
+        gameScanSource === 'chessio-neural' ? 'All game positions evaluated by Chessio Neural' : 'All game positions already evaluated',
+        settings.notificationsEnabled
+      );
       return;
     }
     gameScanActive = true;
@@ -4353,6 +5338,11 @@
     varSelectedSq = null;
     lastLines = null;
     lastRawLines = null;
+    lastNeuralResult = null;
+    lastNeuralFen = null;
+    if (!opts.keepLegacyCache) legacySnapshotCache = null;
+    neuralPositionResults.clear();
+    if (neuralHistoryInstance) neuralHistoryInstance.clear();
     resetCoachTransientState();
 
     if (forcedKind === 'fen' || (!forcedKind && chess.parseFEN(text))) {
@@ -4408,12 +5398,15 @@
     gameScanQueue = [];
     gameScanReqId = null;
     multiGameImports = null;
+    legacySnapshotCache = null;
     gameSource = 'live';
     gameCursor = -1;
     variationExplorer = null;
     varSelectedSq = null;
     lastLines = null;
     lastRawLines = null;
+    lastNeuralResult = null;
+    lastNeuralFen = null;
     resetCoachTransientState();
     if (lastFEN) syncLiveGameHistory(lastFEN, null);
     analyzeCurrentPosition(false);
@@ -4443,32 +5436,128 @@
     const finalFen = gameMoves[gameMoves.length - 1]?.fenAfter || startFen;
     const completion = gameSource === 'live' ? detectGameCompletion(finalFen) : { result: gameHeaders.Result || '*' };
     const result = (gameHeaders.Result && gameHeaders.Result !== '*') ? gameHeaders.Result : (completion.result || '*');
+    const settings = getSettings();
+    const activeMode = normalizeEngineMode(settings.engineMode);
 
+    const fens = [startFen, ...gameMoves.map((m) => m.fenAfter)];
+
+    // Collect strictly isolated Stockfish snapshots
     const cache = getEvalCache();
     const evalSnapshots = {};
     if (cache) {
-      const fens = [startFen, ...gameMoves.map((m) => m.fenAfter)];
       for (const f of fens) {
         const hit = cache.getByFenAny(f);
         if (hit && hit.result) evalSnapshots[f] = hit.result;
       }
     }
-    const summary = anApi ? anApi.computeGameSummary(startFen, gameMoves, (f) => cache?.getByFenAny(f)?.result || null) : null;
+    const sfSummary = anApi
+      ? anApi.computeGameSummary(startFen, gameMoves, (f) => cache?.getByFenAny(f)?.result || null, { requireExplicitSource: true })
+      : null;
+
+    // Collect strictly isolated Chessio Neural snapshots per model (V2-C, V1, legacy)
+    const nCache = getNeuralCache();
+    const nFilter = getActiveNeuralFilter(settings);
+    const neuralBuckets = {};
+    const nEntries = nCache ? nCache.entries() : [];
+    const bucketSourcesToCheck = Array.from(new Set([
+      nFilter.engineSource,
+      ...nEntries.map((e) => e.engineSource).filter(Boolean),
+    ]));
+
+    for (const bucketSrc of bucketSourcesToCheck) {
+      const bSnaps = {};
+      let bModelVersion = bucketSrc === nFilter.engineSource ? nFilter.modelVersion : null;
+      let bModelHash = bucketSrc === nFilter.engineSource ? nFilter.modelHash : null;
+      if (nCache) {
+        fens.forEach((f, plyIdx) => {
+          const hit = nCache.getByFenAny(f, { engineSource: bucketSrc });
+          if (hit && hit.result) {
+            bModelVersion = hit.result.modelVersion || bModelVersion;
+            bModelHash = hit.result.modelHash || bModelHash;
+            bSnaps[f] = {
+              ...hit.result,
+              fen: f,
+              ply: plyIdx,
+              moveIndex: plyIdx,
+              moveNumber: plyIdx > 0 ? Math.ceil(plyIdx / 2) : 0,
+              engineSource: bucketSrc,
+            };
+          }
+        });
+      }
+      if (Object.keys(bSnaps).length > 0) {
+        const bSum = (anApi && typeof anApi.computeNeuralGameSummary === 'function')
+          ? anApi.computeNeuralGameSummary(startFen, gameMoves, (f) => bSnaps[f] || null, { engineSource: bucketSrc, modelHash: bModelHash })
+          : null;
+        neuralBuckets[bucketSrc] = {
+          engineSource: bucketSrc,
+          modelVersion: bModelVersion,
+          modelHash: bModelHash,
+          evaluatedPlies: bSum ? bSum.evaluatedPlies : Object.keys(bSnaps).length,
+          neuralWhiteAvgLossCp: bSum ? bSum.neuralWhiteAvgLossCp : null,
+          neuralBlackAvgLossCp: bSum ? bSum.neuralBlackAvgLossCp : null,
+          snapshots: bSnaps,
+        };
+      }
+    }
+
+    const analysisBySource = {};
+    const sfCount = Object.keys(evalSnapshots).length;
+    if (sfCount > 0) {
+      analysisBySource.stockfish = {
+        engineSource: 'stockfish',
+        evaluatedPlies: sfSummary ? sfSummary.evaluatedPlies : sfCount,
+        whiteAccuracy: sfSummary ? sfSummary.whiteAccuracy : null,
+        blackAccuracy: sfSummary ? sfSummary.blackAccuracy : null,
+        whiteACPL: sfSummary ? sfSummary.whiteACPL : null,
+        blackACPL: sfSummary ? sfSummary.blackACPL : null,
+        snapshots: evalSnapshots,
+      };
+    }
+    for (const [bSrc, bData] of Object.entries(neuralBuckets)) {
+      analysisBySource[bSrc] = bData;
+    }
+
+    const activeBucket = neuralBuckets[nFilter.engineSource] || Object.values(neuralBuckets)[0] || null;
+    const neuralSnapshots = activeBucket ? activeBucket.snapshots : {};
+    const neuralCount = Object.keys(neuralSnapshots).length;
+    const neuralModelVersion = activeBucket ? activeBucket.modelVersion : nFilter.modelVersion;
+    const neuralModelHash = activeBucket ? activeBucket.modelHash : nFilter.modelHash;
+    const neuralSummary = activeBucket
+      ? {
+          evaluatedPlies: activeBucket.evaluatedPlies,
+          neuralWhiteAvgLossCp: activeBucket.neuralWhiteAvgLossCp,
+          neuralBlackAvgLossCp: activeBucket.neuralBlackAvgLossCp,
+        }
+      : null;
+
+    const saveSource = activeMode === 'neural'
+      ? (activeBucket ? activeBucket.engineSource : (sfCount > 0 ? 'stockfish' : nFilter.engineSource))
+      : (sfCount > 0 ? 'stockfish' : (activeBucket ? activeBucket.engineSource : 'stockfish'));
+
     const pgnStr = chess.exportPGN({ headers: { ...gameHeaders, Result: result }, startFen, moves: gameMoves, result });
 
     const res = await lib.saveGame({
       site: detectSite() === 'unknown' ? (gameHeaders.Site || 'Chessio') : (detectSite() === 'chesscom' ? 'Chess.com' : 'Lichess'),
       source: gameSource,
+      engineSource: saveSource,
+      modelVersion: neuralCount > 0 ? neuralModelVersion : null,
+      modelHash: neuralCount > 0 ? neuralModelHash : null,
       headers: { ...gameHeaders, Result: result },
       startFen,
       moves: gameMoves,
       pgn: pgnStr,
       result,
       totalPlies: gameMoves.length,
-      evaluatedPlies: summary ? summary.evaluatedPlies : 0,
-      whiteAccuracy: summary ? summary.whiteAccuracy : null,
-      blackAccuracy: summary ? summary.blackAccuracy : null,
+      evaluatedPlies: sfSummary ? sfSummary.evaluatedPlies : 0,
+      neuralEvaluatedPlies: neuralSummary ? neuralSummary.evaluatedPlies : 0,
+      whiteAccuracy: sfSummary ? sfSummary.whiteAccuracy : null,
+      blackAccuracy: sfSummary ? sfSummary.blackAccuracy : null,
+      neuralWhiteAvgLossCp: neuralSummary ? neuralSummary.neuralWhiteAvgLossCp : null,
+      neuralBlackAvgLossCp: neuralSummary ? neuralSummary.neuralBlackAvgLossCp : null,
       evalSnapshots,
+      neuralSnapshots,
+      analysisBySource,
     });
 
     if (sr) {
@@ -4487,18 +5576,76 @@
 
   async function reopenSavedGameFromLibrary(shadowRoot, gameId) {
     const lib = libraryApi();
+    const anApi = analysisApi();
     if (!lib || !gameId) return false;
     const rec = await lib.getGame(gameId);
     if (!rec) return false;
 
     const cache = getEvalCache();
-    if (cache && rec.evalSnapshots) {
-      for (const [fKey, val] of Object.entries(rec.evalSnapshots)) {
+    const nCache = getNeuralCache();
+    const sfSnaps = typeof lib.getSnapshotsForSource === 'function'
+      ? lib.getSnapshotsForSource(rec, 'stockfish')
+      : {};
+    const neuralSnapsList = ['chessio-neural-v2c', 'chessio-neural-v1', 'chessio-neural'].flatMap((bKey) => {
+      const bag = typeof lib.getSnapshotsForSource === 'function' ? lib.getSnapshotsForSource(rec, bKey) : {};
+      return Object.values(bag || {}).map((s) => ({ ...s, _bucketKey: bKey }));
+    });
+    const unknownSnaps = typeof lib.getSnapshotsForSource === 'function'
+      ? lib.getSnapshotsForSource(rec, 'unknown')
+      : {};
+
+    // Restore Stockfish snapshots ONLY into Stockfish cache
+    if (cache && sfSnaps) {
+      for (const [fKey, val] of Object.entries(sfSnaps)) {
         if (val && Array.isArray(val.lines) && val.lines.length > 0) {
-          cache.set(fKey, { elo: 3600, depth: val.lines[0]?.depth || 12, multiPV: val.lines.length }, val);
+          cache.set(val.fen || fKey, { elo: 3600, depth: val.depth || val.lines[0]?.depth || 12, multiPV: val.lines.length, engineSource: 'stockfish' }, {
+            ...val,
+            engineSource: 'stockfish',
+          });
         }
       }
     }
+
+    // Restore Neural snapshots ONLY into isolated Neural cache & history
+    if (nCache && neuralSnapsList.length > 0) {
+      const nHist = getNeuralHistory();
+      if (nHist) nHist.clear();
+      for (const snap of neuralSnapsList) {
+        if (snap && snap.fen && snap.modelHash) {
+          const restSrc = snap.engineSource || snap._bucketKey || 'chessio-neural';
+          const isV2Snap = restSrc === 'chessio-neural-v2c' || String(snap.modelVersion || '').startsWith('CHN2');
+          const restRes = {
+            ...snap,
+            source: restSrc,
+            engineSource: restSrc,
+            engineLabel: restSrc === 'chessio-neural-v2c' ? 'Chessio Neural V2-C' : (restSrc === 'chessio-neural-v1' ? 'Chessio Neural V1' : 'Chessio Neural'),
+            scorePerspective: 'white',
+          };
+          nCache.set(snap.fen, {
+            modelKey: snap.modelKey || (isV2Snap ? 'v2c' : 'v1'),
+            engineSource: restSrc,
+            modelHash: snap.modelHash,
+            modelVersion: snap.modelVersion || (isV2Snap ? 'CHN2-v2-L384-H64x64-G26-P48-i8' : 'CHNN-v1'),
+            searchDepth: snap.searchDepth ?? (isV2Snap ? 12 : 1),
+            quiescenceDepth: snap.quiescenceDepth ?? 2,
+            multiPV: Math.max(1, (snap.rankedMoves && snap.rankedMoves.length) || 3),
+            nodeLimit: isV2Snap ? 250000 : 25000,
+            policyOrdering: false,
+            exactRootRanking: true,
+            useAlphaBeta: true,
+          }, restRes);
+          if (anApi) {
+            neuralPositionResults.set(anApi.positionCoreKey(snap.fen), restRes);
+          }
+          if (nHist) {
+            nHist.record(restRes, { ply: typeof snap.moveIndex === 'number' ? snap.moveIndex : null, fen: snap.fen });
+          }
+        }
+      }
+    }
+
+    // Keep legacy unattributed snapshots read-only (never mixed into Stockfish ACPL or Neural cache)
+    legacySnapshotCache = (unknownSnaps && Object.keys(unknownSnaps).length > 0) ? { ...unknownSnaps } : null;
 
     historyViewActive = false;
     const next = updateSettings({ advancedAnalysis: true }, true);
@@ -4507,14 +5654,17 @@
     applyVisualSettings(shadowRoot, host, container, next);
     syncSettingsDrawerUI(shadowRoot, next);
 
-    const loadRes = loadImportedPGNOrFEN(shadowRoot, rec.pgn, 'pgn', { closeIo: true });
+    const loadRes = loadImportedPGNOrFEN(shadowRoot, rec.pgn, 'pgn', { closeIo: true, keepLegacyCache: true });
     if (loadRes && loadRes.ok) {
       gameHeaders = { ...(rec.headers || {}), ...(gameHeaders || {}) };
       refreshHistoryPanel(shadowRoot);
       refreshAnalysisPanel(shadowRoot);
       refreshCoachPanel(shadowRoot);
       refreshBoardForCurrentContext(shadowRoot);
-      soundApi.showToast(shadowRoot, `Resumed: ${rec.white} vs ${rec.black}`, next.notificationsEnabled);
+      const srcNote = (rec.engineSources || []).includes('chessio-neural') && !(rec.engineSources || []).includes('stockfish')
+        ? 'Chessio Neural'
+        : ((rec.engineSources || []).join(' + ') || 'legacy');
+      soundApi.showToast(shadowRoot, `Resumed (${srcNote}): ${rec.white} vs ${rec.black}`, next.notificationsEnabled);
       return true;
     }
     return false;
@@ -4641,10 +5791,35 @@
         const meta = document.createElement('div');
         meta.className = 'ca-lib-item-meta';
         const accPart = (g.whiteAccuracy != null && g.blackAccuracy != null)
-          ? ` · W ${g.whiteAccuracy}% / B ${g.blackAccuracy}%`
+          ? ` · SF W ${g.whiteAccuracy}% / B ${g.blackAccuracy}%`
           : '';
-        meta.textContent = `${g.date || ''} · ${g.totalPlies} plies${g.opening ? ` · ${g.opening}` : ''}${accPart}`;
+        const neuralLossPart = (g.neuralWhiteAvgLossCp != null || g.neuralBlackAvgLossCp != null)
+          ? ` · Neural Δ W ${g.neuralWhiteAvgLossCp ?? '—'}cp / B ${g.neuralBlackAvgLossCp ?? '—'}cp`
+          : '';
+        meta.textContent = `${g.date || ''} · ${g.totalPlies} plies${g.opening ? ` · ${g.opening}` : ''}${accPart}${neuralLossPart}`;
         card.appendChild(meta);
+
+        const srcRow = document.createElement('div');
+        srcRow.className = 'ca-lib-source-row';
+        const srcs = Array.isArray(g.engineSources) && g.engineSources.length > 0 ? g.engineSources : ['unknown'];
+        for (const s of srcs) {
+          const isNeuralSrcPill = (typeof lib.isNeuralSource === 'function' && lib.isNeuralSource(s)) || String(s).startsWith('chessio-neural');
+          const pill = document.createElement('span');
+          pill.className = `ca-src-pill ${isNeuralSrcPill ? 'ca-src-neural' : (s === 'stockfish' ? 'ca-src-sf' : 'ca-src-unknown')}`;
+          if (s === 'chessio-neural-v2c') {
+            pill.textContent = 'Chessio Neural V2-C';
+          } else if (s === 'chessio-neural-v1') {
+            pill.textContent = 'Chessio Neural V1';
+          } else if (isNeuralSrcPill) {
+            pill.textContent = `Chessio Neural${g.modelVersion ? ` · ${g.modelVersion}` : ''}`;
+          } else if (s === 'stockfish') {
+            pill.textContent = 'Stockfish';
+          } else {
+            pill.textContent = 'Legacy (Unknown)';
+          }
+          srcRow.appendChild(pill);
+        }
+        card.appendChild(srcRow);
 
         const acts = document.createElement('div');
         acts.className = 'ca-lib-item-actions';
@@ -4680,14 +5855,13 @@
     }
   }
 
-  function buildEvalGraphSVG(summary, activePly) {
+  function buildEvalGraphSVG({ sfSummary, neuralSummary, displayMode = 'stockfish', activePly = 0 }) {
     const SVG_NS = 'http://www.w3.org/2000/svg';
     const svg = document.createElementNS(SVG_NS, 'svg');
     svg.setAttribute('class', 'ca-eval-graph-svg');
     svg.setAttribute('viewBox', '0 0 280 54');
     svg.setAttribute('preserveAspectRatio', 'none');
 
-    const pts = summary && Array.isArray(summary.points) ? summary.points : [];
     const W = 280;
     const H = 54;
     const midY = H / 2;
@@ -4702,34 +5876,37 @@
     midLine.setAttribute('stroke-dasharray', '3 3');
     svg.appendChild(midLine);
 
-    if (pts.length === 0) return svg;
+    const sfPts = (displayMode === 'stockfish' || displayMode === 'both') && sfSummary && Array.isArray(sfSummary.points)
+      ? sfSummary.points
+      : [];
+    const nPts = (displayMode === 'chessio-neural' || displayMode === 'both') && neuralSummary && Array.isArray(neuralSummary.points)
+      ? neuralSummary.points
+      : [];
 
-    const maxIdx = Math.max(1, pts.length - 1);
-    const coords = pts.map((p, idx) => {
-      const x = pts.length === 1 ? W / 2 : 6 + (idx / maxIdx) * (W - 12);
+    const maxPtsLen = Math.max(sfPts.length, nPts.length);
+    if (maxPtsLen === 0) return svg;
+    const maxIdx = Math.max(1, maxPtsLen - 1);
+
+    const mapCoords = (pts) => pts.map((p, idx) => {
+      const x = maxPtsLen === 1 ? W / 2 : 6 + (idx / maxIdx) * (W - 12);
       const norm = Math.max(-1, Math.min(1, (p.whiteCP || 0) / 800));
       const y = midY - norm * (midY - 5);
       return { x: Number(x.toFixed(1)), y: Number(y.toFixed(1)), p };
     });
 
-    // Area fill under evaluation curve relative to 0.0 midline
-    const areaPts = [
-      `${coords[0].x},${midY}`,
-      ...coords.map((c) => `${c.x},${c.y}`),
-      `${coords[coords.length - 1].x},${midY}`,
-    ].join(' ');
-    const poly = document.createElementNS(SVG_NS, 'polygon');
-    poly.setAttribute('points', areaPts);
-    poly.setAttribute('fill', 'rgba(226, 232, 240, 0.14)');
-    svg.appendChild(poly);
+    const sfCoords = mapCoords(sfPts);
+    const nCoords = mapCoords(nPts);
 
-    if (coords.length > 1) {
-      const line = document.createElementNS(SVG_NS, 'polyline');
-      line.setAttribute('points', coords.map((c) => `${c.x},${c.y}`).join(' '));
-      line.setAttribute('fill', 'none');
-      line.setAttribute('stroke', '#cbd5e1');
-      line.setAttribute('stroke-width', '1.5');
-      svg.appendChild(line);
+    const guideTarget = sfCoords.find((c) => c.p.ply === activePly) || nCoords.find((c) => c.p.ply === activePly);
+    if (guideTarget) {
+      const guide = document.createElementNS(SVG_NS, 'line');
+      guide.setAttribute('x1', String(guideTarget.x));
+      guide.setAttribute('x2', String(guideTarget.x));
+      guide.setAttribute('y1', '2');
+      guide.setAttribute('y2', String(H - 2));
+      guide.setAttribute('stroke', 'rgba(56, 189, 248, 0.5)');
+      guide.setAttribute('stroke-width', '1');
+      svg.appendChild(guide);
     }
 
     const toneFill = {
@@ -4740,32 +5917,94 @@
       blunder: '#f87171',
     };
 
-    for (const c of coords) {
-      const isCur = c.p.ply === activePly;
-      if (isCur) {
-        const guide = document.createElementNS(SVG_NS, 'line');
-        guide.setAttribute('x1', String(c.x));
-        guide.setAttribute('x2', String(c.x));
-        guide.setAttribute('y1', '2');
-        guide.setAttribute('y2', String(H - 2));
-        guide.setAttribute('stroke', 'rgba(56, 189, 248, 0.5)');
-        guide.setAttribute('stroke-width', '1');
-        svg.appendChild(guide);
+    if (sfCoords.length > 0) {
+      const areaPts = [
+        `${sfCoords[0].x},${midY}`,
+        ...sfCoords.map((c) => `${c.x},${c.y}`),
+        `${sfCoords[sfCoords.length - 1].x},${midY}`,
+      ].join(' ');
+      const poly = document.createElementNS(SVG_NS, 'polygon');
+      poly.setAttribute('points', areaPts);
+      poly.setAttribute('fill', 'rgba(226, 232, 240, 0.14)');
+      svg.appendChild(poly);
+
+      if (sfCoords.length > 1) {
+        const line = document.createElementNS(SVG_NS, 'polyline');
+        line.setAttribute('points', sfCoords.map((c) => `${c.x},${c.y}`).join(' '));
+        line.setAttribute('fill', 'none');
+        line.setAttribute('stroke', '#cbd5e1');
+        line.setAttribute('stroke-width', '1.5');
+        line.setAttribute('data-series', 'stockfish');
+        svg.appendChild(line);
       }
 
-      const dot = document.createElementNS(SVG_NS, 'circle');
-      dot.setAttribute('class', 'ca-eval-graph-pt');
-      dot.setAttribute('cx', String(c.x));
-      dot.setAttribute('cy', String(c.y));
-      dot.setAttribute('r', isCur ? '3.8' : (c.p.evaluated ? '2.5' : '1.8'));
-      const qTone = c.p.classification ? c.p.classification.tone : null;
-      dot.setAttribute('fill', isCur ? '#38bdf8' : (toneFill[qTone] || (c.p.evaluated ? '#e2e8f0' : 'rgba(255,255,255,0.28)')));
-      dot.dataset.anPly = String(c.p.ply);
-      dot.setAttribute('data-an-ply', String(c.p.ply));
-      const ttl = document.createElementNS(SVG_NS, 'title');
-      ttl.textContent = `${c.p.ply === 0 ? 'Start' : c.p.san}: ${c.p.evalText}${c.p.classification ? ` (${c.p.classification.label})` : ''}`;
-      dot.appendChild(ttl);
-      svg.appendChild(dot);
+      for (const c of sfCoords) {
+        const isCur = c.p.ply === activePly;
+        const dot = document.createElementNS(SVG_NS, 'circle');
+        dot.setAttribute('class', 'ca-eval-graph-pt ca-pt-stockfish');
+        dot.setAttribute('cx', String(c.x));
+        dot.setAttribute('cy', String(c.y));
+        dot.setAttribute('r', isCur ? '3.8' : (c.p.evaluated ? '2.5' : '1.8'));
+        const qTone = c.p.classification ? c.p.classification.tone : null;
+        dot.setAttribute('fill', isCur ? '#38bdf8' : (toneFill[qTone] || (c.p.evaluated ? '#e2e8f0' : 'rgba(255,255,255,0.28)')));
+        dot.dataset.anPly = String(c.p.ply);
+        dot.setAttribute('data-an-ply', String(c.p.ply));
+        dot.setAttribute('data-series', 'stockfish');
+        const ttl = document.createElementNS(SVG_NS, 'title');
+        ttl.textContent = `Stockfish${c.p.depth ? ` D${c.p.depth}` : ''} · ${c.p.ply === 0 ? 'Start' : c.p.san}: ${c.p.evalText}${c.p.classification ? ` (${c.p.classification.label})` : ''}`;
+        dot.appendChild(ttl);
+        svg.appendChild(dot);
+      }
+    }
+
+    if (nCoords.length > 0) {
+      if (sfCoords.length === 0) {
+        const areaPtsN = [
+          `${nCoords[0].x},${midY}`,
+          ...nCoords.map((c) => `${c.x},${c.y}`),
+          `${nCoords[nCoords.length - 1].x},${midY}`,
+        ].join(' ');
+        const polyN = document.createElementNS(SVG_NS, 'polygon');
+        polyN.setAttribute('points', areaPtsN);
+        polyN.setAttribute('fill', 'rgba(192, 132, 252, 0.14)');
+        svg.appendChild(polyN);
+      }
+      if (nCoords.length > 1) {
+        const seriesSrc = (neuralSummary && neuralSummary.engineSource) || 'chessio-neural';
+        const lineN = document.createElementNS(SVG_NS, 'polyline');
+        lineN.setAttribute('points', nCoords.map((c) => `${c.x},${c.y}`).join(' '));
+        lineN.setAttribute('fill', 'none');
+        lineN.setAttribute('stroke', '#c084fc');
+        lineN.setAttribute('stroke-width', '1.6');
+        if (sfCoords.length > 0) lineN.setAttribute('stroke-dasharray', '4 2');
+        lineN.setAttribute('data-series', seriesSrc);
+        lineN.setAttribute('data-engine-family', 'chessio-neural');
+        svg.appendChild(lineN);
+      }
+
+      const seriesPtSrc = (neuralSummary && neuralSummary.engineSource) || 'chessio-neural';
+      for (const c of nCoords) {
+        const isCur = c.p.ply === activePly;
+        const rect = document.createElementNS(SVG_NS, 'rect');
+        const sz = isCur ? 5.6 : (c.p.evaluated ? 4.2 : 3.2);
+        const half = sz / 2;
+        rect.setAttribute('class', 'ca-eval-graph-pt ca-pt-neural');
+        rect.setAttribute('x', (c.x - half).toFixed(1));
+        rect.setAttribute('y', (c.y - half).toFixed(1));
+        rect.setAttribute('width', String(sz));
+        rect.setAttribute('height', String(sz));
+        rect.setAttribute('transform', `rotate(45 ${c.x} ${c.y})`);
+        rect.setAttribute('fill', isCur ? '#38bdf8' : (c.p.evaluated ? '#c084fc' : 'rgba(192,132,252,0.35)'));
+        rect.dataset.anPly = String(c.p.ply);
+        rect.setAttribute('data-an-ply', String(c.p.ply));
+        rect.setAttribute('data-series', seriesPtSrc);
+        rect.setAttribute('data-engine-family', 'chessio-neural');
+        const stmTxt = c.p.evaluationStmCp != null ? ` · STM ${(c.p.evaluationStmCp / 100 >= 0 ? '+' : '')}${(c.p.evaluationStmCp / 100).toFixed(2)}` : '';
+        const ttl = document.createElementNS(SVG_NS, 'title');
+        ttl.textContent = `Chessio Neural${c.p.modelVersion ? ` (${c.p.modelVersion})` : ''} · ${c.p.ply === 0 ? 'Start' : c.p.san}: White ${c.p.evalText}${stmTxt}`;
+        rect.appendChild(ttl);
+        svg.appendChild(rect);
+      }
     }
 
     return svg;
@@ -4883,12 +6122,16 @@
 
     const headBtns = document.createElement('div');
     headBtns.className = 'ca-training-actions';
+    const curMode = normalizeEngineMode(settings.engineMode);
     const deepBtn = document.createElement('button');
     deepBtn.type = 'button';
     deepBtn.className = `ca-mini-action${analysisDeepPending ? ' ca-active' : ''}`;
     deepBtn.id = 'ca-an-deep-btn';
     deepBtn.textContent = `Deep D${settings.analysisDeepDepth || 22}`;
-    deepBtn.title = 'Run deeper Stockfish evaluation on this position';
+    deepBtn.disabled = curMode === 'neural';
+    deepBtn.title = curMode === 'neural'
+      ? 'Deep D20–D24 uses Stockfish — switch to Engine Mode to run Stockfish depth search'
+      : 'Run deeper Stockfish evaluation on this position';
     headBtns.appendChild(deepBtn);
 
     const scanBtn = document.createElement('button');
@@ -4896,7 +6139,9 @@
     scanBtn.className = `ca-mini-action${gameScanActive ? ' ca-active' : ''}`;
     scanBtn.id = 'ca-an-scan-btn';
     scanBtn.textContent = gameScanActive ? `Stop (${gameScanQueue.length})` : 'Scan';
-    scanBtn.title = 'Evaluate uncached game moves to populate Eval Graph & ACPL';
+    scanBtn.title = curMode === 'neural'
+      ? 'Evaluate uncached game moves sequentially with Chessio Neural'
+      : 'Evaluate uncached game moves with Stockfish to populate Eval Graph & ACPL';
     headBtns.appendChild(scanBtn);
 
     const ioBtn = document.createElement('button');
@@ -5048,19 +6293,120 @@
     navRow.appendChild(posStatus);
     panel.appendChild(navRow);
 
-    // 4. Compute Timeline Summary & Eval Graph
+    // 4. Compute Separate Source-Strict Summaries (Stockfish vs Chessio Neural)
     const cache = getEvalCache();
+    const nCache = getNeuralCache();
+    const nFilter = getActiveNeuralFilter(settings);
     const startFen = gameStartFen || (chessApi() ? chessApi().START_FEN : activeFen);
-    const summary = anApi.computeGameSummary(startFen, gameMoves, (f) => {
-      const hit = cache ? cache.getByFenAny(f) : null;
-      return hit ? hit.result : null;
-    });
+    const sfSummary = anApi.computeGameSummary(
+      startFen,
+      gameMoves,
+      (f) => {
+        const hit = cache ? cache.getByFenAny(f) : null;
+        return hit ? hit.result : null;
+      },
+      { requireExplicitSource: true }
+    );
+    const neuralSummary = (typeof anApi.computeNeuralGameSummary === 'function')
+      ? anApi.computeNeuralGameSummary(
+          startFen,
+          gameMoves,
+          (f) => {
+            const hit = nCache ? nCache.getByFenAny(f, { modelHash: nFilter.modelHash, engineSource: nFilter.engineSource }) : null;
+            return hit ? hit.result : null;
+          },
+          { engineSource: nFilter.engineSource, modelHash: nFilter.modelHash }
+        )
+      : null;
 
-    if (settings.analysisShowGraph !== false && summary.points.length > 0) {
+    const rawGraphPref = settings.analysisGraphSource || 'active';
+    const displayGraphMode = rawGraphPref === 'active'
+      ? (curMode === 'neural'
+          ? 'chessio-neural'
+          : (sfSummary.evaluatedPlies === 0 && neuralSummary && neuralSummary.evaluatedPlies > 0
+              ? 'chessio-neural'
+              : 'stockfish'))
+      : (rawGraphPref === 'neural' ? 'chessio-neural' : rawGraphPref);
+
+    const activeTimelineSummary = (displayGraphMode === 'chessio-neural' && neuralSummary)
+      ? neuralSummary
+      : (displayGraphMode === 'both'
+          ? (curMode === 'neural' && neuralSummary ? neuralSummary : sfSummary)
+          : sfSummary);
+
+    if (settings.analysisShowGraph !== false && (sfSummary.points.length > 0 || (neuralSummary && neuralSummary.points.length > 0))) {
       const gWrap = document.createElement('div');
       gWrap.className = 'ca-eval-graph-wrap';
       gWrap.id = 'ca-analysis-graph';
-      gWrap.appendChild(buildEvalGraphSVG(summary, activePly));
+
+      const gHead = document.createElement('div');
+      gHead.className = 'ca-graph-head-row';
+      const gBtns = document.createElement('div');
+      gBtns.className = 'ca-training-actions';
+      for (const opt of [
+        { id: 'active', label: 'Active' },
+        { id: 'stockfish', label: 'Stockfish' },
+        { id: 'neural', label: 'Neural' },
+        { id: 'both', label: 'Both' },
+      ]) {
+        const sb = document.createElement('button');
+        sb.type = 'button';
+        sb.className = `ca-mini-action${rawGraphPref === opt.id ? ' ca-active' : ''}`;
+        sb.dataset.anGraphSource = opt.id;
+        sb.textContent = opt.label;
+        gBtns.appendChild(sb);
+      }
+      gHead.appendChild(gBtns);
+      gWrap.appendChild(gHead);
+
+      gWrap.appendChild(buildEvalGraphSVG({
+        sfSummary,
+        neuralSummary,
+        displayMode: displayGraphMode,
+        activePly,
+      }));
+
+      const legend = document.createElement('div');
+      legend.className = 'ca-eval-graph-legend';
+      legend.id = 'ca-eval-graph-legend';
+      if (displayGraphMode === 'stockfish' || displayGraphMode === 'both') {
+        const item = document.createElement('span');
+        item.className = 'ca-legend-item';
+        item.dataset.legendSource = 'stockfish';
+        const sw = document.createElement('span');
+        sw.className = 'ca-legend-swatch ca-swatch-sf';
+        const lbl = document.createElement('span');
+        lbl.textContent = `Stockfish (${sfSummary.evaluatedPlies}/${sfSummary.totalPlies})`;
+        item.appendChild(sw);
+        item.appendChild(lbl);
+        legend.appendChild(item);
+      }
+      if ((displayGraphMode === 'chessio-neural' || displayGraphMode === 'both') && neuralSummary) {
+        const item = document.createElement('span');
+        item.className = 'ca-legend-item';
+        item.dataset.legendSource = neuralSummary.engineSource || 'chessio-neural';
+        const sw = document.createElement('span');
+        sw.className = 'ca-legend-swatch ca-swatch-neural';
+        const lbl = document.createElement('span');
+        const verTag = neuralSummary.modelVersion ? ` ${neuralSummary.modelVersion}` : '';
+        lbl.textContent = `${neuralSummary.engineLabel || 'Chessio Neural'}${verTag} (${neuralSummary.evaluatedPlies}/${neuralSummary.totalPlies})`;
+        item.appendChild(sw);
+        item.appendChild(lbl);
+        legend.appendChild(item);
+      }
+      if (legacySnapshotCache && Object.keys(legacySnapshotCache).length > 0) {
+        const item = document.createElement('span');
+        item.className = 'ca-legend-item';
+        item.dataset.legendSource = 'unknown';
+        const sw = document.createElement('span');
+        sw.className = 'ca-legend-swatch ca-swatch-legacy';
+        const lbl = document.createElement('span');
+        lbl.textContent = `Legacy Unknown (${Object.keys(legacySnapshotCache).length})`;
+        item.appendChild(sw);
+        item.appendChild(lbl);
+        legend.appendChild(item);
+      }
+      gWrap.appendChild(legend);
       panel.appendChild(gWrap);
     }
 
@@ -5069,12 +6415,15 @@
       const mvWrap = document.createElement('div');
       mvWrap.className = 'ca-tl-grid';
       mvWrap.id = 'ca-analysis-moves';
+      const timelineSrcLabel = activeTimelineSummary.engineLabel
+        || (activeTimelineSummary.engineSource === 'stockfish' ? 'Stockfish' : 'Chessio Neural');
 
       const makeMoveBtn = (mv) => {
         const chip = document.createElement('button');
         chip.type = 'button';
         chip.className = 'ca-move-chip';
         chip.dataset.anPly = String(mv.ply);
+        chip.dataset.evalSource = activeTimelineSummary.engineSource || 'unknown';
         if (mv.ply === activePly && (!variationExplorer || variationExplorer.isAtAnchor())) {
           chip.classList.add('ca-active');
         }
@@ -5106,13 +6455,13 @@
         }
 
         chip.title = mv.classification
-          ? `${mv.san}: ${mv.classification.label} (−${mv.classification.cpLoss} cp${mv.bestSanBefore ? `, best ${mv.bestSanBefore}` : ''})`
+          ? `${mv.san} [${timelineSrcLabel}]: ${mv.classification.label} (−${mv.classification.cpLoss} cp${mv.bestSanBefore ? `, best ${mv.bestSanBefore}` : ''})`
           : mv.san;
         return chip;
       };
 
       const rows = [];
-      for (const mv of summary.analyzedMoves) {
+      for (const mv of activeTimelineSummary.analyzedMoves) {
         const lastRow = rows[rows.length - 1];
         if (mv.color === 'white' || !lastRow || lastRow.black || lastRow.fullmove !== mv.fullmove) {
           rows.push({ fullmove: mv.fullmove, white: mv.color === 'white' ? mv : null, black: mv.color === 'black' ? mv : null });
@@ -5185,11 +6534,18 @@
       const doneNote = document.createElement('div');
       doneNote.className = 'ca-insight-compare';
       doneNote.id = 'ca-analysis-complete-note';
-      doneNote.textContent = `${completion.label || 'Completed Game'} · ${gameMoves.length} plies ready (${summary.evaluatedPlies}/${summary.totalPlies} evaluated)`;
+      const evalParts = [];
+      if (sfSummary.evaluatedPlies > 0 || curMode !== 'neural') {
+        evalParts.push(`Stockfish ${sfSummary.evaluatedPlies}/${sfSummary.totalPlies}`);
+      }
+      if (neuralSummary && (neuralSummary.evaluatedPlies > 0 || curMode === 'neural')) {
+        evalParts.push(`Neural ${neuralSummary.evaluatedPlies}/${neuralSummary.totalPlies}`);
+      }
+      doneNote.textContent = `${completion.label || 'Completed Game'} · ${gameMoves.length} plies (${evalParts.join(' · ')})`;
       panel.appendChild(doneNote);
     }
 
-    // 6. Opening / Endgame Insights, Accuracy Summary & Variation Comparison
+    // 6. Opening / Endgame Insights, Source-Strict Accuracy / Neural Avg Δ & Variation Comparison
     if (settings.analysisShowInsights !== false && ins) {
       const insBox = document.createElement('div');
       insBox.className = 'ca-analysis-insights';
@@ -5202,11 +6558,14 @@
         insBox.appendChild(p);
       }
 
-      if (summary.evaluatedPlies > 0 && (summary.whiteAccuracy != null || summary.blackAccuracy != null)) {
+      if ((displayGraphMode === 'stockfish' || displayGraphMode === 'both') &&
+          sfSummary.evaluatedPlies > 0 &&
+          (sfSummary.whiteAccuracy != null || sfSummary.blackAccuracy != null)) {
         const met = document.createElement('div');
         met.className = 'ca-analysis-metrics';
-        const wText = summary.whiteAccuracy != null ? `W Acc ${summary.whiteAccuracy}% (${summary.whiteACPL} ACPL)` : 'W —';
-        const bText = summary.blackAccuracy != null ? `B Acc ${summary.blackAccuracy}% (${summary.blackACPL} ACPL)` : 'B —';
+        met.id = 'ca-sf-accuracy-metrics';
+        const wText = sfSummary.whiteAccuracy != null ? `SF W ${sfSummary.whiteAccuracy}% (${sfSummary.whiteACPL} ACPL)` : 'SF W —';
+        const bText = sfSummary.blackAccuracy != null ? `SF B ${sfSummary.blackAccuracy}% (${sfSummary.blackACPL} ACPL)` : 'SF B —';
         const wEl = document.createElement('span');
         wEl.textContent = wText;
         const bEl = document.createElement('span');
@@ -5216,21 +6575,65 @@
         insBox.appendChild(met);
       }
 
+      if ((displayGraphMode === 'chessio-neural' || displayGraphMode === 'both') &&
+          neuralSummary &&
+          neuralSummary.evaluatedPlies > 0) {
+        const nMet = document.createElement('div');
+        nMet.className = 'ca-analysis-metrics';
+        nMet.id = 'ca-neural-loss-metrics';
+        const nwText = `Neural Avg Δ: W ${neuralSummary.neuralWhiteAvgLossCp != null ? `${neuralSummary.neuralWhiteAvgLossCp}cp` : '—'}`;
+        const nbText = `B ${neuralSummary.neuralBlackAvgLossCp != null ? `${neuralSummary.neuralBlackAvgLossCp}cp` : '—'} (non-ACPL)`;
+        const nwEl = document.createElement('span');
+        nwEl.textContent = nwText;
+        const nbEl = document.createElement('span');
+        nbEl.textContent = nbText;
+        nMet.appendChild(nwEl);
+        nMet.appendChild(nbEl);
+        insBox.appendChild(nMet);
+      }
+
+      if (legacySnapshotCache && activeFen) {
+        const legKey = anApi.positionCoreKey(activeFen).replace(/\s+/g, '|');
+        const legHit = legacySnapshotCache[legKey];
+        if (legHit) {
+          const legNote = document.createElement('div');
+          legNote.className = 'ca-insight-line';
+          legNote.id = 'ca-legacy-unknown-note';
+          const legScoreTxt = legHit.lines?.[0]?.score ? anApi.formatEvalText(legHit.lines[0].score) : '—';
+          legNote.textContent = `Legacy snapshot (Unknown source · depth ${legHit.depth ?? '?'}): ${legHit.bestMove || '—'} (${legScoreTxt})`;
+          insBox.appendChild(legNote);
+        }
+      }
+
       if (variationExplorer && !variationExplorer.isAtAnchor()) {
-        const aHit = cache ? cache.getByFenAny(variationExplorer.anchorFen) : null;
-        const eHit = cache ? cache.getByFenAny(activeFen) : null;
+        let aScore = null;
+        let eScore = null;
+        let cmpLabel = 'Stockfish';
+        if (curMode === 'neural' && nCache) {
+          cmpLabel = 'Chessio Neural';
+          const aHitN = nCache.getByFenAny(variationExplorer.anchorFen, { modelHash: nFilter.modelHash });
+          const eHitN = nCache.getByFenAny(activeFen, { modelHash: nFilter.modelHash });
+          const curN = lookupActiveNeuralForFen(activeFen, settings);
+          aScore = aHitN?.result?.whiteScore || aHitN?.result?.lines?.[0]?.score || null;
+          eScore = eHitN?.result?.whiteScore || eHitN?.result?.lines?.[0]?.score || curN?.whiteScore || null;
+        } else {
+          const aHit = cache ? cache.getByFenAny(variationExplorer.anchorFen) : null;
+          const eHit = cache ? cache.getByFenAny(activeFen) : null;
+          aScore = aHit?.result?.lines?.[0]?.score || null;
+          eScore = eHit?.result?.lines?.[0]?.score || (lastRawLines?.[0]?.score || null);
+        }
         const cmp = anApi.comparePositions(
           variationExplorer.anchorFen,
-          aHit?.result?.lines?.[0]?.score || null,
+          aScore,
           activeFen,
-          eHit?.result?.lines?.[0]?.score || (lastRawLines?.[0]?.score || null),
+          eScore,
           variationExplorer.currentNode()?.san || ''
         );
         if (cmp) {
           const cmpEl = document.createElement('div');
           cmpEl.className = 'ca-insight-compare';
           cmpEl.id = 'ca-analysis-compare';
-          cmpEl.textContent = `Compare vs Anchor (${cmp.anchorEvalText} → ${cmp.exploredEvalText}): ${cmp.summary}`;
+          cmpEl.textContent = `${cmpLabel} vs Anchor (${cmp.anchorEvalText} → ${cmp.exploredEvalText}): ${cmp.summary}`;
           insBox.appendChild(cmpEl);
         }
       }
@@ -5259,14 +6662,22 @@
     const existingDraft = shadowRoot.getElementById('ca-coach-reason-input')?.value || '';
     const activeFen = getActiveAnalysisFEN() || lastFEN || chess.START_FEN;
     const activePly = gameCursor >= 0 ? gameCursor : gameMoves.length;
+    const curMode = normalizeEngineMode(settings.engineMode);
     const cache = getEvalCache();
+    const nCache = getNeuralCache();
+    const nFilter = getActiveNeuralFilter(settings);
     const startFen = gameStartFen || chess.START_FEN;
     const anApi = analysisApi();
     const summary = (anApi && gameMoves.length > 0)
-      ? anApi.computeGameSummary(startFen, gameMoves, (f) => {
-          const hit = cache ? cache.getByFenAny(f) : null;
-          return hit ? hit.result : null;
-        })
+      ? (curMode === 'neural' && typeof anApi.computeNeuralGameSummary === 'function'
+          ? anApi.computeNeuralGameSummary(startFen, gameMoves, (f) => {
+              const hit = nCache ? nCache.getByFenAny(f, { modelHash: nFilter.modelHash }) : null;
+              return hit ? hit.result : null;
+            })
+          : anApi.computeGameSummary(startFen, gameMoves, (f) => {
+              const hit = cache ? cache.getByFenAny(f) : null;
+              return hit ? hit.result : null;
+            }, { requireExplicitSource: true }))
       : null;
 
     coachPanel.classList.remove('ca-hidden');
@@ -5278,6 +6689,9 @@
       summary,
       settings,
       cache,
+      nCache,
+      nFilter,
+      curMode,
       startFen,
       activePlayerColor: detectPlayerColor(),
       draftReasoning: existingDraft,
@@ -5292,29 +6706,70 @@
     const qaEnabled = !!settings.coachModeEnabled;
     if (!cApi || !chess || (!coachEnabled && !qaEnabled)) return;
 
-    const { activeFen, activePly, summary, cache, startFen, activePlayerColor, draftReasoning } = ctx;
-    const activeMatchesLast = lastRawLines && lastRawLines.length > 0 &&
-      (!lastAnalyzedFEN || fenPositionKey(lastAnalyzedFEN) === fenPositionKey(activeFen));
-    const activeCacheHit = cache ? cache.getByFenAny(activeFen) : null;
-    const activeLines = activeMatchesLast ? lastRawLines : (activeCacheHit?.result?.lines || null);
+    const { activeFen, activePly, summary, cache, nCache, nFilter, curMode, startFen, activePlayerColor, draftReasoning } = ctx;
+    const isNeuralCoach = curMode === 'neural';
+    const coachEngineSource = isNeuralCoach ? nFilter.engineSource : (curMode === 'human' ? 'human' : 'stockfish');
 
-    // Resolve played move context when inspecting a game ply or exploration variation move
+    let activeLines = null;
+    let activeNeuralCtx = null;
     let moveCtx = null;
-    if (variationExplorer && !variationExplorer.isAtAnchor()) {
-      const vc = variationExplorer.getCursor();
-      const vMoves = variationExplorer.getLineMoves();
-      const curNode = vMoves[vc - 1];
-      if (curNode) {
-        const fenBefore = vc <= 1 ? variationExplorer.anchorFen : (vMoves[vc - 2]?.fen || variationExplorer.anchorFen);
-        const beforeRes = cache ? cache.getByFenAny(fenBefore)?.result : null;
-        const afterRes = activeLines ? { lines: activeLines } : (cache ? cache.getByFenAny(activeFen)?.result : null);
-        moveCtx = { fenBefore, uciOrSan: curNode.uci || curNode.san, san: curNode.san, beforeRes, afterRes };
+
+    if (isNeuralCoach) {
+      activeNeuralCtx = lookupActiveNeuralForFen(activeFen, settings);
+      activeLines = (activeNeuralCtx && Array.isArray(activeNeuralCtx.lines)) ? activeNeuralCtx.lines : null;
+
+      if (variationExplorer && !variationExplorer.isAtAnchor()) {
+        const vc = variationExplorer.getCursor();
+        const vMoves = variationExplorer.getLineMoves();
+        const curNode = vMoves[vc - 1];
+        if (curNode) {
+          const fenBefore = vc <= 1 ? variationExplorer.anchorFen : (vMoves[vc - 2]?.fen || variationExplorer.anchorFen);
+          const beforeHit = nCache ? nCache.getByFenAny(fenBefore, { modelHash: nFilter.modelHash }) : null;
+          const afterHit = nCache ? nCache.getByFenAny(activeFen, { modelHash: nFilter.modelHash }) : null;
+          const afterRes = activeNeuralCtx || (afterHit ? afterHit.result : null);
+          moveCtx = {
+            fenBefore,
+            uciOrSan: curNode.uci || curNode.san,
+            san: curNode.san,
+            beforeRes: beforeHit ? beforeHit.result : null,
+            afterRes,
+          };
+        }
+      } else if (activePly > 0 && gameMoves[activePly - 1]) {
+        const mv = gameMoves[activePly - 1];
+        const beforeHit = nCache ? nCache.getByFenAny(mv.fenBefore, { modelHash: nFilter.modelHash }) : null;
+        const afterHit = nCache ? nCache.getByFenAny(mv.fenAfter, { modelHash: nFilter.modelHash }) : null;
+        const afterRes = activeNeuralCtx || (afterHit ? afterHit.result : null);
+        moveCtx = {
+          fenBefore: mv.fenBefore,
+          uciOrSan: mv.uci || mv.san,
+          san: mv.san,
+          beforeRes: beforeHit ? beforeHit.result : null,
+          afterRes,
+        };
       }
-    } else if (activePly > 0 && gameMoves[activePly - 1]) {
-      const mv = gameMoves[activePly - 1];
-      const beforeRes = cache ? cache.getByFenAny(mv.fenBefore)?.result : null;
-      const afterRes = activeLines ? { lines: activeLines } : (cache ? cache.getByFenAny(mv.fenAfter)?.result : null);
-      moveCtx = { fenBefore: mv.fenBefore, uciOrSan: mv.uci || mv.san, san: mv.san, beforeRes, afterRes };
+    } else {
+      const activeMatchesLast = lastRawLines && lastRawLines.length > 0 &&
+        (!lastAnalyzedFEN || fenPositionKey(lastAnalyzedFEN) === fenPositionKey(activeFen));
+      const activeCacheHit = cache ? cache.getByFenAny(activeFen) : null;
+      activeLines = activeMatchesLast ? lastRawLines : (activeCacheHit?.result?.lines || null);
+
+      if (variationExplorer && !variationExplorer.isAtAnchor()) {
+        const vc = variationExplorer.getCursor();
+        const vMoves = variationExplorer.getLineMoves();
+        const curNode = vMoves[vc - 1];
+        if (curNode) {
+          const fenBefore = vc <= 1 ? variationExplorer.anchorFen : (vMoves[vc - 2]?.fen || variationExplorer.anchorFen);
+          const beforeRes = cache ? cache.getByFenAny(fenBefore)?.result : null;
+          const afterRes = activeLines ? { lines: activeLines } : (cache ? cache.getByFenAny(activeFen)?.result : null);
+          moveCtx = { fenBefore, uciOrSan: curNode.uci || curNode.san, san: curNode.san, beforeRes, afterRes };
+        }
+      } else if (activePly > 0 && gameMoves[activePly - 1]) {
+        const mv = gameMoves[activePly - 1];
+        const beforeRes = cache ? cache.getByFenAny(mv.fenBefore)?.result : null;
+        const afterRes = activeLines ? { lines: activeLines } : (cache ? cache.getByFenAny(mv.fenAfter)?.result : null);
+        moveCtx = { fenBefore: mv.fenBefore, uciOrSan: mv.uci || mv.san, san: mv.san, beforeRes, afterRes };
+      }
     }
 
     let resolvedAction = coachActionMode;
@@ -5332,8 +6787,21 @@
       ? `${arr.length}:${arr[0].pv?.[0] || ''}:${arr[0].depth || 0}:${arr[0].score?.value ?? ''}`
       : 'none';
 
+    const activeModelHash = isNeuralCoach ? (activeNeuralCtx?.modelHash || moveCtx?.afterRes?.modelHash || nFilter.modelHash) : null;
+    const activeModelVersion = isNeuralCoach ? (activeNeuralCtx?.modelVersion || moveCtx?.afterRes?.modelVersion || nFilter.modelVersion) : null;
+    const coachSrcMeta = {
+      engineSource: coachEngineSource,
+      modelVersion: activeModelVersion,
+      modelHash: activeModelHash,
+      neuralContext: isNeuralCoach ? (moveCtx?.afterRes || activeNeuralCtx) : null,
+      searchDepth: isNeuralCoach ? (activeNeuralCtx?.searchDepth ?? 1) : undefined,
+      quiescenceDepth: isNeuralCoach ? (activeNeuralCtx?.quiescenceDepth ?? 2) : undefined,
+    };
+
     const cacheParts = {
       kind: resolvedAction,
+      engineSource: coachEngineSource,
+      modelHash: activeModelHash,
       fen: activeFen,
       playedUci: moveCtx ? `${moveCtx.fenBefore}|${moveCtx.uciOrSan}` : '-',
       evalSig: `${sigLines(activeLines)}|${sigLines(moveCtx?.beforeRes?.lines)}|${sigLines(moveCtx?.afterRes?.lines)}`,
@@ -5347,11 +6815,14 @@
     if (!coachRes) {
       if (resolvedAction === 'move' && moveCtx) {
         coachRes = cApi.explainMove({
+          ...coachSrcMeta,
           fenBefore: moveCtx.fenBefore,
           playedUciOrSan: moveCtx.uciOrSan,
           engineLinesBefore: moveCtx.beforeRes?.lines || null,
           engineLinesAfter: moveCtx.afterRes?.lines || null,
           bestMoveBefore: moveCtx.beforeRes?.bestMove || null,
+          evalBefore: moveCtx.beforeRes?.whiteScore || null,
+          evalAfter: moveCtx.afterRes?.whiteScore || null,
           playerColor: activePlayerColor,
           learningLevel: level,
           detail,
@@ -5363,6 +6834,7 @@
         coachCompareIdxA = safeA;
         coachCompareIdxB = safeB;
         coachRes = cApi.compareCandidates({
+          ...coachSrcMeta,
           fen: activeFen,
           engineLines: activeLines,
           primaryIdx: safeA,
@@ -5372,6 +6844,7 @@
         });
       } else {
         coachRes = cApi.explainPosition({
+          ...coachSrcMeta,
           fen: activeFen,
           engineLines: activeLines,
           historyMoves: gameMoves.slice(0, activePly),
@@ -5417,6 +6890,14 @@
     titleEl.className = 'ca-coach-title';
     titleEl.textContent = 'AI Coach';
     titleWrap.appendChild(titleEl);
+
+    const srcPillEl = document.createElement('span');
+    srcPillEl.className = `ca-src-pill ${isNeuralCoach ? 'ca-src-neural' : 'ca-src-sf'}`;
+    srcPillEl.id = 'ca-coach-source-pill';
+    srcPillEl.textContent = isNeuralCoach
+      ? (nFilter.modelKey === 'v2c' ? 'Chessio Neural V2-C' : 'Chessio Neural V1')
+      : (curMode === 'human' ? 'Human · Stockfish' : 'Stockfish');
+    titleWrap.appendChild(srcPillEl);
 
     const badgeEl = document.createElement('span');
     const tone = (coachRes && coachRes.classification && coachRes.classification.tone) || 'info';
@@ -5480,8 +6961,9 @@
     card.appendChild(actionsRow);
 
     if (settings.coachModeEnabled) {
-      if (!coachQuestionState || coachQuestionState.fen !== activeFen || coachQuestionState.learningLevel !== level) {
+      if (!coachQuestionState || coachQuestionState.fen !== activeFen || coachQuestionState.learningLevel !== level || coachQuestionState.engineSource !== coachEngineSource) {
         coachQuestionState = cApi.createCoachQuestion({
+          ...coachSrcMeta,
           fen: activeFen,
           engineLines: activeLines,
           learningLevel: level,
@@ -5611,11 +7093,15 @@
         const metaRow = document.createElement('div');
         metaRow.className = 'ca-coach-eval-meta';
         const leftMeta = document.createElement('span');
+        const srcMetaTag = isNeuralCoach
+          ? `Chessio Neural${activeModelVersion ? ` (${activeModelVersion})` : ''} · D1+Q2`
+          : (curMode === 'human' ? 'Human Simulation · Stockfish' : 'Stockfish');
+        const wdlMetaStr = (isNeuralCoach && coachRes.wdlSummary) ? ` · ${coachRes.wdlSummary}` : '';
         leftMeta.textContent = coachRes.evalBeforeText && coachRes.evalAfterText
-          ? `Engine eval: ${coachRes.evalBeforeText} → ${coachRes.evalAfterText}`
+          ? `${srcMetaTag}: ${coachRes.evalBeforeText} → ${coachRes.evalAfterText}${wdlMetaStr}`
           : (coachRes.kind === 'compare' && coachRes.primary && coachRes.secondary
-            ? `Edge: ${coachRes.bestSan || '—'} (${coachRes.primary.evalText} vs ${coachRes.secondary.evalText})`
-            : `Engine eval: ${coachRes.evalText || (coachRes.terminal ? 'Terminal' : 'Verified')} · Best ${coachRes.bestSan || '—'}`);
+            ? `${srcMetaTag} edge: ${coachRes.bestSan || '—'} (${coachRes.primary.evalText} vs ${coachRes.secondary.evalText})`
+            : `${srcMetaTag}: ${coachRes.evalText || (coachRes.terminal ? 'Terminal' : 'Verified')} · Best ${coachRes.bestSan || '—'}${wdlMetaStr}`);
         metaRow.appendChild(leftMeta);
 
         const expBtn = document.createElement('button');
@@ -5659,6 +7145,7 @@
     const liveEnd = gameSource === 'live' ? detectGameCompletion(activeFen).ended : false;
     if (gameMoves.length > 0 && showExplanation && (settings.advancedAnalysis || liveEnd)) {
       const review = cApi.buildGameReviewPlan({
+        engineSource: isNeuralCoach ? 'chessio-neural' : 'stockfish',
         startFen,
         moves: gameMoves,
         gameSummary: summary,
@@ -5834,6 +7321,7 @@
     statusSec.className = 'ca-setting-section';
     const statusTitle = document.createElement('div');
     statusTitle.className = 'ca-setting-title';
+    statusTitle.id = 'ca-engine-center-title';
     statusTitle.textContent = 'Stockfish 18 Engine';
     const statusRow = document.createElement('div');
     statusRow.className = 'ca-setting-row';
@@ -5874,6 +7362,7 @@
     for (const em of [
       { id: 'engine', label: 'Engine' },
       { id: 'human', label: 'Human' },
+      { id: 'neural', label: 'Neural' },
     ]) {
       const p = document.createElement('button');
       p.type = 'button';
@@ -5925,6 +7414,7 @@
 
     const hashRow = document.createElement('div');
     hashRow.className = 'ca-setting-row';
+    hashRow.id = 'ca-hash-setting-row';
     const hashLbl = document.createElement('span');
     hashLbl.textContent = 'Hash Table';
     const hashPills = document.createElement('div');
@@ -5948,66 +7438,100 @@
     humanHeader.className = 'ca-human-header';
     const humanTitle = document.createElement('span');
     humanTitle.className = 'ca-setting-title';
-    humanTitle.textContent = 'Human Mode Simulation';
+    humanTitle.id = 'ca-human-settings-title';
+    humanTitle.textContent = 'Human Rating (Lichess Elo)';
     const humanBadge = document.createElement('span');
     humanBadge.className = 'ca-human-badge';
     humanBadge.id = 'ca-human-rating-badge';
-    humanBadge.textContent = '~1000 (800–1200)';
+    humanBadge.textContent = 'Lichess ~1200';
     humanHeader.appendChild(humanTitle);
     humanHeader.appendChild(humanBadge);
     humanSec.appendChild(humanHeader);
 
-    const skillCol = document.createElement('div');
-    skillCol.className = 'ca-setting-col';
-    const skillLbl = document.createElement('span');
-    skillLbl.textContent = 'Skill Level';
-    const skillPills = document.createElement('div');
-    skillPills.className = 'ca-pill-group';
-    for (const sk of [
-      { id: 'beginner', label: 'Beginner' },
-      { id: 'intermediate', label: 'Intermediate' },
-      { id: 'advanced', label: 'Advanced' },
-      { id: 'expert', label: 'Expert' },
-      { id: 'custom', label: 'Custom' },
-    ]) {
-      const p = document.createElement('button');
-      p.type = 'button';
-      p.className = 'ca-pill';
-      p.dataset.settingHumanSkill = sk.id;
-      p.textContent = sk.label;
-      skillPills.appendChild(p);
-    }
-    skillCol.appendChild(skillLbl);
-    skillCol.appendChild(skillPills);
-    humanSec.appendChild(skillCol);
+    const eloBlock = document.createElement('div');
+    eloBlock.className = 'ca-human-subblock';
+    eloBlock.id = 'ca-human-elo-block';
 
-    const customRow = document.createElement('div');
-    customRow.className = 'ca-setting-row ca-hidden';
-    customRow.id = 'ca-human-custom-row';
-    const customLbl = document.createElement('span');
-    customLbl.textContent = 'Target Rating';
-    const customSlider = document.createElement('input');
-    customSlider.type = 'range';
-    customSlider.className = 'ca-slider';
-    customSlider.id = 'ca-human-rating-slider';
-    customSlider.min = '400';
-    customSlider.max = '2400';
-    customSlider.step = '50';
-    const customVal = document.createElement('span');
-    customVal.className = 'ca-slider-val';
-    customVal.id = 'ca-human-rating-val';
-    customVal.textContent = '1200';
-    customRow.appendChild(customLbl);
-    customRow.appendChild(customSlider);
-    customRow.appendChild(customVal);
-    humanSec.appendChild(customRow);
+    const eloTopRow = document.createElement('div');
+    eloTopRow.className = 'ca-setting-row';
+    const eloLbl = document.createElement('label');
+    eloLbl.className = 'ca-setting-label';
+    eloLbl.setAttribute('for', 'ca-human-elo-input');
+    eloLbl.textContent = 'Playing strength = Elo';
+    const eloNumWrap = document.createElement('div');
+    eloNumWrap.className = 'ca-elo-num-wrap';
+    const eloInput = document.createElement('input');
+    eloInput.type = 'number';
+    eloInput.className = 'ca-elo-num-input';
+    eloInput.id = 'ca-human-elo-input';
+    eloInput.min = '400';
+    eloInput.max = '2400';
+    eloInput.step = '1';
+    eloInput.value = '1200';
+    eloInput.setAttribute('aria-label', 'Human Rating (Lichess Elo)');
+    const eloUnit = document.createElement('span');
+    eloUnit.className = 'ca-elo-unit';
+    eloUnit.textContent = 'Elo';
+    eloNumWrap.appendChild(eloInput);
+    eloNumWrap.appendChild(eloUnit);
+    eloTopRow.appendChild(eloLbl);
+    eloTopRow.appendChild(eloNumWrap);
+    eloBlock.appendChild(eloTopRow);
+
+    const eloSlider = document.createElement('input');
+    eloSlider.type = 'range';
+    eloSlider.className = 'ca-slider ca-slider-full';
+    eloSlider.id = 'ca-human-rating-slider';
+    eloSlider.min = '400';
+    eloSlider.max = '2400';
+    eloSlider.step = '1';
+    eloSlider.value = '1200';
+    eloSlider.setAttribute('aria-label', 'Human Rating Slider');
+    eloBlock.appendChild(eloSlider);
+
+    const eloTicks = document.createElement('div');
+    eloTicks.className = 'ca-elo-ticks';
+    eloTicks.setAttribute('aria-label', 'Numeric Elo anchors');
+    for (const anchor of [400, 800, 1200, 1600, 2000, 2400]) {
+      const tb = document.createElement('button');
+      tb.type = 'button';
+      tb.className = 'ca-elo-tick';
+      tb.dataset.eloJump = String(anchor);
+      tb.textContent = String(anchor);
+      eloTicks.appendChild(tb);
+    }
+    eloBlock.appendChild(eloTicks);
+
+    const eloValidationMsg = document.createElement('div');
+    eloValidationMsg.className = 'ca-human-validation-msg ca-hidden';
+    eloValidationMsg.id = 'ca-human-elo-validation';
+    eloValidationMsg.textContent = 'Enter a Lichess rating between 400 and 2400 (clamped on apply).';
+    eloBlock.appendChild(eloValidationMsg);
+
+    const eloHelp = document.createElement('div');
+    eloHelp.className = 'ca-human-elo-help';
+    eloHelp.textContent = 'Select any integer (400–2400). Governs simulated tactical strength and mistake rate on Lichess rating scale (not FIDE Elo).';
+    eloBlock.appendChild(eloHelp);
+
+    humanSec.appendChild(eloBlock);
 
     const styleCol = document.createElement('div');
-    styleCol.className = 'ca-setting-col';
+    styleCol.className = 'ca-human-subblock ca-human-style-block';
+    styleCol.id = 'ca-human-style-block';
+    const styleHead = document.createElement('div');
+    styleHead.className = 'ca-human-subheader';
     const styleLbl = document.createElement('span');
-    styleLbl.textContent = 'Playing Style';
+    styleLbl.textContent = 'Playing preference = Style';
+    const styleScope = document.createElement('span');
+    styleScope.className = 'ca-style-scope-note';
+    styleScope.id = 'ca-style-scope-note';
+    styleScope.textContent = 'Keeps ~1200 Elo skill';
+    styleHead.appendChild(styleLbl);
+    styleHead.appendChild(styleScope);
     const stylePills = document.createElement('div');
     stylePills.className = 'ca-pill-group';
+    stylePills.setAttribute('role', 'radiogroup');
+    stylePills.setAttribute('aria-label', 'Human Playing Style');
     for (const st of [
       { id: 'balanced', label: 'Balanced' },
       { id: 'aggressive', label: 'Aggressive' },
@@ -6023,7 +7547,7 @@
       p.textContent = st.label;
       stylePills.appendChild(p);
     }
-    styleCol.appendChild(styleLbl);
+    styleCol.appendChild(styleHead);
     styleCol.appendChild(stylePills);
     humanSec.appendChild(styleCol);
 
@@ -6031,6 +7555,51 @@
     humanSummary.className = 'ca-human-summary';
     humanSummary.id = 'ca-human-summary';
     humanSec.appendChild(humanSummary);
+
+    const neuralSec = document.createElement('div');
+    neuralSec.className = 'ca-setting-section ca-neural-settings ca-hidden';
+    neuralSec.id = 'ca-neural-settings';
+
+    const neuralHeader = document.createElement('div');
+    neuralHeader.className = 'ca-human-header';
+    const neuralTitle = document.createElement('span');
+    neuralTitle.className = 'ca-setting-title';
+    neuralTitle.textContent = 'Chessio Neural Engine';
+    const neuralBadge = document.createElement('span');
+    neuralBadge.className = 'ca-human-badge';
+    neuralBadge.id = 'ca-neural-model-badge';
+    neuralBadge.textContent = 'V2-C · CHN2 L384';
+    neuralHeader.appendChild(neuralTitle);
+    neuralHeader.appendChild(neuralBadge);
+    neuralSec.appendChild(neuralHeader);
+
+    const neuralVerCol = document.createElement('div');
+    neuralVerCol.className = 'ca-setting-col';
+    const neuralVerLbl = document.createElement('span');
+    neuralVerLbl.textContent = 'Model Version';
+    const neuralVerPills = document.createElement('div');
+    neuralVerPills.className = 'ca-pill-group';
+    for (const mOpt of [
+      { id: 'v2c', label: 'V2-C (Default)', title: 'CHN2 V2-C L384-H64x64 · 50ms search (PolicyOrdering OFF)' },
+      { id: 'v1', label: 'V1 (Rollback)', title: 'CHNN V1 L256-H32x32 · fixed D1+Q2 baseline fallback' },
+    ]) {
+      const mp = document.createElement('button');
+      mp.type = 'button';
+      mp.className = 'ca-pill';
+      mp.dataset.settingNeuralModel = mOpt.id;
+      mp.textContent = mOpt.label;
+      mp.title = mOpt.title;
+      neuralVerPills.appendChild(mp);
+    }
+    neuralVerCol.appendChild(neuralVerLbl);
+    neuralVerCol.appendChild(neuralVerPills);
+    neuralSec.appendChild(neuralVerCol);
+
+    const neuralSummary = document.createElement('div');
+    neuralSummary.className = 'ca-human-summary';
+    neuralSummary.id = 'ca-neural-summary';
+    neuralSummary.textContent = 'Independent offline CHN2 V2-C (L384, H64x64) + 50ms iterative-deepening search (PolicyOrdering OFF). Weights load lazily only when Neural Mode is active.';
+    neuralSec.appendChild(neuralSummary);
 
     const strengthNote = document.createElement('div');
     strengthNote.className = 'ca-setting-note';
@@ -6040,6 +7609,7 @@
     enginePane.appendChild(statusSec);
     enginePane.appendChild(modeSec);
     enginePane.appendChild(humanSec);
+    enginePane.appendChild(neuralSec);
     enginePane.appendChild(strengthNote);
 
     // ── Pane 2: Panel Settings & Personalization (Milestones 2 & 8) ─────────
@@ -6841,9 +8411,32 @@
     autoSaveRow.appendChild(autoSaveBtn);
     anSec.appendChild(autoSaveRow);
 
+    const anGraphSrcRow = document.createElement('div');
+    anGraphSrcRow.className = 'ca-setting-row';
+    const anGraphSrcLbl = document.createElement('span');
+    anGraphSrcLbl.textContent = 'Graph Source';
+    const anGraphSrcPills = document.createElement('div');
+    anGraphSrcPills.className = 'ca-pill-group';
+    for (const gs of [
+      { id: 'active', label: 'Active' },
+      { id: 'stockfish', label: 'Stockfish' },
+      { id: 'neural', label: 'Neural' },
+      { id: 'both', label: 'Both' },
+    ]) {
+      const p = document.createElement('button');
+      p.type = 'button';
+      p.className = 'ca-pill';
+      p.dataset.settingGraphSource = gs.id;
+      p.textContent = gs.label;
+      anGraphSrcPills.appendChild(p);
+    }
+    anGraphSrcRow.appendChild(anGraphSrcLbl);
+    anGraphSrcRow.appendChild(anGraphSrcPills);
+    anSec.appendChild(anGraphSrcRow);
+
     const anNote = document.createElement('div');
     anNote.className = 'ca-setting-note';
-    anNote.textContent = 'Explore variations, Eval Graph, and PGN/FEN offline. Results cache per position.';
+    anNote.textContent = 'Explore variations, Eval Graph, and PGN/FEN offline. Stockfish & Neural caches remain isolated.';
     anSec.appendChild(anNote);
     analysisPane.appendChild(anSec);
 
@@ -6952,7 +8545,7 @@
 
     const coachNote = document.createElement('div');
     coachNote.className = 'ca-setting-note';
-    coachNote.textContent = 'Explanations are grounded strictly in Stockfish results offline. No API keys stored; external phrasing stays off unless explicitly enabled with consent.';
+    coachNote.textContent = 'Explanations are grounded strictly in verified Stockfish or Chessio Neural evaluations offline. External phrasing stays off unless explicitly enabled with consent.';
     coachSec.appendChild(coachNote);
     analysisPane.appendChild(coachSec);
 
@@ -7072,59 +8665,109 @@
       el.classList.toggle('ca-active', el.dataset.settingHash === curHash);
     });
 
-    const curEngineMode = settings.engineMode === 'human' ? 'human' : 'engine';
+    const curEngineMode = normalizeEngineMode(settings.engineMode);
     shadowRoot.querySelectorAll('[data-setting-engine-mode]').forEach((el) => {
       el.classList.toggle('ca-active', el.dataset.settingEngineMode === curEngineMode);
     });
+    const ecTitleEl = shadowRoot.getElementById('ca-engine-center-title');
+    if (ecTitleEl) {
+      ecTitleEl.textContent = curEngineMode === 'neural'
+        ? 'Chessio Neural Engine'
+        : (curEngineMode === 'human' ? 'Human Simulation (Stockfish)' : 'Stockfish 18 Engine');
+    }
     const humanSecEl = shadowRoot.getElementById('ca-human-settings');
     if (humanSecEl) humanSecEl.classList.toggle('ca-hidden', curEngineMode !== 'human');
+    const neuralSecEl = shadowRoot.getElementById('ca-neural-settings');
+    if (neuralSecEl) neuralSecEl.classList.toggle('ca-hidden', curEngineMode !== 'neural');
     const strengthNoteEl = shadowRoot.getElementById('ca-engine-strength-note');
-    if (strengthNoteEl) strengthNoteEl.classList.toggle('ca-hidden', curEngineMode === 'human');
+    if (strengthNoteEl) strengthNoteEl.classList.toggle('ca-hidden', curEngineMode !== 'engine');
+    const neuralPanelEl = shadowRoot.getElementById('ca-neural-panel');
+    if (neuralPanelEl && (curEngineMode !== 'neural' || settings.puzzleMode)) {
+      neuralPanelEl.classList.add('ca-hidden');
+      neuralPanelEl.textContent = '';
+    }
 
     const eloSelectEl = shadowRoot.getElementById('ca-elo-select');
     if (eloSelectEl) {
-      eloSelectEl.disabled = curEngineMode === 'human';
-      eloSelectEl.title = curEngineMode === 'human'
-        ? 'Strength is controlled by Human Mode in Engine Center'
-        : "Engine strength — match your opponent's Elo";
+      eloSelectEl.disabled = curEngineMode === 'human' || curEngineMode === 'neural';
+      eloSelectEl.title = curEngineMode === 'neural'
+        ? 'Strength is controlled by Chessio Neural (Stockfish Elo disabled)'
+        : (curEngineMode === 'human'
+            ? 'Strength is controlled by Human Mode in Engine Center'
+            : "Engine strength — match your opponent's Elo");
     }
+    const depthSelectEl = shadowRoot.getElementById('ca-depth-select');
+    if (depthSelectEl) {
+      depthSelectEl.disabled = curEngineMode === 'neural';
+      depthSelectEl.title = curEngineMode === 'neural'
+        ? (settings.neuralModelVersion === 'v1' ? 'Chessio Neural V1 uses fixed quiescence depth (D1+Q2)' : 'Chessio Neural V2-C uses fixed 50ms iterative deepening (D12/Q2)')
+        : 'Analysis Depth';
+    }
+    shadowRoot.querySelectorAll('[data-setting-hash]').forEach((el) => {
+      el.disabled = curEngineMode === 'neural';
+      el.title = curEngineMode === 'neural' ? 'Stockfish hash setting unused in Neural Mode' : '';
+    });
     const bestLblEl = shadowRoot.getElementById('ca-best-label');
     if (bestLblEl) {
-      bestLblEl.textContent = settings.puzzleMode ? 'Puzzle' : (curEngineMode === 'human' ? 'Human Move' : 'Best Move');
+      bestLblEl.textContent = settings.puzzleMode
+        ? 'Puzzle'
+        : (curEngineMode === 'human' ? 'Human Move' : (curEngineMode === 'neural' ? 'Neural Best' : 'Best Move'));
+    }
+    if (curEngineMode === 'neural') {
+      syncNeuralDrawerSummary(shadowRoot);
     }
 
-    const curHumanSkill = settings.humanSkill || 'intermediate';
-    shadowRoot.querySelectorAll('[data-setting-human-skill]').forEach((el) => {
-      el.classList.toggle('ca-active', el.dataset.settingHumanSkill === curHumanSkill);
-    });
-    const customRowEl = shadowRoot.getElementById('ca-human-custom-row');
-    if (customRowEl) customRowEl.classList.toggle('ca-hidden', curHumanSkill !== 'custom');
-
-    const curCustomRating = settings.humanCustomRating || 1200;
+    const hApi = humanApi();
+    const curHumanElo = hApi
+      ? hApi.normalizeElo(settings.humanElo)
+      : Math.max(400, Math.min(2400, Math.round(Number(settings.humanElo) || 1200)));
     const hrSlider = shadowRoot.getElementById('ca-human-rating-slider');
-    const hrVal = shadowRoot.getElementById('ca-human-rating-val');
-    if (hrSlider) hrSlider.value = String(curCustomRating);
-    if (hrVal) hrVal.textContent = String(curCustomRating);
+    const hrInput = shadowRoot.getElementById('ca-human-elo-input');
+    const hrScope = shadowRoot.getElementById('ca-style-scope-note');
+    if (hrSlider) hrSlider.value = String(curHumanElo);
+    if (hrInput && shadowRoot.activeElement !== hrInput) {
+      hrInput.value = String(curHumanElo);
+      hrInput.classList.remove('ca-invalid');
+      const valEl = shadowRoot.getElementById('ca-human-elo-validation');
+      if (valEl) valEl.classList.add('ca-hidden');
+    }
+    if (hrScope) hrScope.textContent = `Keeps Lichess ~${curHumanElo} Elo skill`;
+
+    let nearestTick = 1200;
+    let minTickDist = Infinity;
+    for (const anchor of [400, 800, 1200, 1600, 2000, 2400]) {
+      const d = Math.abs(curHumanElo - anchor);
+      if (d < minTickDist) {
+        minTickDist = d;
+        nearestTick = anchor;
+      }
+    }
+    shadowRoot.querySelectorAll('[data-elo-jump]').forEach((el) => {
+      el.classList.toggle('ca-active', Number(el.dataset.eloJump) === nearestTick);
+    });
 
     const curHumanStyle = settings.humanStyle || 'balanced';
     shadowRoot.querySelectorAll('[data-setting-human-style]').forEach((el) => {
       el.classList.toggle('ca-active', el.dataset.settingHumanStyle === curHumanStyle);
     });
 
-    const hApi = humanApi();
     const badgeEl = shadowRoot.getElementById('ca-human-rating-badge');
     const summaryEl = shadowRoot.getElementById('ca-human-summary');
-    if (hApi) {
-      const skProf = hApi.getSkillProfile(curHumanSkill, curCustomRating);
-      const stProf = hApi.getStyleProfile(curHumanStyle);
-      if (badgeEl) {
-        badgeEl.textContent = curHumanSkill === 'custom'
-          ? `Custom · ~${skProf.rating}`
-          : `~${skProf.rating} (${skProf.rangeLabel})`;
+    const eloProf = hApi && typeof hApi.describeEloProfile === 'function' ? hApi.describeEloProfile(curHumanElo) : null;
+    const stProf = hApi && typeof hApi.getStyleProfile === 'function' ? hApi.getStyleProfile(curHumanStyle) : { label: curHumanStyle, summary: '' };
+    if (badgeEl) {
+      badgeEl.textContent = `Lichess ~${curHumanElo}`;
+    }
+    if (summaryEl) {
+      const isSparseBoundary = eloProf && (eloProf.regionConfidence === 'sparse_boundary_low' || eloProf.regionConfidence === 'sparse_boundary_high');
+      summaryEl.classList.toggle('ca-boundary-warn', Boolean(isSparseBoundary));
+      const notes = [
+        `Calibrated continuous Elo (${eloProf ? eloProf.calibrationSource : 'phase2-cont-elo-v1'}) · Style ${stProf.label}: ${stProf.summary || stProf.description || ''}`,
+      ];
+      if (isSparseBoundary && eloProf.uncertaintyNote) {
+        notes.push(eloProf.uncertaintyNote);
       }
-      if (summaryEl) {
-        summaryEl.textContent = `${skProf.label} · ${stProf.label}: ${skProf.summary} ${stProf.summary} Ratings are approximate simulation targets, not calibrated Elo.`;
-      }
+      summaryEl.textContent = notes.join(' ');
     }
 
     shadowRoot.querySelectorAll('[data-shortcut-action]').forEach((btn) => {
@@ -7220,6 +8863,10 @@
       anGraphBtn.classList.toggle('ca-active', settings.analysisShowGraph !== false);
       anGraphBtn.textContent = settings.analysisShowGraph !== false ? 'Shown' : 'Hidden';
     }
+    const curGraphSource = settings.analysisGraphSource || 'active';
+    shadowRoot.querySelectorAll('[data-setting-graph-source]').forEach((btn) => {
+      btn.classList.toggle('ca-active', btn.dataset.settingGraphSource === curGraphSource);
+    });
     const anInsBtn = shadowRoot.getElementById('ca-an-insights-toggle');
     if (anInsBtn) {
       anInsBtn.classList.toggle('ca-active', settings.analysisShowInsights !== false);
@@ -7429,9 +9076,67 @@
     const ecRestartBtn = shadowRoot.getElementById('ca-ec-restart');
     if (ecRestartBtn) {
       ecRestartBtn.addEventListener('click', () => {
+        const curMode = normalizeEngineMode(getSettings().engineMode);
+        if (curMode === 'neural' && neuralApi()) {
+          neuralAnalyzeToken++;
+          updateEngineCenterState('initializing', 'Neural Restart');
+          window.__chessAssistantUI.setStatus('Restarting Chessio Neural…', 'paused');
+          neuralApi().restart().then(
+            () => {
+              syncNeuralDrawerSummary(shadowRoot);
+              if (normalizeEngineMode(getSettings().engineMode) === 'neural') {
+                updateEngineCenterState('ready', 'Neural');
+                analyzeCurrentPosition(true);
+              }
+            },
+            (err) => {
+              const msg = (err && err.message) || 'Neural restart failed';
+              updateEngineCenterState('error', msg);
+              window.__chessAssistantUI.setStatus(`Neural error: ${msg}`, 'error');
+              renderNeuralPanel(shadowRoot, { error: msg, code: (err && err.code) || 'RESTART_FAILED' });
+              syncNeuralDrawerSummary(shadowRoot);
+            }
+          );
+          return;
+        }
         updateEngineCenterState('initializing');
         window.__chessAssistantUI.setStatus('Restarting engine…', 'paused');
         chrome.runtime.sendMessage({ type: 'RESTART_ENGINE' }).catch(() => {});
+      });
+    }
+
+    const neuralPanelNode = shadowRoot.getElementById('ca-neural-panel');
+    if (neuralPanelNode) {
+      neuralPanelNode.addEventListener('click', (e) => {
+        const retryBtn = e.target.closest('[data-neural-action="retry"]');
+        if (!retryBtn || !neuralApi()) return;
+        neuralAnalyzeToken++;
+        updateEngineCenterState('initializing', 'Retrying Neural');
+        renderNeuralPanel(shadowRoot, { loading: true });
+        neuralApi().restart().then(
+          () => {
+            syncNeuralDrawerSummary(shadowRoot);
+            if (normalizeEngineMode(getSettings().engineMode) === 'neural') {
+              analyzeCurrentPosition(true);
+            }
+          },
+          (err) => {
+            const msg = (err && err.message) || 'Neural retry failed';
+            updateEngineCenterState('error', msg);
+            renderNeuralPanel(shadowRoot, { error: msg, code: (err && err.code) || 'INIT_FAILED' });
+            syncNeuralDrawerSummary(shadowRoot);
+          }
+        );
+      });
+    }
+
+    if (neuralApi() && typeof neuralApi().subscribe === 'function') {
+      neuralApi().subscribe((st) => {
+        if (normalizeEngineMode(getSettings().engineMode) !== 'neural') return;
+        syncNeuralDrawerSummary(shadowRoot);
+        if (st.status === 'ready' && !st.activeRequestId && engineState === 'initializing') {
+          updateEngineCenterState('ready', 'Neural');
+        }
       });
     }
 
@@ -7451,33 +9156,162 @@
     // Engine Center settings pills
     shadowRoot.querySelectorAll('[data-setting-engine-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const nextMode = btn.dataset.settingEngineMode === 'human' ? 'human' : 'engine';
-        syncAndApply({ engineMode: nextMode }, `${nextMode === 'human' ? 'Human' : 'Engine'} Mode`, true);
+        const prevMode = normalizeEngineMode(getSettings().engineMode);
+        const nextMode = normalizeEngineMode(btn.dataset.settingEngineMode);
+        if (gameScanActive && prevMode !== nextMode) {
+          gameScanActive = false;
+          gameScanQueue = [];
+          gameScanReqId = null;
+        }
+        if (prevMode === 'neural' && nextMode !== 'neural') {
+          neuralAnalyzeToken++;
+          if (neuralApi()) neuralApi().stop();
+          lastNeuralResult = null;
+          lastNeuralFen = null;
+          renderNeuralPanel(shadowRoot, null);
+        } else if (prevMode !== 'neural' && nextMode === 'neural') {
+          clearTimeout(analysisWatchdog);
+          activeRequestId++;
+          chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
+          lastLines = null;
+          lastRawLines = null;
+          lastAnalyzedFEN = null;
+          currentSuggestions = null;
+        }
+        const label = nextMode === 'neural'
+          ? (getSettings().neuralModelVersion === 'v1' ? 'Chessio Neural V1 (Rollback)' : 'Chessio Neural V2-C')
+          : (nextMode === 'human' ? 'Human Mode' : 'Engine Mode');
+        syncAndApply({ engineMode: nextMode }, label, true);
+        if (nextMode === 'neural' && neuralApi()) {
+          neuralApi().init({ modelVersion: getSettings().neuralModelVersion || 'v2c' }).catch(() => {});
+        }
         analyzeCurrentPosition(false);
       });
     });
 
-    shadowRoot.querySelectorAll('[data-setting-human-skill]').forEach((btn) => {
+    shadowRoot.querySelectorAll('[data-setting-neural-model]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const skill = btn.dataset.settingHumanSkill;
-        const hApi = humanApi();
-        const label = hApi ? hApi.getSkillProfile(skill, getSettings().humanCustomRating).label : skill;
-        syncAndApply({ humanSkill: skill }, `Skill: ${label}`, true);
-        analyzeCurrentPosition(false);
+        const prevVer = getSettings().neuralModelVersion === 'v1' ? 'v1' : 'v2c';
+        const nextVer = btn.dataset.settingNeuralModel === 'v1' ? 'v1' : 'v2c';
+        if (prevVer === nextVer) return;
+        neuralAnalyzeToken++;
+        if (gameScanActive && gameScanSource === 'chessio-neural') {
+          gameScanActive = false;
+          gameScanQueue = [];
+          gameScanReqId = null;
+        }
+        lastNeuralResult = null;
+        lastNeuralFen = null;
+        currentSuggestions = null;
+        resetCoachTransientState();
+        const label = nextVer === 'v1' ? 'Neural V1 Rollback' : 'Neural V2-C Active';
+        syncAndApply({ neuralModelVersion: nextVer }, label, true);
+        if (neuralApi()) {
+          if (normalizeEngineMode(getSettings().engineMode) === 'neural') {
+            renderNeuralPanel(shadowRoot, { loading: true, modelKey: nextVer });
+            neuralApi().setModelKey(nextVer, { restartNow: true }).then(
+              () => {
+                syncNeuralDrawerSummary(shadowRoot);
+                analyzeCurrentPosition(true);
+              },
+              (err) => {
+                const msg = (err && err.message) || 'Neural model switch failed';
+                renderNeuralPanel(shadowRoot, { error: msg, code: (err && err.code) || 'SWITCH_FAILED', modelKey: nextVer });
+                syncNeuralDrawerSummary(shadowRoot);
+              }
+            );
+          } else {
+            neuralApi().setModelKey(nextVer, { restartNow: false }).catch(() => {});
+          }
+        }
+        refreshAnalysisPanel(shadowRoot);
+        refreshCoachPanel(shadowRoot);
       });
     });
 
     const humanRatingSlider = shadowRoot.getElementById('ca-human-rating-slider');
+    const humanEloInput = shadowRoot.getElementById('ca-human-elo-input');
+    const humanEloValidation = shadowRoot.getElementById('ca-human-elo-validation');
+    const clampHumanEloVal = (rawVal) => {
+      const hApi = humanApi();
+      return hApi ? hApi.normalizeElo(rawVal) : Math.max(400, Math.min(2400, Math.round(Number(rawVal) || 1200)));
+    };
+
     if (humanRatingSlider) {
       humanRatingSlider.addEventListener('input', (e) => {
-        syncAndApply({ humanCustomRating: parseInt(e.target.value, 10) });
+        const val = clampHumanEloVal(e.target.value);
+        if (humanEloInput) {
+          humanEloInput.value = String(val);
+          humanEloInput.classList.remove('ca-invalid');
+        }
+        if (humanEloValidation) humanEloValidation.classList.add('ca-hidden');
+        syncAndApply({ humanElo: val });
       });
       humanRatingSlider.addEventListener('change', (e) => {
-        const val = parseInt(e.target.value, 10);
-        syncAndApply({ humanCustomRating: val }, `Human Rating: ~${val}`, true);
-        analyzeCurrentPosition(false);
+        const val = clampHumanEloVal(e.target.value);
+        if (humanEloInput) humanEloInput.value = String(val);
+        syncAndApply({ humanElo: val }, `Human Rating: Lichess ~${val}`, true);
+        if (normalizeEngineMode(getSettings().engineMode) === 'human') analyzeCurrentPosition(false);
       });
     }
+
+    if (humanEloInput) {
+      const commitHumanInput = (announce = true) => {
+        const raw = Number(humanEloInput.value);
+        const val = Number.isFinite(raw) ? clampHumanEloVal(raw) : clampHumanEloVal(getSettings().humanElo);
+        humanEloInput.value = String(val);
+        humanEloInput.classList.remove('ca-invalid');
+        if (humanRatingSlider) humanRatingSlider.value = String(val);
+        if (humanEloValidation) humanEloValidation.classList.add('ca-hidden');
+        syncAndApply({ humanElo: val }, announce ? `Human Rating: Lichess ~${val}` : undefined, announce);
+        if (announce && normalizeEngineMode(getSettings().engineMode) === 'human') {
+          analyzeCurrentPosition(false);
+        }
+      };
+
+      humanEloInput.addEventListener('input', () => {
+        const rawStr = String(humanEloInput.value || '').trim();
+        if (!rawStr) {
+          humanEloInput.classList.add('ca-invalid');
+          if (humanEloValidation) humanEloValidation.classList.remove('ca-hidden');
+          return;
+        }
+        const parsed = Number(rawStr);
+        if (!Number.isFinite(parsed) || parsed < 400 || parsed > 2400) {
+          humanEloInput.classList.add('ca-invalid');
+          if (humanEloValidation) humanEloValidation.classList.remove('ca-hidden');
+          return;
+        }
+        const val = clampHumanEloVal(parsed);
+        humanEloInput.classList.remove('ca-invalid');
+        if (humanEloValidation) humanEloValidation.classList.add('ca-hidden');
+        if (humanRatingSlider) humanRatingSlider.value = String(val);
+        syncAndApply({ humanElo: val });
+      });
+
+      humanEloInput.addEventListener('change', () => commitHumanInput(true));
+      humanEloInput.addEventListener('blur', () => commitHumanInput(false));
+      humanEloInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          commitHumanInput(true);
+        }
+      });
+    }
+
+    shadowRoot.querySelectorAll('[data-elo-jump]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const val = clampHumanEloVal(btn.dataset.eloJump);
+        if (humanEloInput) {
+          humanEloInput.value = String(val);
+          humanEloInput.classList.remove('ca-invalid');
+        }
+        if (humanEloValidation) humanEloValidation.classList.add('ca-hidden');
+        if (humanRatingSlider) humanRatingSlider.value = String(val);
+        syncAndApply({ humanElo: val }, `Human Rating: Lichess ~${val}`, true);
+        if (normalizeEngineMode(getSettings().engineMode) === 'human') analyzeCurrentPosition(false);
+      });
+    });
 
     shadowRoot.querySelectorAll('[data-setting-human-style]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -7498,10 +9332,13 @@
       const next = syncAndApply({ suggestionMode: nextVal }, nextVal ? 'Suggestion Mode on' : 'Suggestion Mode off', true);
       soundApi.playCue('toggle', next);
 
-      const activeFen = lastFEN || lastAnalyzedFEN;
-      const srcLines = (next.engineMode === 'human' && lastRawLines) ? lastRawLines : (lastRawLines || lastLines);
-      if (nextVal && activeFen && (!srcLines || srcLines.length < 2) && next.autoAnalysis !== false) {
-        if (lastFEN) analyzeCurrentPosition(false);
+      const activeFen = getActiveAnalysisFEN() || lastFEN || lastAnalyzedFEN;
+      const isNeural = normalizeEngineMode(next.engineMode) === 'neural';
+      const hasSrc = isNeural
+        ? Boolean(lookupActiveNeuralForFen(activeFen, next))
+        : Boolean(((next.engineMode === 'human' && lastRawLines) ? lastRawLines : (lastRawLines || lastLines))?.length >= 2);
+      if (nextVal && activeFen && !hasSrc && next.autoAnalysis !== false) {
+        if (lastFEN || activeFen) analyzeCurrentPosition(false);
         else refreshSuggestionView(shadowRoot, activeFen);
       } else {
         refreshSuggestionView(shadowRoot, activeFen);
@@ -7598,7 +9435,7 @@
         const idx = parseInt(row.dataset.candidateIdx, 10);
         if (!Number.isNaN(idx)) {
           selectedSuggestionIdx = idx;
-          refreshSuggestionView(shadowRoot, lastFEN || lastAnalyzedFEN);
+          refreshSuggestionView(shadowRoot, getActiveAnalysisFEN() || lastFEN || lastAnalyzedFEN);
         }
       });
     }
@@ -7606,7 +9443,7 @@
     const sugPanelEl = shadowRoot.getElementById('ca-suggest-panel');
     if (sugPanelEl) {
       sugPanelEl.addEventListener('click', (e) => {
-        const activeFen = lastFEN || lastAnalyzedFEN;
+        const activeFen = getActiveAnalysisFEN() || lastFEN || lastAnalyzedFEN;
         const quizToggleHit = e.target.closest ? e.target.closest('#ca-quiz-toggle-btn') : null;
         if (quizToggleHit) {
           toggleQuizMode();
@@ -7868,6 +9705,14 @@
       });
     }
 
+    shadowRoot.querySelectorAll('[data-setting-graph-source]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const gs = btn.dataset.settingGraphSource;
+        syncAndApply({ analysisGraphSource: gs }, `Graph: ${btn.textContent}`, true);
+        if (getSettings().advancedAnalysis) refreshAnalysisPanel(shadowRoot);
+      });
+    });
+
     const anInsToggleBtn = shadowRoot.getElementById('ca-an-insights-toggle');
     if (anInsToggleBtn) {
       anInsToggleBtn.addEventListener('click', () => {
@@ -8002,6 +9847,12 @@
         }
         if (hitId('ca-an-save-btn')) {
           saveCurrentGameToLibrary({ shadowRoot });
+          return;
+        }
+        const gsEl = e.target.closest ? e.target.closest('[data-an-graph-source]') : null;
+        if (gsEl) {
+          syncAndApply({ analysisGraphSource: gsEl.dataset.anGraphSource }, null, true);
+          refreshAnalysisPanel(shadowRoot);
           return;
         }
         const mgEl = e.target.closest ? e.target.closest('[data-an-multigame]') : null;
@@ -8699,6 +10550,13 @@
         blindDrill = null;
         blindLastResult = null;
         blindPeekUntil = 0;
+        lastNeuralResult = null;
+        lastNeuralFen = null;
+        legacySnapshotCache = null;
+        neuralPositionResults.clear();
+        if (neuralHistoryInstance) neuralHistoryInstance.clear();
+        neuralAnalyzeToken++;
+        if (neuralApi()) neuralApi().stop();
         puzzleSession = null;
         puzzleSelectedSq = null;
         puzzleCustomOpen = false;
@@ -8806,9 +10664,41 @@
         }
         if (depthSelEl) depthSelEl.value = String(analysisDepth);
         if (myMovesEl) myMovesEl.classList.toggle('ca-toggle-on', myMovesOnly);
-        if (bestDepthEl) bestDepthEl.textContent = `D${analysisDepth}`;
+        if (bestDepthEl && normalizeEngineMode(next.engineMode) !== 'neural') {
+          bestDepthEl.textContent = `D${analysisDepth}`;
+        }
         applyVisualSettings(shadowRoot, host, container, next);
         syncSettingsDrawerUI(shadowRoot, next);
+        if (changed && (changed.includes('engineMode') || changed.includes('neuralModelVersion'))) {
+          const nextVer = next.neuralModelVersion === 'v1' ? 'v1' : 'v2c';
+          if (normalizeEngineMode(next.engineMode) === 'neural') {
+            clearTimeout(analysisWatchdog);
+            activeRequestId++;
+            chrome.runtime.sendMessage({ type: 'STOP_ENGINE', requestId: activeRequestId }).catch(() => {});
+            lastLines = null;
+            lastRawLines = null;
+            lastAnalyzedFEN = null;
+            if (changed.includes('neuralModelVersion')) {
+              lastNeuralResult = null;
+              lastNeuralFen = null;
+            }
+            if (neuralApi()) {
+              neuralApi().init({ modelVersion: nextVer, force: changed.includes('neuralModelVersion') }).catch(() => {});
+            }
+          } else {
+            neuralAnalyzeToken++;
+            if (neuralApi()) {
+              neuralApi().stop();
+              if (changed.includes('neuralModelVersion')) {
+                neuralApi().setModelKey(nextVer, { restartNow: false }).catch(() => {});
+              }
+            }
+            lastNeuralResult = null;
+            lastNeuralFen = null;
+            renderNeuralPanel(shadowRoot, null);
+          }
+          analyzeCurrentPosition(false);
+        }
         const needsBoardRefresh = !changed || changed.some((k) =>
           ['playerColor', 'boardOrientation', 'boardTheme', 'boardShowCoords', 'showArrows', 'arrowStyle', 'arrowOpacity', 'accentColor', 'blindMode', 'blindPreset', 'puzzleMode', 'advancedAnalysis', 'layoutMode', 'width', 'height'].includes(k)
         );
@@ -8816,13 +10706,13 @@
           refreshBoardForCurrentContext(shadowRoot);
         }
         const needsAnalysisRefresh = !changed || changed.some((k) =>
-          ['advancedAnalysis', 'analysisDeepDepth', 'analysisShowGraph', 'analysisShowInsights', 'puzzleMode', 'playerColor', 'elo', 'depth'].includes(k)
+          ['advancedAnalysis', 'analysisDeepDepth', 'analysisShowGraph', 'analysisShowInsights', 'analysisGraphSource', 'neuralModelVersion', 'puzzleMode', 'playerColor', 'elo', 'depth'].includes(k)
         );
         if (needsAnalysisRefresh) {
           refreshAnalysisPanel(shadowRoot);
         }
         const needsCoachRefresh = !changed || changed.some((k) =>
-          ['aiCoachEnabled', 'learningLevel', 'coachModeEnabled', 'explanationDetail', 'llmProviderEnabled', 'externalAnalysisConsent', 'advancedAnalysis', 'puzzleMode', 'playerColor', 'elo', 'depth'].includes(k)
+          ['aiCoachEnabled', 'learningLevel', 'coachModeEnabled', 'explanationDetail', 'llmProviderEnabled', 'externalAnalysisConsent', 'neuralModelVersion', 'advancedAnalysis', 'puzzleMode', 'playerColor', 'elo', 'depth'].includes(k)
         );
         if (needsCoachRefresh) {
           refreshCoachPanel(shadowRoot);
@@ -9089,7 +10979,8 @@
         : completion;
 
       if (!fromCache && getEvalCache() && currentFen && termScore) {
-        getEvalCache().set(currentFen, { elo: 3600, depth: 0, multiPV: 1 }, {
+        getEvalCache().set(currentFen, { elo: 3600, depth: 0, multiPV: 1, engineSource: 'stockfish' }, {
+          engineSource: 'stockfish',
           bestMove: '(none)',
           lines: [{ rank: 1, depth: 0, score: termScore, pv: [] }],
           depth: 0,
@@ -9150,16 +11041,19 @@
       ? validLines
       : [{ rank: 1, pv: [effectiveBestMove], score: fallbackScore, depth: fallbackDepth }];
 
-    // Store raw normalized engine evaluation in cache for instant reuse across history/variations
+    // Store raw normalized Stockfish evaluation in cache for instant reuse across history/variations
     if (!fromCache && getEvalCache() && currentFen) {
       const reqElo = (lastAnalyzeRequest && lastAnalyzeRequest.elo) || engineElo;
       const reqDepth = rawLines[0]?.depth || fallbackDepth;
       const reqMpv = (lastAnalyzeRequest && lastAnalyzeRequest.multiPV) || rawLines.length;
-      getEvalCache().set(currentFen, { elo: reqElo, depth: reqDepth, multiPV: reqMpv }, {
+      getEvalCache().set(currentFen, { elo: reqElo, depth: reqDepth, multiPV: reqMpv, engineSource: 'stockfish' }, {
+        engineSource: 'stockfish',
         bestMove: effectiveBestMove,
         lines: rawLines,
         depth: reqDepth,
         multiPV: reqMpv,
+        completeFirst: Boolean(data.completeFirst),
+        isCompleteMultiPV: typeof data.isCompleteMultiPV === 'boolean' ? data.isCompleteMultiPV : (rawLines.length >= reqMpv),
       });
     }
 
@@ -9171,9 +11065,10 @@
     let humanMeta = null;
 
     if (isHumanMode) {
-      const decision = humanApi().selectHumanMove(currentFen, rawLines, {
-        skill: settings.humanSkill,
-        customRating: settings.humanCustomRating,
+      const hApi = humanApi();
+      const targetHumanElo = hApi.normalizeElo(settings.humanElo);
+      const decision = hApi.selectHumanMove(currentFen, rawLines, {
+        elo: targetHumanElo,
         style: settings.humanStyle,
       });
       if (decision && decision.selectedMove && (!currentFen || isMoveLegalForFEN(currentFen, decision.selectedMove))) {
@@ -9215,8 +11110,9 @@
     const eloLabel = engineElo >= 3600 ? 'Max' : String(engineElo);
     const sanBest = formatMoveLabel(currentFen, chosenMove);
     if (humanMeta) {
-      updateEngineCenterState('ready', `${depthStr} · Human ${sanBest}`);
-      ui.setStatus(`Human (${humanMeta.skillLabel} · ${humanMeta.styleLabel}) — ${sanBest}`, 'active');
+      const fbTag = humanMeta.fallbackActivated ? ' · Fallback' : '';
+      updateEngineCenterState('ready', `${depthStr} · Human ${sanBest}${fbTag}`);
+      ui.setStatus(`Human (Lichess ~${humanMeta.elo} · ${humanMeta.styleLabel}${fbTag}) — ${sanBest}`, 'active');
     } else if (wasDeep) {
       updateEngineCenterState('ready', `Deep ${depthStr} · ${sanBest}`);
       ui.setStatus(`Deep ${depthStr} · ${sanBest}`, 'active');
@@ -9233,10 +11129,13 @@
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.type === 'ENGINE_READY' && window.__chessAssistantUI) {
       const s = getSettings();
+      if (normalizeEngineMode(s.engineMode) === 'neural') {
+        return false;
+      }
       const eloLabel = engineElo >= 3600 ? 'Max' : String(engineElo);
       const isHumanMode = s.engineMode === 'human' && !!humanApi();
       const readyLabel = isHumanMode
-        ? `Human Mode (${humanApi().getSkillProfile(s.humanSkill, s.humanCustomRating).label}) ready`
+        ? `Human Mode (Lichess ~${humanApi().normalizeElo(s.humanElo)}) ready`
         : `Engine ready · MPV ${s.multiPV || 3} · ${eloLabel}`;
       updateEngineCenterState('ready');
       window.__chessAssistantUI.setStatus(readyLabel, 'active');
@@ -9247,6 +11146,9 @@
     }
 
     if (message.type === 'ENGINE_ERROR' && window.__chessAssistantUI) {
+      if (normalizeEngineMode(getSettings().engineMode) === 'neural') {
+        return false;
+      }
       clearTimeout(analysisWatchdog);
       const errMsg = (message.data && message.data.message) || 'Engine error';
       updateEngineCenterState('error', errMsg);
@@ -9280,10 +11182,11 @@
       }
 
       // Background whole-game scan step result handling
-      if (gameScanActive && gameScanReqId != null && data.requestId === gameScanReqId) {
+      if (gameScanActive && gameScanSource === 'stockfish' && gameScanReqId != null && data.requestId === gameScanReqId) {
         const scannedFen = gameScanQueue.shift();
         if (scannedFen && getEvalCache() && data.lines && data.lines.length > 0) {
-          getEvalCache().set(scannedFen, { elo: 3600, depth: data.lines[0]?.depth || 12, multiPV: 1 }, {
+          getEvalCache().set(scannedFen, { elo: 3600, depth: data.lines[0]?.depth || 12, multiPV: 1, engineSource: 'stockfish' }, {
+            engineSource: 'stockfish',
             bestMove: data.bestMove,
             lines: data.lines,
             depth: data.lines[0]?.depth || 12,
@@ -9304,12 +11207,16 @@
         console.warn('[Chess Assistant] Ignoring ENGINE_RESULT for mismatched FEN');
         return;
       }
+      if (normalizeEngineMode(getSettings().engineMode) === 'neural') {
+        return;
+      }
 
       clearTimeout(analysisWatchdog); // valid result received
       handleEngineAnalysisPayload(data, getSettings(), false);
     }
 
     if (message.type === 'ENGINE_PROGRESS' && window.__chessAssistantUI) {
+      if (normalizeEngineMode(getSettings().engineMode) === 'neural') return;
       const ui = window.__chessAssistantUI;
       const progData = message.data;
       if (!progData) return;

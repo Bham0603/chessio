@@ -1,0 +1,218 @@
+{
+  "phase": "M4.1-Phase3-POST-INTEGRATION",
+  "generatedAtUtc": "2026-12-26T21:57:02.198Z",
+  "git": {
+    "branch": "dev",
+    "devHead": "cb546a4664b3dcff70191b253f0f6c17a12518ca",
+    "mainHead": "5ea4c54073c0567e26030e0d718e85e79651a3f8",
+    "headUnchanged": true,
+    "mainUntouched": true,
+    "baselineBackupDir": "C:/Users/bham0/Downloads/chessio-human-mode-lab/data/phase3/pre_integration_backup",
+    "preIntegrationManifestPath": "C:/Users/bham0/Downloads/chessio-human-mode-lab/data/phase3/PRE-INTEGRATION-MANIFEST.json"
+  },
+  "phase21ResearchSourceVerification": {
+    "allUnchanged": true,
+    "modules": {
+      "src/experimental/chess-eval-fast.js": {
+        "bytes": 29318,
+        "sha256": "7093862c8d0fe355d888a662f9546059ac67c00f9fc1d3dbdde7a016accf0265"
+      },
+      "src/experimental/candidate-generator.js": {
+        "bytes": 12794,
+        "sha256": "9f390f67399ca7e931f160a1c52cc98e3f7505c06c0bbdf9dd6598ed26493102"
+      },
+      "src/experimental/continuous-elo.js": {
+        "bytes": 14520,
+        "sha256": "43395d74040fa3d12855dadab454e791bd37024c5c41020dd1515006269dd860"
+      },
+      "src/experimental/style-modifiers.js": {
+        "bytes": 8967,
+        "sha256": "b0a2311f84af84bcf608ec5aabefcb5583c6f3c6ee783d12027110c3fd80fa11"
+      },
+      "src/experimental/human-mode-v2.js": {
+        "bytes": 5394,
+        "sha256": "4597252ac8f81a8bc6ac08164852b2dfbc439363c17c999b84703d7c5e0b9a04"
+      },
+      "model/continuous_elo_params.json": {
+        "bytes": 14310,
+        "sha256": "a8f31a9ab8e04d91c4977f8335c46699e7409ca2ae00d1527a7ca50daa70fa28"
+      }
+    }
+  },
+  "modifiedProductionFiles": [
+    {
+      "file": "manifest.json",
+      "before": {
+        "bytes": 1814,
+        "sha256": "0d545506e3b49d58685fc84d3aad2fe057ddcd60ad2622b3f8cc0c35dacd382a"
+      },
+      "after": {
+        "bytes": 2104,
+        "sha256": "d363738ff3402eb4105a53524aa23bde3d142817e4200f7cdf61cd69843d6e37"
+      }
+    },
+    {
+      "file": "background.js",
+      "before": {
+        "bytes": 29004,
+        "sha256": "dfc07d5101374970acdae2aeab1b6da71c889b55796c98799840122d3e8f18fb"
+      },
+      "after": {
+        "bytes": 29665,
+        "sha256": "6fe88b491b7cdacff0e96da2caa404318a0e1f8c4f2164d789a5f017f9060bcb"
+      }
+    },
+    {
+      "file": "offscreen.js",
+      "before": {
+        "bytes": 22249,
+        "sha256": "8f5b073d5145609f5f663fcb5d284463e05c3abfef63ee4a6c3a3213606460f0"
+      },
+      "after": {
+        "bytes": 28476,
+        "sha256": "b4e733901c081e72fbaa18af581c44ae38fd11b7abe8ae0e44453a0beac9a496"
+      }
+    },
+    {
+      "file": "content.js",
+      "before": {
+        "bytes": 468843,
+        "sha256": "8eaa396b5256c59106c7a669a76b5cf03daa7f453f5ae6ffd552e925eb0b2727"
+      },
+      "after": {
+        "bytes": 476462,
+        "sha256": "71283e6fc127a63b771f5f1ee8463fc05fa0e10d00a7193ee896471ebfdf789a"
+      }
+    },
+    {
+      "file": "styles.css",
+      "before": {
+        "bytes": 74565,
+        "sha256": "c2e6490801426300a9051cf3dd4c4053d03b2a500d62773f2ce6187821a5850b"
+      },
+      "after": {
+        "bytes": 76861,
+        "sha256": "2873210f402a237c60ea506a3ef114185fa127bc799ee844f4be44313514a798"
+      }
+    },
+    {
+      "file": "src/core/storage.js",
+      "before": {
+        "bytes": 23459,
+        "sha256": "8ee97587377ab5546af72e4253823612194cd2d42b0015c14491b89398027c4c"
+      },
+      "after": {
+        "bytes": 25872,
+        "sha256": "bb09758ef7d1500a8c7e41f6d0db2bb748cc51a487c86bb3b010096fc66e3d4b"
+      }
+    },
+    {
+      "file": "src/engine/human-mode.js",
+      "before": {
+        "bytes": 18789,
+        "sha256": "c77f81861ba267449b3b171fc6b64726cb80e5ce68fe9c4734e4d196a937e4c2"
+      },
+      "after": {
+        "bytes": 17438,
+        "sha256": "5c90bca05b7900036b9aa93ea3cdf75f950aba74f8a753b036a6423c4acfc112"
+      }
+    }
+  ],
+  "preservedProductionFiles": [
+    "offscreen.html",
+    "offscreen-neural.js",
+    "src/core/namespace.js",
+    "src/core/chess-rules.js",
+    "src/core/game-library.js",
+    "src/core/sound.js",
+    "src/engine/suggestion-mode.js",
+    "src/engine/threat-detection.js",
+    "src/engine/advanced-analysis.js",
+    "src/engine/ai-coach.js",
+    "src/engine/move-reader.js",
+    "src/engine/neural-mode.js",
+    "src/training/blind-mode.js",
+    "src/training/puzzles.js",
+    "src/ui/shortcuts.js",
+    "engine/stockfish-18-lite-single.js",
+    "engine/stockfish-18-lite-single.wasm"
+  ],
+  "neuralAndStockfishBinaries": {
+    "engine/stockfish-18-lite-single.js": {
+      "bytes": 20680,
+      "sha256": "2c02445abf3a13af1c5cb5a2be80ef0d62c3b3e1903823a10b7d6ddb87a94a15"
+    },
+    "engine/stockfish-18-lite-single.wasm": {
+      "bytes": 7295411,
+      "sha256": "a8fbc05ec6920b56d7485826dcb02c5ffd2826bcbf751cf973046f237a9096f1"
+    },
+    "engine/neural/chessio_nnue_256_qat_i8.bin": {
+      "bytes": 5303244,
+      "sha256": "81c051674b444388db089171e69f8493bca0e793f8758e9c701fd65e6ef9c8f9"
+    },
+    "engine/neural-v2/v2_c_l384_h64x64_eval_wdl_policy.chn2.bin": {
+      "bytes": 8007280,
+      "sha256": "de7511145bad0deb1e3e9d09e64265739b7073e46fdab6a456b22bf38b7aed2a"
+    }
+  },
+  "bundledPhase3HumanModules": {
+    "src/engine/human/chess-eval-fast.js": {
+      "bytes": 29318,
+      "sha256": "7093862c8d0fe355d888a662f9546059ac67c00f9fc1d3dbdde7a016accf0265"
+    },
+    "src/engine/human/candidate-generator.js": {
+      "bytes": 12794,
+      "sha256": "9f390f67399ca7e931f160a1c52cc98e3f7505c06c0bbdf9dd6598ed26493102"
+    },
+    "src/engine/human/human-elo-params.js": {
+      "bytes": 15816,
+      "sha256": "a3872a656063b5459171e1a5854200cda625ee6ca91bd0bebeb7841d725fefa8"
+    },
+    "src/engine/human/continuous-elo.js": {
+      "bytes": 15043,
+      "sha256": "e70f67705ab4326dc1f3fa39947e4db6df5d0e1d0670e3f53a512e836273f3b2"
+    },
+    "src/engine/human/style-modifiers.js": {
+      "bytes": 8967,
+      "sha256": "b0a2311f84af84bcf608ec5aabefcb5583c6f3c6ee783d12027110c3fd80fa11"
+    },
+    "src/engine/human/human-mode-v2.js": {
+      "bytes": 5394,
+      "sha256": "4597252ac8f81a8bc6ac08164852b2dfbc439363c17c999b84703d7c5e0b9a04"
+    }
+  },
+  "phase3VerificationArtifacts": {
+    "tests/human-mode/test_phase3_human_mode.js": {
+      "bytes": 53108,
+      "sha256": "e457e562f72d3ef95211a5a9fcf0259c4f58a2fc71ad7775210ae0e0de162279"
+    },
+    "tests/human-mode/test_phase3_chrome_live.js": {
+      "bytes": 37988,
+      "sha256": "0241ff7e439a400b6ef5bf20e3e4143895de310a3a1576f53a22ebdad79319d6"
+    },
+    "tests/human-mode/bench_phase3_chrome_perf.js": {
+      "bytes": 16278,
+      "sha256": "3ea60a4ffa8826ea4846b395854fb09ca885915da6600823aa82c308d82578b4"
+    },
+    "M41-PHASE3-SCREENSHOTS/01-human-mode-interface.png": {
+      "bytes": 376077,
+      "sha256": "04f656ac1855cf9d10d3bae3e6f41fe8df3f64347d329e2a1a62be0d2c265cd3"
+    },
+    "M41-PHASE3-SCREENSHOTS/02-elo-1200-balanced.png": {
+      "bytes": 376066,
+      "sha256": "c33fcbd05b5efb03ec6b2bdce2548220190b2b766cbad6ce9bcd3833216d2ffa"
+    },
+    "M41-PHASE3-SCREENSHOTS/03-elo-2000-balanced.png": {
+      "bytes": 377202,
+      "sha256": "31dd7bf4363ca4b2f954fe98f50efc9abfa0ee85440a0bbae212149017995490"
+    },
+    "M41-PHASE3-SCREENSHOTS/04-elo-2000-aggressive.png": {
+      "bytes": 376298,
+      "sha256": "1536ad44d48094400efa6c8f6e8b98c39b49f26650801e609b800c265bcd2e6e"
+    },
+    "M41-PHASE3-SCREENSHOTS/05-elo-2000-defensive.png": {
+      "bytes": 376674,
+      "sha256": "778c21370aff4086d3dc6779e97bbad4fbc6c37497d474d011c0ffc517c6e2a7"
+    }
+  }
+}

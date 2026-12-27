@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Chessio 2.0 — M11.3.2 Production Neural Runtime Harness</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      background: #0f1318;
+      color: #e6edf3;
+    }
+    h1 { font-size: 16px; margin: 0 0 12px; color: #7ee787; }
+    .controls { display: flex; gap: 8px; margin-bottom: 12px; }
+    button {
+      background: #1f2630;
+      color: #e6edf3;
+      border: 1px solid #303946;
+      border-radius: 6px;
+      padding: 6px 12px;
+      cursor: pointer;
+      font-family: inherit;
+      font-size: 12px;
+    }
+    button:hover { background: #2c3544; }
+    pre {
+      background: #090c10;
+      border: 1px solid #232a35;
+      border-radius: 6px;
+      padding: 12px;
+      font-size: 12px;
+      white-space: pre-wrap;
+      overflow-x: auto;
+    }
+  </style>
+</head>
+<body>
+  <h1>Chessio 2.0 M11.3.2 — Isolated Neural Runtime Harness (Zero Stockfish)</h1>
+  <div class="controls">
+    <button id="btn-run-all" type="button">Run All 20 Verification Tests &amp; Benchmarks</button>
+  </div>
+  <pre id="harness-log">Ready.</pre>
+
+  <!-- Isolated production controller & harness only; zero Stockfish scripts -->
+  <script src="../../offscreen-neural.js"></script>
+  <script src="./harness.js"></script>
+</body>
+</html>

@@ -43,9 +43,27 @@
     return `${p >= 0 ? '+' : ''}${p.toFixed(1)}`;
   }
 
-  function classifyCandidate(rankIndex, cpDelta, moveScore, bestScore) {
+  function isNeuralSource(src) {
+    return src === 'chessio-neural' || src === 'chessio-neural-v1' || src === 'chessio-neural-v2c';
+  }
+
+  function neuralLabelForSource(src) {
+    if (src === 'chessio-neural-v2c') return 'Chessio Neural V2-C';
+    if (src === 'chessio-neural-v1') return 'Chessio Neural V1';
+    if (src === 'chessio-neural') return 'Chessio Neural';
+    if (src === 'human') return 'Human Mode';
+    return 'Stockfish';
+  }
+
+  function classifyCandidate(rankIndex, cpDelta, moveScore, bestScore, engineSource = 'stockfish') {
     if (rankIndex === 0) {
-      return { tag: 'Best', tone: 'best', deltaText: 'Top Engine Choice' };
+      return {
+        tag: 'Best',
+        tone: 'best',
+        deltaText: isNeuralSource(engineSource)
+          ? 'Top Neural Choice'
+          : (engineSource === 'human' ? 'Top Simulation Choice' : 'Top Engine Choice'),
+      };
     }
     if (bestScore && bestScore.type === 'mate' && bestScore.value > 0 && (!moveScore || moveScore.type !== 'mate')) {
       return { tag: 'Misses Mate', tone: 'blunder', deltaText: 'Misses forced mate' };
@@ -271,7 +289,11 @@
       }
     }
 
-    // 9. Comparison against Rank 1 engine recommendation
+    const srcLabel = candidate && isNeuralSource(candidate.engineSource)
+      ? neuralLabelForSource(candidate.engineSource)
+      : (candidate && candidate.engineSource === 'stockfish' ? 'Stockfish' : 'engine');
+
+    // 9. Comparison against Rank 1 recommendation
     if (rankIndex > 0 && bestCandidate) {
       if (candidate.cpDelta <= 20) {
         reasons.push(`Strong practical alternative to ${bestCandidate.san} (eval diff ~${(candidate.cpDelta / 100).toFixed(2)}).`);
@@ -279,7 +301,7 @@
         weaknesses.push(`Inferior to ${bestCandidate.san} by ~${(candidate.cpDelta / 100).toFixed(2)} pawns.`);
       }
     } else if (reasons.length === 0) {
-      reasons.push(`Highest engine-evaluated move (${candidate.evalText}) in this position.`);
+      reasons.push(`Highest ${srcLabel}-evaluated move (${candidate.evalText}) in this position.`);
     }
 
     const summaryParts = [...reasons.slice(0, 2), ...weaknesses.slice(0, 2)];
@@ -288,30 +310,42 @@
   }
 
   /**
-   * Build validated, annotated candidate suggestions from Stockfish MultiPV lines.
+   * Build validated, annotated candidate suggestions from active engine MultiPV/ranked lines.
    */
   function buildSuggestions(fen, engineLines, options = {}) {
     const chess = ns.chess;
     const threatsApi = ns.threats;
+    const firstLineSource = Array.isArray(engineLines) && engineLines[0] ? (engineLines[0].engineSource || engineLines[0].source) : null;
+    const engineSource = options.engineSource || (isNeuralSource(firstLineSource) ? firstLineSource : 'stockfish');
+    const engineLabel = neuralLabelForSource(engineSource);
+    const modelVersion = options.modelVersion || null;
+    const modelHash = options.modelHash || null;
+    const requestId = options.requestId ?? null;
+    const policyHints = Array.isArray(options.policyHints) ? options.policyHints.slice() : [];
+
     if (!chess || !fen) {
-      return { fen: fen || '', valid: false, bestUci: null, bestSan: null, candidates: [] };
+      return { fen: fen || '', valid: false, engineSource, engineLabel, modelVersion, modelHash, requestId, bestUci: null, bestSan: null, candidates: [], policyHints };
     }
     const state = chess.parseFEN(fen);
     if (!state) {
-      return { fen, valid: false, bestUci: null, bestSan: null, candidates: [] };
+      return { fen, valid: false, engineSource, engineLabel, modelVersion, modelHash, requestId, bestUci: null, bestSan: null, candidates: [], policyHints };
     }
 
     const legalMoves = chess.generateLegalMoves(state);
     if (legalMoves.length === 0) {
-      return { fen, valid: true, terminal: true, bestUci: null, bestSan: null, candidates: [] };
+      return { fen, valid: true, terminal: true, engineSource, engineLabel, modelVersion, modelHash, requestId, bestUci: null, bestSan: null, candidates: [], policyHints: [] };
     }
 
     const baseThreatReport = threatsApi ? threatsApi.analyzePosition(fen, { maxThreats: 16 }) : null;
     const rawList = Array.isArray(engineLines) ? engineLines : [];
     const dedup = new Map();
+    const isNeuralReq = isNeuralSource(engineSource);
 
     for (const line of rawList) {
       if (!line || !Array.isArray(line.pv) || line.pv.length === 0) continue;
+      const lineSrc = line.engineSource || line.source || null;
+      if (isNeuralReq && lineSrc && !isNeuralSource(lineSrc)) continue;
+      if (engineSource === 'stockfish' && isNeuralSource(lineSrc)) continue;
       const uci = String(line.pv[0]).trim().toLowerCase();
       if (!legalMoves.some((m) => m.uci === uci)) continue;
       if (!dedup.has(uci)) {
@@ -326,13 +360,19 @@
           evalText: formatWhiteEval(line.score),
           moverCP,
           depth: line.depth ?? null,
+          quiescenceDepth: line.quiescenceDepth ?? null,
+          wdlStm: line.wdlStm || null,
+          wdlWhite: line.wdlWhite || null,
+          evalStmCp: line.evalStmCp ?? null,
+          evalWhiteCp: line.evalWhiteCp ?? null,
+          engineSource,
         });
       }
     }
 
     const sorted = Array.from(dedup.values()).sort((a, b) => b.moverCP - a.moverCP);
     if (sorted.length === 0) {
-      return { fen, valid: true, terminal: false, bestUci: null, bestSan: null, candidates: [] };
+      return { fen, valid: true, terminal: false, engineSource, engineLabel, modelVersion, modelHash, requestId, bestUci: null, bestSan: null, candidates: [], policyHints };
     }
 
     const maxCandidates = typeof options.maxCandidates === 'number' ? options.maxCandidates : 5;
@@ -341,8 +381,8 @@
 
     const candidates = sliced.map((cand, idx) => {
       const cpDelta = idx === 0 ? 0 : Math.max(0, best.moverCP - cand.moverCP);
-      const cls = classifyCandidate(idx, cpDelta, cand.score, best.score);
-      const withDelta = { ...cand, rank: idx + 1, isBest: idx === 0, cpDelta, ...cls };
+      const cls = classifyCandidate(idx, cpDelta, cand.score, best.score, engineSource);
+      const withDelta = { ...cand, rank: idx + 1, isBest: idx === 0, cpDelta, engineSource, ...cls };
       withDelta.explanation = explainCandidateMove(fen, withDelta, best, idx, baseThreatReport);
       return withDelta;
     });
@@ -351,9 +391,15 @@
       fen,
       valid: true,
       terminal: false,
+      engineSource,
+      engineLabel,
+      modelVersion,
+      modelHash,
+      requestId,
       bestUci: best.uci,
       bestSan: best.san,
       candidates,
+      policyHints,
     };
   }
 
@@ -367,6 +413,9 @@
     const normGuess = String(guessedUci || '').trim().toLowerCase();
     const matched = suggestionsData.candidates.find((c) => c.uci === normGuess);
     const best = suggestionsData.candidates[0];
+    const srcLabel = isNeuralSource(suggestionsData.engineSource)
+      ? neuralLabelForSource(suggestionsData.engineSource)
+      : (suggestionsData.engineSource === 'human' ? 'Human Mode' : 'Stockfish');
 
     if (!matched) {
       return {
@@ -377,8 +426,9 @@
         bestUci: best.uci,
         bestSan: best.san,
         cpDelta: null,
+        engineSource: suggestionsData.engineSource || 'stockfish',
         verdict: 'Outside Top Lines',
-        feedback: `Not among Stockfish's top candidate lines. Best choice is ${best.san} (${best.evalText}). ${best.explanation?.summary || ''}`,
+        feedback: `Not among ${srcLabel}'s top candidate lines. Best choice is ${best.san} (${best.evalText}). ${best.explanation?.summary || ''}`,
       };
     }
 
@@ -391,10 +441,11 @@
       bestUci: best.uci,
       bestSan: best.san,
       cpDelta: matched.cpDelta,
+      engineSource: suggestionsData.engineSource || 'stockfish',
       verdict: isBest ? 'Exact Match!' : `${matched.tag} (#${matched.rank})`,
       feedback: isBest
-        ? `Strong find! ${best.san} is the engine's top move (${best.evalText}). ${best.explanation?.summary || ''}`
-        : `You chose ${matched.san} (${matched.evalText}, ${matched.deltaText}). Engine prefers ${best.san} (${best.evalText}). ${matched.explanation?.summary || ''}`,
+        ? `Strong find! ${best.san} is ${srcLabel}'s top move (${best.evalText}). ${best.explanation?.summary || ''}`
+        : `You chose ${matched.san} (${matched.evalText}, ${matched.deltaText}). ${srcLabel} prefers ${best.san} (${best.evalText}). ${matched.explanation?.summary || ''}`,
     };
   }
 

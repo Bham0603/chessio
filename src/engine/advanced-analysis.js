@@ -19,6 +19,104 @@
 
   const PIECE_CP = { p: 100, n: 320, b: 330, r: 500, q: 900, k: 0 };
 
+  const ENGINE_SOURCES = Object.freeze({
+    STOCKFISH: 'stockfish',
+    NEURAL: 'chessio-neural',
+    NEURAL_V1: 'chessio-neural-v1',
+    NEURAL_V2C: 'chessio-neural-v2c',
+    HUMAN: 'human',
+    UNKNOWN: 'unknown',
+  });
+
+  const ENGINE_LABELS = Object.freeze({
+    [ENGINE_SOURCES.STOCKFISH]: 'Stockfish',
+    [ENGINE_SOURCES.NEURAL]: 'Chessio Neural',
+    [ENGINE_SOURCES.NEURAL_V1]: 'Chessio Neural V1',
+    [ENGINE_SOURCES.NEURAL_V2C]: 'Chessio Neural V2-C',
+    [ENGINE_SOURCES.HUMAN]: 'Human Mode',
+    [ENGINE_SOURCES.UNKNOWN]: 'Unknown',
+  });
+
+  function isNeuralSource(src) {
+    return src === ENGINE_SOURCES.NEURAL || src === ENGINE_SOURCES.NEURAL_V1 || src === ENGINE_SOURCES.NEURAL_V2C;
+  }
+
+  function sanitizeEngineSource(rawSource) {
+    if (rawSource === ENGINE_SOURCES.STOCKFISH) return ENGINE_SOURCES.STOCKFISH;
+    if (rawSource === ENGINE_SOURCES.NEURAL_V2C) return ENGINE_SOURCES.NEURAL_V2C;
+    if (rawSource === ENGINE_SOURCES.NEURAL_V1) return ENGINE_SOURCES.NEURAL_V1;
+    if (rawSource === ENGINE_SOURCES.NEURAL) return ENGINE_SOURCES.NEURAL;
+    if (rawSource === ENGINE_SOURCES.HUMAN) return ENGINE_SOURCES.HUMAN;
+    return ENGINE_SOURCES.UNKNOWN;
+  }
+
+  function isNeuralPayload(entry) {
+    if (!entry || typeof entry !== 'object') return false;
+    return (
+      isNeuralSource(entry.engineSource) ||
+      isNeuralSource(entry.source) ||
+      Boolean(entry.provenance && isNeuralSource(entry.provenance.engineSource))
+    );
+  }
+
+  function createProvenance(input = {}) {
+    const rawSource = input.engineSource || input.source || (input.provenance && input.provenance.engineSource);
+    const engineSource = sanitizeEngineSource(rawSource);
+    const isNeuralSrc = isNeuralSource(engineSource);
+    const fen = typeof input.fen === 'string' ? input.fen.trim() : '';
+    const positionKey = input.positionKey || (fen ? positionCoreKey(fen) : '');
+    const turnBlack = fen ? (fen.split(/\s+/)[1] === 'b') : false;
+
+    let evalWhiteCp = (typeof input.evaluationWhiteCp === 'number' && Number.isFinite(input.evaluationWhiteCp))
+      ? Math.round(input.evaluationWhiteCp)
+      : null;
+    if (evalWhiteCp === null && input.whiteScore && typeof input.whiteScore.value === 'number') {
+      evalWhiteCp = Math.round(scoreToWhiteCP(input.whiteScore));
+    } else if (evalWhiteCp === null && Array.isArray(input.lines) && input.lines[0] && input.lines[0].score) {
+      evalWhiteCp = Math.round(scoreToWhiteCP(input.lines[0].score));
+    }
+
+    let evalStmCp = (typeof input.evaluationStmCp === 'number' && Number.isFinite(input.evaluationStmCp))
+      ? Math.round(input.evaluationStmCp)
+      : null;
+    if (evalStmCp === null && evalWhiteCp !== null && fen) {
+      evalStmCp = turnBlack ? -evalWhiteCp : evalWhiteCp;
+    }
+
+    const wdlStm = input.wdl || input.wdlStm || null;
+    const wdlWhite = input.wdlWhite || null;
+
+    return {
+      engineSource,
+      engineLabel: ENGINE_LABELS[engineSource] || ENGINE_LABELS[ENGINE_SOURCES.UNKNOWN],
+      modelKey: isNeuralSrc ? (input.modelKey || (engineSource === ENGINE_SOURCES.NEURAL_V2C ? 'v2c' : (engineSource === ENGINE_SOURCES.NEURAL_V1 ? 'v1' : null))) : null,
+      modelVersion: isNeuralSrc ? (input.modelVersion || null) : null,
+      modelHash: isNeuralSrc && input.modelHash ? String(input.modelHash).toLowerCase() : null,
+      policyOrdering: isNeuralSrc ? false : undefined,
+      fen,
+      positionKey,
+      evaluationWhiteCp: evalWhiteCp,
+      evaluationStmCp: evalStmCp,
+      scorePerspective: 'white',
+      wdl: wdlStm ? { win: Number(wdlStm.win) || 0, draw: Number(wdlStm.draw) || 0, loss: Number(wdlStm.loss) || 0 } : null,
+      wdlWhite: wdlWhite ? { win: Number(wdlWhite.win) || 0, draw: Number(wdlWhite.draw) || 0, loss: Number(wdlWhite.loss) || 0 } : null,
+      searchDepth: typeof input.searchDepth === 'number' ? input.searchDepth : (typeof input.depth === 'number' ? input.depth : (input.lines?.[0]?.depth ?? null)),
+      quiescenceDepth: isNeuralSrc && typeof input.quiescenceDepth === 'number' ? input.quiescenceDepth : null,
+      requestId: input.requestId ?? null,
+      timestamp: typeof input.timestamp === 'number' ? input.timestamp : Date.now(),
+    };
+  }
+
+  function normalizeProvenance(raw) {
+    if (!raw || typeof raw !== 'object') {
+      return createProvenance({ engineSource: ENGINE_SOURCES.UNKNOWN });
+    }
+    if (raw.provenance && typeof raw.provenance === 'object') {
+      return createProvenance({ ...raw, ...raw.provenance, fen: raw.fen || raw.provenance.fen });
+    }
+    return createProvenance(raw);
+  }
+
   // Compact offline ECO opening book matched longest-prefix first by SAN sequence
   const OPENING_BOOK = [
     { eco: 'C65', name: 'Ruy Lopez: Berlin Defense', moves: ['e4', 'e5', 'Nf3', 'Nc6', 'Bb5', 'Nf6'] },
@@ -95,16 +193,41 @@
     return `${core}|${elo}|${depth}|${multiPV}`;
   }
 
+  function normalizeNeuralCacheKey(fen, opts = {}) {
+    const core = positionCoreKey(fen);
+    const modelHash = String(opts.modelHash || 'none').toLowerCase();
+    const modelVersion = String(opts.modelVersion || 'CHNN-v1');
+    const modelKey = String(opts.modelKey || (String(modelVersion).startsWith('CHN2') ? 'v2c' : 'v1'));
+    const searchDepth = Number.isFinite(Number(opts.searchDepth)) ? Number(opts.searchDepth) : 1;
+    const quiescenceDepth = Number.isFinite(Number(opts.quiescenceDepth)) ? Number(opts.quiescenceDepth) : 2;
+    const maxTimeMs = Number.isFinite(Number(opts.maxTimeMs)) ? Number(opts.maxTimeMs) : 0;
+    const multiPV = Number.isFinite(Number(opts.multiPV)) ? Number(opts.multiPV) : 3;
+    const nodeLimit = Number.isFinite(Number(opts.nodeLimit)) ? Number(opts.nodeLimit) : 25000;
+    const po = opts.policyOrdering ? 1 : 0;
+    const exactRoot = opts.exactRootRanking !== false ? 1 : 0;
+    const useAB = opts.useAlphaBeta !== false ? 1 : 0;
+    return `${core}|${modelKey}|${modelHash}|${modelVersion}|d${searchDepth}q${quiescenceDepth}|t${maxTimeMs}|mpv${multiPV}|n${nodeLimit}|po${po}|e${exactRoot}ab${useAB}`;
+  }
+
   /**
-   * Bounded LRU evaluation cache avoiding duplicate Stockfish searches.
+   * Bounded LRU evaluation cache strictly for Stockfish results.
+   * Explicitly rejects Neural / non-Stockfish results on both write and read.
    */
   function createEvalCache(maxEntries = 128) {
     const map = new Map();
+
+    function isValidStockfishEntry(entry) {
+      return !!(entry && entry.engineSource === ENGINE_SOURCES.STOCKFISH && entry.result && !isNeuralPayload(entry.result));
+    }
 
     function getExact(fen, opts = {}) {
       const key = normalizeCacheKey(fen, opts);
       if (!map.has(key)) return null;
       const val = map.get(key);
+      if (!isValidStockfishEntry(val)) {
+        map.delete(key);
+        return null;
+      }
       map.delete(key);
       map.set(key, val);
       return val;
@@ -121,6 +244,7 @@
 
       let best = null;
       for (const [, entry] of map) {
+        if (!isValidStockfishEntry(entry)) continue;
         if (entry.core !== core) continue;
         if (entry.elo !== reqElo) continue;
         if (entry.depth >= minDepth && entry.multiPV >= minMultiPV) {
@@ -136,6 +260,7 @@
       const core = positionCoreKey(fen);
       let best = null;
       for (const [, entry] of map) {
+        if (!isValidStockfishEntry(entry)) continue;
         if (entry.core !== core) continue;
         if (!best || entry.depth > best.depth) best = entry;
       }
@@ -143,15 +268,41 @@
     }
 
     function set(fen, opts = {}, result) {
-      if (!fen || !result) return;
+      if (!fen || !result) return false;
+      if (isNeuralPayload(result) || opts.engineSource === ENGINE_SOURCES.NEURAL) {
+        // Strict isolation: never store Chessio Neural evaluations in Stockfish cache
+        return false;
+      }
+      if (result.engineSource && result.engineSource !== ENGINE_SOURCES.STOCKFISH) {
+        return false;
+      }
       const core = positionCoreKey(fen);
+      const timestamp = Date.now();
+      const provenance = createProvenance({
+        engineSource: ENGINE_SOURCES.STOCKFISH,
+        fen,
+        positionKey: core,
+        depth: opts.depth || (result.lines?.[0]?.depth) || 18,
+        lines: result.lines,
+        requestId: result.requestId ?? opts.requestId ?? null,
+        timestamp,
+      });
+      const storedResult = {
+        ...result,
+        engineSource: ENGINE_SOURCES.STOCKFISH,
+        engineLabel: ENGINE_LABELS[ENGINE_SOURCES.STOCKFISH],
+        scorePerspective: 'white',
+        provenance,
+      };
       const entry = {
         core,
+        engineSource: ENGINE_SOURCES.STOCKFISH,
+        provenance,
         elo: opts.elo || 3600,
-        depth: opts.depth || (result.lines?.[0]?.depth) || 18,
+        depth: provenance.searchDepth ?? 18,
         multiPV: opts.multiPV || result.multiPV || (result.lines ? result.lines.length : 3),
-        result,
-        timestamp: Date.now(),
+        result: storedResult,
+        timestamp,
       };
       const key = normalizeCacheKey(fen, entry);
       if (map.has(key)) map.delete(key);
@@ -160,6 +311,7 @@
         const oldest = map.keys().next().value;
         map.delete(oldest);
       }
+      return true;
     }
 
     function clear() {
@@ -167,12 +319,340 @@
     }
 
     return {
+      engineSource: ENGINE_SOURCES.STOCKFISH,
       getExact,
       lookupBestAvailable,
       getByFenAny,
       set,
       clear,
       size: () => map.size,
+    };
+  }
+
+  /**
+   * Isolated LRU + TTL cache strictly for Chessio Neural Mode results.
+   * Distinguishes position, model hash/version, and search configuration.
+   */
+  function createNeuralEvalCache(options = {}) {
+    const maxEntries = Math.max(1, Number(options.maxEntries) || 128);
+    const defaultTtlMs = options.ttlMs === 0 ? 0 : (Number(options.ttlMs) || (30 * 60 * 1000));
+    const nowFn = typeof options.now === 'function' ? options.now : () => Date.now();
+    const map = new Map();
+
+    function isExpired(entry, nowMs) {
+      if (!defaultTtlMs || defaultTtlMs <= 0) return false;
+      return (nowMs - entry.timestamp) > defaultTtlMs;
+    }
+
+    function isValidNeuralEntry(entry, nowMs) {
+      if (!entry || !isNeuralSource(entry.engineSource) || !entry.result) return false;
+      if (!entry.modelHash || isExpired(entry, nowMs)) return false;
+      return true;
+    }
+
+    function pruneExpired(nowMs = nowFn()) {
+      for (const [k, entry] of map) {
+        if (!isValidNeuralEntry(entry, nowMs)) map.delete(k);
+      }
+    }
+
+    function getExact(fen, opts = {}) {
+      const nowMs = nowFn();
+      const key = normalizeNeuralCacheKey(fen, opts);
+      if (!map.has(key)) return null;
+      const entry = map.get(key);
+      if (!isValidNeuralEntry(entry, nowMs)) {
+        map.delete(key);
+        return null;
+      }
+      map.delete(key);
+      map.set(key, entry);
+      return entry;
+    }
+
+    function lookup(fen, opts = {}) {
+      const exact = getExact(fen, opts);
+      if (exact) return exact;
+
+      const nowMs = nowFn();
+      const core = positionCoreKey(fen);
+      const reqHash = opts.modelHash ? String(opts.modelHash).toLowerCase() : null;
+      const reqVer = opts.modelVersion || null;
+      const reqSrc = isNeuralSource(opts.engineSource) ? opts.engineSource : null;
+      const reqMultiPV = Number.isFinite(Number(opts.multiPV)) ? Number(opts.multiPV) : 1;
+      const reqDepth = Number.isFinite(Number(opts.searchDepth)) ? Number(opts.searchDepth) : null;
+      const reqQDepth = Number.isFinite(Number(opts.quiescenceDepth)) ? Number(opts.quiescenceDepth) : null;
+
+      let best = null;
+      for (const [k, entry] of map) {
+        if (!isValidNeuralEntry(entry, nowMs)) {
+          map.delete(k);
+          continue;
+        }
+        if (entry.core !== core) continue;
+        if (reqHash && entry.modelHash !== reqHash) continue;
+        if (reqVer && entry.modelVersion !== reqVer) continue;
+        if (reqSrc && entry.engineSource !== reqSrc) continue;
+        if (reqDepth !== null && entry.searchDepth !== reqDepth) continue;
+        if (reqQDepth !== null && entry.quiescenceDepth !== reqQDepth) continue;
+        if ((entry.multiPV || 1) < reqMultiPV) continue;
+        if (!best || entry.effectiveDepth > best.effectiveDepth || entry.timestamp > best.timestamp) {
+          best = entry;
+        }
+      }
+      return best;
+    }
+
+    function getByFenAny(fen, opts = {}) {
+      const nowMs = nowFn();
+      const core = positionCoreKey(fen);
+      const reqHash = opts.modelHash ? String(opts.modelHash).toLowerCase() : null;
+      const reqSrc = isNeuralSource(opts.engineSource) ? opts.engineSource : null;
+      let best = null;
+      for (const [k, entry] of map) {
+        if (!isValidNeuralEntry(entry, nowMs)) {
+          map.delete(k);
+          continue;
+        }
+        if (entry.core !== core) continue;
+        if (reqHash && entry.modelHash !== reqHash) continue;
+        if (reqSrc && entry.engineSource !== reqSrc) continue;
+        if (!best || entry.effectiveDepth > best.effectiveDepth || entry.timestamp > best.timestamp) {
+          best = entry;
+        }
+      }
+      return best;
+    }
+
+    function set(fen, opts = {}, result) {
+      if (!fen || !result) return false;
+      const rawSrc = result.engineSource || result.source || opts.engineSource;
+      if (!isNeuralSource(rawSrc)) return false;
+      const src = sanitizeEngineSource(rawSrc);
+      const modelHash = String(result.modelHash || opts.modelHash || '').trim().toLowerCase();
+      if (!modelHash) return false;
+      const modelVersion = String(result.modelVersion || opts.modelVersion || (src === ENGINE_SOURCES.NEURAL_V2C ? 'CHN2-v2-L384-H64x64-G26-P48-i8' : 'CHNN-v1'));
+      const modelKey = result.modelKey || opts.modelKey || (src === ENGINE_SOURCES.NEURAL_V2C || modelVersion.startsWith('CHN2') ? 'v2c' : 'v1');
+
+      const core = positionCoreKey(fen);
+      const searchDepth = Number.isFinite(Number(result.searchDepth ?? opts.searchDepth)) ? Number(result.searchDepth ?? opts.searchDepth) : 1;
+      const quiescenceDepth = Number.isFinite(Number(result.quiescenceDepth ?? opts.quiescenceDepth)) ? Number(result.quiescenceDepth ?? opts.quiescenceDepth) : 2;
+      const maxTimeMs = Number.isFinite(Number(opts.maxTimeMs)) ? Number(opts.maxTimeMs) : 0;
+      const multiPV = Number.isFinite(Number(opts.multiPV ?? result.multiPV ?? result.rankedMoves?.length))
+        ? Number(opts.multiPV ?? result.multiPV ?? result.rankedMoves?.length)
+        : 3;
+      const nodeLimit = Number.isFinite(Number(opts.nodeLimit)) ? Number(opts.nodeLimit) : 25000;
+      const exactRootRanking = opts.exactRootRanking !== false;
+      const useAlphaBeta = opts.useAlphaBeta !== false;
+      const timestamp = nowFn();
+
+      const provenance = createProvenance({
+        engineSource: src,
+        modelKey,
+        modelVersion,
+        modelHash,
+        fen,
+        positionKey: core,
+        evaluationWhiteCp: result.evaluationWhiteCp ?? result.evaluationCp,
+        evaluationStmCp: result.evaluationStmCp,
+        whiteScore: result.whiteScore,
+        wdl: result.wdlStm || result.wdl,
+        wdlWhite: result.wdlWhite,
+        searchDepth,
+        quiescenceDepth,
+        requestId: result.requestId ?? opts.requestId ?? null,
+        timestamp,
+      });
+
+      const storedResult = {
+        ...result,
+        source: src,
+        engineSource: src,
+        engineFamily: ENGINE_SOURCES.NEURAL,
+        engineLabel: ENGINE_LABELS[src] || ENGINE_LABELS[ENGINE_SOURCES.NEURAL],
+        modelKey,
+        modelVersion,
+        modelHash,
+        policyOrdering: false,
+        scorePerspective: 'white',
+        provenance,
+      };
+
+      const key = normalizeNeuralCacheKey(fen, {
+        modelKey,
+        modelHash,
+        modelVersion,
+        searchDepth,
+        quiescenceDepth,
+        maxTimeMs,
+        multiPV,
+        nodeLimit,
+        policyOrdering: false,
+        exactRootRanking,
+        useAlphaBeta,
+      });
+      const entry = {
+        key,
+        fen,
+        core,
+        engineSource: src,
+        engineFamily: ENGINE_SOURCES.NEURAL,
+        engineLabel: ENGINE_LABELS[src] || ENGINE_LABELS[ENGINE_SOURCES.NEURAL],
+        modelKey,
+        modelVersion,
+        modelHash,
+        policyOrdering: false,
+        scorePerspective: 'white',
+        evaluationWhiteCp: provenance.evaluationWhiteCp,
+        evaluationStmCp: provenance.evaluationStmCp,
+        wdl: provenance.wdl,
+        wdlWhite: provenance.wdlWhite,
+        rankedMoves: Array.isArray(storedResult.rankedMoves) ? storedResult.rankedMoves : [],
+        searchDepth,
+        quiescenceDepth,
+        effectiveDepth: searchDepth + quiescenceDepth,
+        multiPV,
+        nodeLimit,
+        result: storedResult,
+        provenance,
+        timestamp,
+      };
+
+      pruneExpired(timestamp);
+      if (map.has(key)) map.delete(key);
+      map.set(key, entry);
+      while (map.size > maxEntries) {
+        const oldest = map.keys().next().value;
+        map.delete(oldest);
+      }
+      return true;
+    }
+
+    function invalidatePosition(fen) {
+      const core = positionCoreKey(fen);
+      let removed = 0;
+      for (const [k, entry] of map) {
+        if (entry.core === core) {
+          map.delete(k);
+          removed++;
+        }
+      }
+      return removed;
+    }
+
+    function invalidateModel(modelHashOrVersion) {
+      const needle = String(modelHashOrVersion || '').trim().toLowerCase();
+      if (!needle) return 0;
+      let removed = 0;
+      for (const [k, entry] of map) {
+        if (entry.modelHash === needle || entry.modelVersion.toLowerCase() === needle) {
+          map.delete(k);
+          removed++;
+        }
+      }
+      return removed;
+    }
+
+    function clear() {
+      map.clear();
+    }
+
+    return {
+      engineSource: ENGINE_SOURCES.NEURAL,
+      getExact,
+      lookup,
+      getByFenAny,
+      set,
+      invalidatePosition,
+      invalidateModel,
+      pruneExpired,
+      clear,
+      size: () => map.size,
+      entries: () => Array.from(map.values()),
+    };
+  }
+
+  /**
+   * Bounded Neural Evaluation History per game/session, retaining full provenance
+   * and perspective metadata without persisting every transient live scroll.
+   */
+  function createNeuralHistory(maxEntries = 200) {
+    const entries = [];
+    const byPlyKey = new Map();
+
+    function record(neuralRes, meta = {}) {
+      if (!neuralRes || (!isNeuralSource(neuralRes.engineSource) && !isNeuralSource(neuralRes.source))) {
+        return null;
+      }
+      const src = sanitizeEngineSource(neuralRes.engineSource || neuralRes.source);
+      const fen = neuralRes.fen || meta.fen || '';
+      const positionKey = positionCoreKey(fen);
+      const ply = typeof meta.ply === 'number' ? meta.ply : null;
+      const modelHash = neuralRes.modelHash ? String(neuralRes.modelHash).toLowerCase() : null;
+      const modelVersion = neuralRes.modelVersion || null;
+      const searchDepth = neuralRes.searchDepth ?? 1;
+      const quiescenceDepth = neuralRes.quiescenceDepth ?? 2;
+      const timestamp = Date.now();
+
+      const item = {
+        fen,
+        positionKey,
+        ply,
+        engineSource: src,
+        engineFamily: ENGINE_SOURCES.NEURAL,
+        engineLabel: ENGINE_LABELS[src] || ENGINE_LABELS[ENGINE_SOURCES.NEURAL],
+        modelKey: neuralRes.modelKey || (src === ENGINE_SOURCES.NEURAL_V2C ? 'v2c' : (src === ENGINE_SOURCES.NEURAL_V1 ? 'v1' : null)),
+        modelVersion,
+        modelHash,
+        searchDepth,
+        quiescenceDepth,
+        searchConfig: `d${searchDepth}q${quiescenceDepth}/mpv${meta.multiPV || neuralRes.rankedMoves?.length || 1}`,
+        scorePerspective: 'white',
+        evaluationWhiteCp: neuralRes.evaluationWhiteCp ?? neuralRes.evaluationCp ?? 0,
+        evaluationStmCp: neuralRes.evaluationStmCp ?? 0,
+        whiteScore: neuralRes.whiteScore || { type: 'cp', value: neuralRes.evaluationWhiteCp ?? 0 },
+        wdl: neuralRes.wdlStm || neuralRes.wdl || null,
+        wdlWhite: neuralRes.wdlWhite || null,
+        bestMove: neuralRes.bestMove || null,
+        rankedMoves: Array.isArray(neuralRes.rankedMoves) ? neuralRes.rankedMoves.slice(0, 5) : [],
+        requestId: neuralRes.requestId ?? null,
+        timestamp,
+      };
+
+      if (ply !== null) {
+        const key = `${ply}|${positionKey}|${src}|${modelHash || 'none'}`;
+        const existingIdx = byPlyKey.get(key);
+        if (existingIdx !== undefined && entries[existingIdx]) {
+          entries[existingIdx] = item;
+          return item;
+        }
+        entries.push(item);
+        byPlyKey.set(key, entries.length - 1);
+      } else {
+        entries.push(item);
+      }
+
+      if (entries.length > maxEntries) {
+        const dropCount = entries.length - maxEntries;
+        entries.splice(0, dropCount);
+        byPlyKey.clear();
+        entries.forEach((e, idx) => {
+          if (e.ply !== null) byPlyKey.set(`${e.ply}|${e.positionKey}|${e.engineSource}|${e.modelHash || 'none'}`, idx);
+        });
+      }
+      return item;
+    }
+
+    function clear() {
+      entries.length = 0;
+      byPlyKey.clear();
+    }
+
+    return {
+      record,
+      list: () => entries.slice(),
+      clear,
+      size: () => entries.length,
     };
   }
 
@@ -549,10 +1029,22 @@
   }
 
   /**
-   * Compute move-by-move evaluations, ACPL, accuracy %, critical swings & graph data.
+   * Compute Stockfish move-by-move evaluations, ACPL, accuracy %, critical swings & graph data.
+   * Strictly rejects Chessio Neural, Human Mode, or unattributed Unknown entries so Stockfish ACPL
+   * is NEVER computed from Neural Mode values.
    */
-  function computeGameSummary(startFen, moves = [], evalLookupFn) {
-    const lookup = (fen) => (typeof evalLookupFn === 'function' ? evalLookupFn(fen) : null);
+  function computeGameSummary(startFen, moves = [], evalLookupFn, opts = {}) {
+    const requireExplicitSource = Boolean(opts && opts.requireExplicitSource);
+    const acceptStockfishEntry = (res) => {
+      if (!res || typeof res !== 'object') return null;
+      if (isNeuralPayload(res)) return null;
+      const explicitSrc = res.engineSource || (res.provenance && res.provenance.engineSource) || null;
+      if (explicitSrc && explicitSrc !== ENGINE_SOURCES.STOCKFISH) return null;
+      if (requireExplicitSource && explicitSrc !== ENGINE_SOURCES.STOCKFISH) return null;
+      return res;
+    };
+
+    const lookup = (fen) => acceptStockfishEntry(typeof evalLookupFn === 'function' ? evalLookupFn(fen) : null);
     const startEntry = lookup(startFen);
     const startScore = startEntry?.lines?.[0]?.score || null;
 
@@ -562,11 +1054,15 @@
         san: 'Start',
         color: null,
         fen: startFen,
+        engineSource: ENGINE_SOURCES.STOCKFISH,
+        engineLabel: ENGINE_LABELS[ENGINE_SOURCES.STOCKFISH],
+        scorePerspective: 'white',
         score: startScore,
         whiteCP: startScore ? Math.max(-800, Math.min(800, scoreToWhiteCP(startScore))) : 0,
         evalText: formatEvalText(startScore),
         classification: null,
         evaluated: !!startScore,
+        depth: startEntry?.lines?.[0]?.depth ?? null,
       },
     ];
 
@@ -623,15 +1119,20 @@
         color: mv.color,
         san: mv.san,
         fen: mv.fenAfter,
+        engineSource: ENGINE_SOURCES.STOCKFISH,
+        engineLabel: ENGINE_LABELS[ENGINE_SOURCES.STOCKFISH],
+        scorePerspective: 'white',
         score: afterScore,
         whiteCP: fallbackScore ? Math.max(-800, Math.min(800, scoreToWhiteCP(fallbackScore))) : 0,
         evalText: formatEvalText(afterScore),
         classification,
         evaluated: !!afterScore,
+        depth: afterRes?.lines?.[0]?.depth ?? null,
       });
 
       analyzedMoves.push({
         ...mv,
+        engineSource: ENGINE_SOURCES.STOCKFISH,
         scoreBefore: beforeScore,
         scoreAfter: afterScore,
         bestMoveBefore,
@@ -645,6 +1146,8 @@
     const blackACPL = avg(blackLosses);
 
     return {
+      engineSource: ENGINE_SOURCES.STOCKFISH,
+      engineLabel: ENGINE_LABELS[ENGINE_SOURCES.STOCKFISH],
       points,
       analyzedMoves,
       criticalMoments: criticalMoments.slice(0, 6),
@@ -654,6 +1157,165 @@
       blackAccuracy: accuracyFromACPL(blackACPL),
       whiteCounts,
       blackCounts,
+      evaluatedPlies: points.filter((p) => p.ply > 0 && p.evaluated).length,
+      totalPlies: moves.length,
+    };
+  }
+
+  /**
+   * Separate Chessio Neural game evaluation summary & graph series.
+   * Accepts ONLY approved Chessio Neural records and separates V1 vs V2-C when
+   * opts.engineSource / opts.modelHash is specified (NEVER mixed into Stockfish ACPL).
+   */
+  function computeNeuralGameSummary(startFen, moves = [], neuralLookupFn, opts = {}) {
+    const reqSrc = opts && isNeuralSource(opts.engineSource) ? opts.engineSource : null;
+    const reqHash = opts && opts.modelHash ? String(opts.modelHash).toLowerCase() : null;
+    const acceptNeuralEntry = (res) => {
+      if (!res || typeof res !== 'object') return null;
+      if (!isNeuralPayload(res)) return null;
+      const eSrc = sanitizeEngineSource(res.engineSource || res.source);
+      if (reqSrc && eSrc !== reqSrc && eSrc !== ENGINE_SOURCES.NEURAL) return null;
+      if (reqHash && res.modelHash && String(res.modelHash).toLowerCase() !== reqHash) return null;
+      return res;
+    };
+
+    const lookup = (fen) => acceptNeuralEntry(typeof neuralLookupFn === 'function' ? neuralLookupFn(fen) : null);
+    const startEntry = lookup(startFen);
+    const startScore = startEntry ? (startEntry.whiteScore || startEntry.lines?.[0]?.score || null) : null;
+    let dominantSource = reqSrc || (startEntry ? sanitizeEngineSource(startEntry.engineSource || startEntry.source) : ENGINE_SOURCES.NEURAL);
+
+    const points = [
+      {
+        ply: 0,
+        san: 'Start',
+        color: null,
+        fen: startFen,
+        positionKey: positionCoreKey(startFen),
+        engineSource: dominantSource,
+        engineLabel: ENGINE_LABELS[dominantSource] || ENGINE_LABELS[ENGINE_SOURCES.NEURAL],
+        modelVersion: startEntry?.modelVersion || null,
+        modelHash: startEntry?.modelHash || null,
+        searchDepth: startEntry?.searchDepth ?? null,
+        quiescenceDepth: startEntry?.quiescenceDepth ?? null,
+        scorePerspective: 'white',
+        score: startScore,
+        whiteCP: startScore ? Math.max(-800, Math.min(800, scoreToWhiteCP(startScore))) : 0,
+        evaluationWhiteCp: startEntry?.evaluationWhiteCp ?? (startScore ? Math.round(scoreToWhiteCP(startScore)) : null),
+        evaluationStmCp: startEntry?.evaluationStmCp ?? null,
+        wdl: startEntry?.wdlStm || startEntry?.wdl || null,
+        wdlWhite: startEntry?.wdlWhite || null,
+        evalText: formatEvalText(startScore),
+        evaluated: !!startScore,
+      },
+    ];
+
+    const neuralWhiteLosses = [];
+    const neuralBlackLosses = [];
+    const neuralAnalyzedMoves = [];
+    const neuralCriticalSwings = [];
+    let modelVersion = startEntry?.modelVersion || null;
+    let modelHash = startEntry?.modelHash || null;
+
+    for (let i = 0; i < moves.length; i++) {
+      const mv = moves[i];
+      const beforeRes = lookup(mv.fenBefore);
+      const afterRes = lookup(mv.fenAfter);
+      const entrySrc = sanitizeEngineSource(afterRes?.engineSource || afterRes?.source || beforeRes?.engineSource || beforeRes?.source || dominantSource);
+      if (isNeuralSource(entrySrc) && dominantSource === ENGINE_SOURCES.NEURAL && entrySrc !== ENGINE_SOURCES.NEURAL) {
+        dominantSource = entrySrc;
+      }
+      if (!modelVersion && (afterRes?.modelVersion || beforeRes?.modelVersion)) {
+        modelVersion = afterRes?.modelVersion || beforeRes?.modelVersion || null;
+      }
+      if (!modelHash && (afterRes?.modelHash || beforeRes?.modelHash)) {
+        modelHash = afterRes?.modelHash || beforeRes?.modelHash || null;
+      }
+
+      const beforeScore = beforeRes ? (beforeRes.whiteScore || beforeRes.lines?.[0]?.score || null) : null;
+      const afterScore = afterRes ? (afterRes.whiteScore || afterRes.lines?.[0]?.score || null) : null;
+      const bestMoveBefore = beforeRes?.bestMove || beforeRes?.rankedMoves?.[0]?.uci || null;
+
+      let neuralClassification = null;
+      if (beforeScore && afterScore) {
+        neuralClassification = classifyMoveQuality(beforeScore, afterScore, mv.color, mv.uci, bestMoveBefore);
+        if (mv.color === 'white') neuralWhiteLosses.push(neuralClassification.cpLoss);
+        else neuralBlackLosses.push(neuralClassification.cpLoss);
+
+        const swing = Math.abs(scoreToWhiteCP(afterScore) - scoreToWhiteCP(beforeScore));
+        if (neuralClassification.key === 'blunder' || neuralClassification.key === 'mistake' || swing >= 140) {
+          neuralCriticalSwings.push({
+            ply: mv.ply,
+            fullmove: mv.fullmove,
+            color: mv.color,
+            san: mv.san,
+            bestSan: bestMoveBefore && ns.chess ? ns.chess.moveToSAN(mv.fenBefore, bestMoveBefore) : bestMoveBefore,
+            classification: neuralClassification,
+            swing: Math.round(swing),
+            evalBeforeText: formatEvalText(beforeScore),
+            evalAfterText: formatEvalText(afterScore),
+            engineSource: entrySrc,
+            modelVersion: afterRes?.modelVersion || beforeRes?.modelVersion || modelVersion,
+          });
+        }
+      }
+
+      const fallbackScore = afterScore || points[points.length - 1].score;
+      points.push({
+        ply: mv.ply,
+        fullmove: mv.fullmove,
+        color: mv.color,
+        san: mv.san,
+        fen: mv.fenAfter,
+        positionKey: positionCoreKey(mv.fenAfter),
+        engineSource: entrySrc,
+        engineLabel: ENGINE_LABELS[entrySrc] || ENGINE_LABELS[ENGINE_SOURCES.NEURAL],
+        modelVersion: afterRes?.modelVersion || modelVersion,
+        modelHash: afterRes?.modelHash || modelHash,
+        searchDepth: afterRes?.searchDepth ?? null,
+        quiescenceDepth: afterRes?.quiescenceDepth ?? null,
+        scorePerspective: 'white',
+        score: afterScore,
+        whiteCP: fallbackScore ? Math.max(-800, Math.min(800, scoreToWhiteCP(fallbackScore))) : 0,
+        evaluationWhiteCp: afterRes?.evaluationWhiteCp ?? (afterScore ? Math.round(scoreToWhiteCP(afterScore)) : null),
+        evaluationStmCp: afterRes?.evaluationStmCp ?? null,
+        wdl: afterRes?.wdlStm || afterRes?.wdl || null,
+        wdlWhite: afterRes?.wdlWhite || null,
+        evalText: formatEvalText(afterScore),
+        classification: neuralClassification,
+        evaluated: !!afterScore,
+      });
+
+      neuralAnalyzedMoves.push({
+        ...mv,
+        engineSource: entrySrc,
+        modelVersion: afterRes?.modelVersion || beforeRes?.modelVersion || modelVersion,
+        modelHash: afterRes?.modelHash || beforeRes?.modelHash || modelHash,
+        scoreBefore: beforeScore,
+        scoreAfter: afterScore,
+        bestMoveBefore,
+        bestSanBefore: bestMoveBefore && ns.chess ? ns.chess.moveToSAN(mv.fenBefore, bestMoveBefore) : null,
+        classification: neuralClassification,
+      });
+    }
+
+    const avg = (arr) => (arr.length ? Math.round((arr.reduce((a, b) => a + b, 0) / arr.length) * 10) / 10 : null);
+    if (points.length > 0 && points[0].engineSource === ENGINE_SOURCES.NEURAL && dominantSource !== ENGINE_SOURCES.NEURAL) {
+      points[0].engineSource = dominantSource;
+      points[0].engineLabel = ENGINE_LABELS[dominantSource] || ENGINE_LABELS[ENGINE_SOURCES.NEURAL];
+    }
+
+    return {
+      engineSource: dominantSource,
+      engineFamily: ENGINE_SOURCES.NEURAL,
+      engineLabel: ENGINE_LABELS[dominantSource] || ENGINE_LABELS[ENGINE_SOURCES.NEURAL],
+      metricLabel: `${ENGINE_LABELS[dominantSource] || 'Chessio Neural'} Avg Δ cp (non-ACPL)`,
+      modelVersion,
+      modelHash,
+      points,
+      analyzedMoves: neuralAnalyzedMoves,
+      criticalMoments: neuralCriticalSwings.slice(0, 6),
+      neuralWhiteAvgLossCp: avg(neuralWhiteLosses),
+      neuralBlackAvgLossCp: avg(neuralBlackLosses),
       evaluatedPlies: points.filter((p) => p.ply > 0 && p.evaluated).length,
       totalPlies: moves.length,
     };
@@ -770,8 +1432,19 @@
 
   ns.analysis = {
     OPENING_BOOK,
+    ENGINE_SOURCES,
+    ENGINE_LABELS,
+    isNeuralSource,
+    sanitizeEngineSource,
+    positionCoreKey,
+    createProvenance,
+    normalizeProvenance,
+    isNeuralPayload,
     normalizeCacheKey,
+    normalizeNeuralCacheKey,
     createEvalCache,
+    createNeuralEvalCache,
+    createNeuralHistory,
     identifyOpening,
     classifyGamePhase,
     analyzePositionalInsights,
@@ -782,6 +1455,7 @@
     classifyMoveQuality,
     accuracyFromACPL,
     computeGameSummary,
+    computeNeuralGameSummary,
     comparePositions,
     createVariationExplorer,
   };
