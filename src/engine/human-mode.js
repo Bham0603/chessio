@@ -333,6 +333,33 @@
     };
   }
 
+  // Reuse style features without sampling human moves or changing Stockfish strength.
+  function selectEngineStyleLine(fen, lines, style) {
+    const first = lines?.[0];
+    if (!style || style === 'balanced' || lines?.length < 2 ||
+        first?.score?.type !== 'cp' || !Number.isFinite(first.score.value)) return first;
+    const scored = scorePosition(fen, lines, { elo: MAX_ELO, style });
+    if (!scored) return first;
+    const features = new Map(scored.candidates.map(c => [c.uci, c]));
+    const turn = fen.split(' ')[1];
+    const top = scoreToMoverCP(first.score, turn);
+    const limit = style === 'risky' ? 40 : 25;
+    let selected = first;
+    let best = 40 * (features.get(first.pv[0])?.styleLogit || 0);
+    for (const line of lines.slice(1)) {
+      if (line.depth !== first.depth || line.score?.type !== 'cp' || !Number.isFinite(line.score.value)) continue;
+      const candidate = features.get(line.pv?.[0]);
+      const loss = top - scoreToMoverCP(line.score, turn);
+      if (!candidate?.inEngine || candidate.allowsMateIn1 || loss > limit) continue;
+      const value = 40 * candidate.styleLogit - loss;
+      if (value > best) {
+        selected = line;
+        best = value;
+      }
+    }
+    return selected;
+  }
+
   function selectHumanMove(fen, engineLines, options = {}) {
     const chess = ns.chess;
     const parsed = chess ? chess.parseFEN(fen) : null;
@@ -467,6 +494,7 @@
     getStyleProfile,
     scoreToMoverCP,
     scorePosition,
+    selectEngineStyleLine,
     selectHumanMove,
   };
 

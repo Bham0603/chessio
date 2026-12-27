@@ -994,6 +994,16 @@ async function runTests() {
 
     // 1. Open Analysis Workspace, enable Suggestion Mode, import 4-ply PGN
     sr.getElementById('ca-ws-analysis-btn').click();
+    assert.ok(!sr.getElementById('ca-local-play'));
+    sr.getElementById('ca-new-practice').click();
+    sr.getElementById('ca-local-play').click();
+    await sleep(1500);
+    const practiceLine = () => sr.getElementById('ca-an-pos-label').textContent;
+    assert.match(practiceLine(), /^Var: /);
+    sr.getElementById('ca-local-play').click();
+    const stoppedLine = practiceLine();
+    await sleep(1300);
+    assert.strictEqual(practiceLine(), stoppedLine);
     sr.getElementById('ca-an-io-btn').click();
     sr.getElementById('ca-analysis-io-input').value = SAMPLE_PGN;
     sr.getElementById('ca-an-load-pgn').click();
