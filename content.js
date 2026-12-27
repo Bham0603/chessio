@@ -2443,13 +2443,14 @@
     titleText.className = 'ca-title-text';
     titleText.textContent = 'Chessio';
 
-    const versionBadge = document.createElement('span');
-    versionBadge.className = 'ca-version-badge';
-    versionBadge.textContent = '2.0';
+    const subtitle = document.createElement('span');
+    subtitle.className = 'ca-subtitle';
+    subtitle.textContent = 'Your chess companion.';
+    titleText.title = 'Chessio 2.0';
 
     headerTitle.appendChild(brandMark);
     headerTitle.appendChild(titleText);
-    headerTitle.appendChild(versionBadge);
+    headerTitle.appendChild(subtitle);
 
     const headerControls = document.createElement('div');
     headerControls.className = 'ca-header-controls';
@@ -2493,11 +2494,34 @@
     closeBtn.title = 'Hide panel';
     closeBtn.appendChild(createSvgIcon(['M4 4l8 8M12 4l-8 8']));
 
-    headerControls.appendChild(modeBtn);
-    headerControls.appendChild(pinBtn);
+    const moreBtn = document.createElement('button');
+    moreBtn.className = 'ca-btn ca-window-more';
+    moreBtn.type = 'button';
+    moreBtn.textContent = '•••';
+    moreBtn.title = 'Panel options';
+    moreBtn.setAttribute('aria-label', moreBtn.title);
+    const extra = document.createElement('div');
+    extra.className = 'ca-window-extra';
+    extra.appendChild(modeBtn);
+    extra.appendChild(pinBtn);
+    extra.appendChild(flipBtn);
+    extra.appendChild(minimizeBtn);
+    const expandHeader = open => {
+      headerControls.classList.toggle('ca-expanded', open);
+      moreBtn.setAttribute('aria-expanded', String(open));
+    };
+    expandHeader(false);
+    moreBtn.addEventListener('click', () => expandHeader(!headerControls.classList.contains('ca-expanded')));
+    extra.addEventListener('click', () => expandHeader(false));
+    headerControls.addEventListener('keydown', e => {
+      if (e.key === 'Escape') { expandHeader(false); moreBtn.focus(); }
+    });
+    headerControls.addEventListener('focusout', e => {
+      if (!headerControls.contains(e.relatedTarget)) expandHeader(false);
+    });
+    headerControls.appendChild(moreBtn);
+    headerControls.appendChild(extra);
     headerControls.appendChild(settingsBtn);
-    headerControls.appendChild(flipBtn);
-    headerControls.appendChild(minimizeBtn);
     headerControls.appendChild(closeBtn);
 
     header.appendChild(headerTitle);
@@ -2513,7 +2537,7 @@
     wsLiveBtn.className = 'ca-ws-tab ca-active';
     wsLiveBtn.id = 'ca-ws-live-btn';
     wsLiveBtn.dataset.workspaceTab = 'live';
-    wsLiveBtn.textContent = 'Live Engine';
+    wsLiveBtn.textContent = 'Live';
 
     const wsAnalysisBtn = document.createElement('button');
     wsAnalysisBtn.type = 'button';
@@ -2947,6 +2971,42 @@
     container.appendChild(workspaceBar);
     container.appendChild(mainScroll);
     container.appendChild(statusBar);
+    const paste = reviewElement(container, 'div', 'ca-quick-import');
+    const draft = reviewElement(paste, 'textarea', 'ca-quick-draft');
+    draft.id = 'ca-quick-draft';
+    draft.placeholder = 'Paste PGN or FEN…';
+    draft.setAttribute('aria-label', 'Paste a PGN game or FEN position');
+    draft.rows = 1;
+    draft.spellcheck = false;
+    const submit = reviewElement(paste, 'button', 'ca-quick-submit', '↑');
+    submit.id = 'ca-quick-submit';
+    submit.title = 'Open in Analysis';
+    submit.setAttribute('aria-label', submit.title);
+    const error = reviewElement(paste, 'div', 'ca-quick-error');
+    error.setAttribute('role','alert');
+    const openDraft = () => {
+      const raw = draft.value.trim();
+      const chess = chessApi();
+      if (!raw) { draft.focus(); return; }
+      if (!chess.parseFEN(raw) && !chess.parsePGN(raw).moves.length) {
+        error.textContent = 'Paste a PGN move list or a valid FEN position.';
+        draft.focus();
+        return;
+      }
+      wsAnalysisBtn.click();
+      const result = loadImportedPGNOrFEN(shadowRoot, raw, null, { closeIo: true });
+      if (result.ok) {
+        draft.value = '';
+        error.textContent = '';
+        mainScroll.scrollTop = 0;
+      } else error.textContent = result.error || 'Check the game text and try again.';
+    };
+    draft.addEventListener('input', () => { error.textContent = ''; });
+    draft.addEventListener('keydown', e => {
+      e.stopPropagation();
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); openDraft(); }
+    });
+    submit.addEventListener('click', openDraft);
     container.appendChild(toastEl);
 
     for (const dir of ['n', 's', 'w', 'e', 'nw', 'ne', 'sw']) {
@@ -5387,6 +5447,7 @@
       if (!parsedFen) return { ok: false, error: 'Invalid FEN format.' };
       multiGameImports = null;
       gameSource = 'fen';
+      gameExtractionStatus = 'start';
       gameStartFen = chess.generateFEN(parsedFen);
       gameHeaders = { Event: 'Imported FEN' };
       gameMoves = [];
@@ -5407,7 +5468,8 @@
       const picked = validGames[pickIdx];
       gameSource = 'pgn';
       gameStartFen = picked.startFen;
-      gameHeaders = picked.headers || {};
+      gameHeaders = { ...picked.headers };
+      if (picked.result && picked.result !== '*') gameHeaders.Result = picked.result;
       gameExtractionStatus = picked.ok ? 'ok' : 'partial';
       gameMoves = picked.moves;
       gameCursor = picked.moves.length;
@@ -5423,7 +5485,8 @@
     }
     gameSource = 'pgn';
     gameStartFen = pgnRes.startFen;
-    gameHeaders = pgnRes.headers || {};
+    gameHeaders = { ...pgnRes.headers };
+    if (pgnRes.result && pgnRes.result !== '*') gameHeaders.Result = pgnRes.result;
     gameExtractionStatus = pgnRes.ok ? 'ok' : 'partial';
     gameMoves = pgnRes.moves;
     gameCursor = pgnRes.moves.length;
@@ -5737,7 +5800,7 @@
     head.className = 'ca-lib-head';
     const title = document.createElement('span');
     title.className = 'ca-lib-title';
-    title.textContent = `Game Library (${games.length})`;
+    title.textContent = 'Saved games';
     const headActions = document.createElement('div');
     headActions.className = 'ca-training-actions';
 
@@ -5745,14 +5808,14 @@
     saveCurBtn.type = 'button';
     saveCurBtn.className = 'ca-mini-action ca-active';
     saveCurBtn.id = 'ca-lib-save-cur';
-    saveCurBtn.textContent = 'Save Current';
+    saveCurBtn.textContent = 'Save game';
     headActions.appendChild(saveCurBtn);
 
     const backBtn = document.createElement('button');
     backBtn.type = 'button';
     backBtn.className = 'ca-mini-action';
     backBtn.id = 'ca-lib-back';
-    backBtn.textContent = '← Board';
+    backBtn.textContent = 'Board';
     headActions.appendChild(backBtn);
 
     head.appendChild(title);
@@ -5766,7 +5829,8 @@
     sInp.type = 'text';
     sInp.className = 'ca-lib-search';
     sInp.id = 'ca-lib-search';
-    sInp.placeholder = 'Search player, date, opening, or result…';
+    sInp.placeholder = 'Find a player, opening or date…';
+    sInp.setAttribute('aria-label', 'Search saved games');
     sInp.value = librarySearchQuery;
     ctrls.appendChild(sInp);
 
@@ -5805,7 +5869,7 @@
       empty.id = 'ca-lib-empty';
       empty.textContent = librarySearchQuery
         ? 'No saved games match this search.'
-        : 'No saved games yet. Completed games auto-save here, or click Save Current / import PGN in Analysis.';
+        : 'No saved games yet. Choose Save game to keep the current game here.';
       listEl.appendChild(empty);
     } else {
       for (const g of games) {
@@ -5818,11 +5882,11 @@
         const ttl = document.createElement('span');
         ttl.className = 'ca-lib-item-title';
         const eloPart = (g.whiteElo || g.blackElo) ? ` (${g.whiteElo || '?'} vs ${g.blackElo || '?'})` : '';
-        ttl.textContent = `${g.white} vs ${g.black}${eloPart}`;
-        ttl.title = ttl.textContent;
+        ttl.textContent = `${g.white} vs ${g.black}`;
+        ttl.title = ttl.textContent + eloPart;
         const rBadge = document.createElement('span');
         rBadge.className = 'ca-lib-res-badge';
-        rBadge.textContent = g.result || '*';
+        rBadge.textContent = g.result && g.result !== '*' ? g.result : 'Unfinished';
         top.appendChild(ttl);
         top.appendChild(rBadge);
         card.appendChild(top);
@@ -5835,7 +5899,7 @@
         const neuralLossPart = (g.neuralWhiteAvgLossCp != null || g.neuralBlackAvgLossCp != null)
           ? ` · Neural Δ W ${g.neuralWhiteAvgLossCp ?? '—'}cp / B ${g.neuralBlackAvgLossCp ?? '—'}cp`
           : '';
-        meta.textContent = `${g.date || ''} · ${g.totalPlies} plies${g.opening ? ` · ${g.opening}` : ''}${accPart}${neuralLossPart}`;
+        meta.textContent = [g.date, Math.ceil(g.totalPlies / 2) + ' moves', g.opening].filter(Boolean).join(' · ') + accPart + neuralLossPart;
         card.appendChild(meta);
 
         const srcRow = document.createElement('div');
@@ -5866,7 +5930,7 @@
         openBtn.type = 'button';
         openBtn.className = 'ca-mini-action ca-active';
         openBtn.dataset.libOpen = g.id;
-        openBtn.textContent = 'Resume Analysis';
+        openBtn.textContent = 'Review →';
         const delBtn = document.createElement('button');
         delBtn.type = 'button';
         delBtn.className = 'ca-mini-action ca-lib-del-btn';
@@ -5883,7 +5947,7 @@
 
     const foot = document.createElement('div');
     foot.className = 'ca-coach-disclosure';
-    foot.textContent = 'Stored offline in IndexedDB. Identical games are deduplicated automatically.';
+    foot.textContent = 'Saved on this device.';
     panel.appendChild(foot);
 
     if (preservedFocus && sInp.focus) {
@@ -6061,7 +6125,8 @@
     if (wsBadge) {
       if (gameMoves.length > 0) {
         const moveNum = Math.ceil(gameMoves.length / 2);
-        wsBadge.textContent = completion.ended ? `Review · ${moveNum}m` : `${moveNum}m`;
+        wsBadge.textContent = completion.ended ? 'Review' : String(moveNum);
+        wsBadge.title = moveNum + ' moves';
         wsBadge.classList.toggle('ca-ws-review', !!completion.ended);
         wsBadge.classList.remove('ca-hidden');
       } else if (completion.ended) {
@@ -6088,10 +6153,10 @@
 
     const txt = document.createElement('span');
     txt.className = 'ca-gameover-banner-text';
-    txt.textContent = gameMoves.length > 0
-      ? `${completion.label || 'Game Complete'} · ${gameMoves.length} plies captured`
-      : `${completion.label || 'Game Complete'} — move history unavailable automatically`;
+    txt.textContent = completion.label || 'Game complete';
     banner.appendChild(txt);
+    reviewElement(banner, 'span', 'ca-finish-note', gameMoves.length
+      ? 'What would you like to review?' : 'Paste the game below to review your moves.');
 
     const btns = document.createElement('div');
     btns.className = 'ca-gameover-banner-actions';
@@ -6101,23 +6166,24 @@
       openBtn.type = 'button';
       openBtn.className = 'ca-mini-action ca-active';
       openBtn.dataset.goAction = 'open-analysis';
-      openBtn.textContent = 'Analyze Game';
+      openBtn.textContent = 'Game review';
       btns.appendChild(openBtn);
 
       const scanBtn = document.createElement('button');
       scanBtn.type = 'button';
       scanBtn.className = 'ca-mini-action';
       scanBtn.dataset.goAction = 'scan-game';
-      scanBtn.textContent = 'Scan';
+      scanBtn.textContent = 'Scan moves';
       btns.appendChild(scanBtn);
     } else {
       const impBtn = document.createElement('button');
       impBtn.type = 'button';
       impBtn.className = 'ca-mini-action ca-active';
-      impBtn.dataset.goAction = 'import-pgn';
-      impBtn.textContent = 'Import PGN';
+      impBtn.dataset.goAction = 'import-file';
+      impBtn.textContent = 'Import file';
       btns.appendChild(impBtn);
     }
+    reviewElement(btns, 'button', 'ca-mini-action', 'Saved games').dataset.goAction = 'history';
     banner.appendChild(btns);
   }
 
@@ -6456,8 +6522,18 @@
     const mark = review?.byPly.get(activePly);
     const step = reviewSteps.indexOf(activePly);
     if (reviewView === 'guided' && (!mark || step < 0 || variationExplorer)) reviewView = 'board';
-    const view = review && !analysisIoOpen ? reviewView : 'board';
+    const emptyReview = !review && completion.ended && !analysisIoOpen && reviewView === 'summary';
+    const view = emptyReview ? 'empty' : review && !analysisIoOpen ? reviewView : 'board';
     panel.dataset.reviewView = view;
+    if (emptyReview) {
+      const welcome = reviewElement(panel, 'div', 'ca-empty-review');
+      reviewElement(welcome, 'strong', '', 'Ready to review?');
+      reviewElement(welcome, 'span', 'ca-finish-note', 'Only the final position is available. Paste the game below or open a saved game.');
+      const actions = reviewElement(welcome, 'div', 'ca-gameover-banner-actions');
+      reviewElement(actions,'button','ca-mini-action','Import file').id = 'ca-empty-import';
+      reviewElement(actions,'button','ca-mini-action','Saved games').id = 'ca-empty-history';
+      reviewElement(actions,'button','ca-mini-action','Explore position').id = 'ca-review-explore';
+    }
     if (review && view === 'summary') {
       renderMatchAccuracy(panel, sfSummary, review, activePly, settings);
     } else if (review) {
@@ -6510,7 +6586,7 @@
           ? (curMode === 'neural' && neuralSummary ? neuralSummary : sfSummary)
           : sfSummary);
 
-    if (settings.analysisShowGraph !== false && (sfSummary.points.length > 0 || (neuralSummary && neuralSummary.points.length > 0))) {
+    if (settings.analysisShowGraph !== false && gameMoves.length > 0) {
       const gWrap = document.createElement('div');
       gWrap.className = 'ca-eval-graph-wrap';
       gWrap.id = 'ca-analysis-graph';
@@ -6701,10 +6777,12 @@
       const emptyBox = document.createElement('div');
       emptyBox.className = 'ca-analysis-empty';
       emptyBox.id = 'ca-analysis-empty-state';
-      if (completion.ended || gameExtractionStatus === 'unavailable') {
-        emptyBox.textContent = `${completion.label || 'Game ended'}, but full move history could not be automatically extracted from this page. Click PGN/FEN above to paste PGN and review every move.`;
+      if (gameSource === 'fen') {
+        emptyBox.textContent = 'Position loaded. Move a piece to explore a line.';
+      } else if (completion.ended || gameExtractionStatus === 'unavailable') {
+        emptyBox.textContent = 'Move history is unavailable. Paste the game below for a full review.';
       } else {
-        emptyBox.textContent = 'No moves recorded yet. Play moves on the board, open a completed game review, or click PGN/FEN to import.';
+        emptyBox.textContent = 'Play a move or paste a game below to get started.';
       }
       panel.appendChild(emptyBox);
     }
@@ -9605,6 +9683,12 @@
     // Delegated clicks inside #ca-pv-lines, #ca-gameover-banner, #ca-suggest-panel, #ca-threat-panel, and #ca-board
     const handleReviewAction = (action) => {
       if (!action) return;
+      if (action === 'history') { setHistoryWorkspace(true); return; }
+      if (action === 'import-file') {
+        setAdvancedAnalysis(true, { openIo: true });
+        shadowRoot.getElementById('ca-an-pgn-file')?.click();
+        return;
+      }
       if (action === 'prev-move') {
         if (lastFEN && gameSource === 'live') syncLiveGameHistory(lastFEN, null);
         const targetPly = Math.max(0, gameMoves.length - 1);
@@ -9827,6 +9911,7 @@
     // Milestone 7 + Corrective + Milestone 10: Advanced Analysis, History & Workspace Switcher
     function setHistoryWorkspace(open) {
       historyViewActive = !!open;
+      shadowRoot.getElementById('ca-main-scroll').scrollTop = 0;
       const curSettings = getSettings();
       applyVisualSettings(shadowRoot, host, container, curSettings);
       refreshHistoryPanel(shadowRoot);
@@ -10006,6 +10091,13 @@
         const hitId = (id) => (e.target.closest ? e.target.closest(`#${id}`) : null);
 
         const stepsBtn = e.target.closest?.('[data-review-steps]');
+        if (hitId('ca-empty-history')) { setHistoryWorkspace(true); return; }
+        if (hitId('ca-empty-import')) {
+          analysisIoOpen = true;
+          refreshAnalysisPanel(shadowRoot);
+          shadowRoot.getElementById('ca-an-pgn-file')?.click();
+          return;
+        }
         if (stepsBtn) {
           reviewSteps = stepsBtn.dataset.reviewSteps.split(',').map(Number);
           reviewView = 'guided';

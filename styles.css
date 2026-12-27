@@ -3361,3 +3361,209 @@ button.ca-review-count { background: transparent; color: var(--mark); padding: 4
 .ca-square.ca-reviewed-square {
   box-shadow: inset 0 0 0 3px #b4e05d, inset 0 0 0 48px #a5d53548;
 }
+
+/* Companion panel. Keep the board palette independent of the panel theme. */
+.chess-assistant {
+  --ink: var(--ca-text-primary);
+  --quiet: var(--ca-text-secondary);
+  --chip: rgba(var(--ca-bg-sec-rgb),.78);
+  --glint: #cdb0f8;
+  --ca-font-sans: 'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif;
+  --ca-radius: 14px;
+  background-image:
+    radial-gradient(ellipse 72% 210px at 12% 94%, #b042692b, transparent),
+    radial-gradient(ellipse 62% 214px at 92% 86%, #9267ce30, transparent),
+    radial-gradient(ellipse 64% 128px at 59% 103%, #377fa839, transparent);
+  box-shadow: 0 12px 44px #0004;
+  line-height: 1.4;
+  color-scheme: dark;
+}
+.chess-assistant[data-theme="smoked-obsidian"] {
+  --ca-bg-rgb: 29,29,32;
+  --ca-bg-sec-rgb: 32,32,35;
+  --ca-text-primary: #f3f2f4;
+  --ca-text-secondary: #b6b4bb;
+  --ca-text-muted: #9a989f;
+  --ca-border: #ffffff13;
+  --ca-border-subtle: #ffffff0e;
+  --chip: #222225db;
+}
+.chess-assistant[data-theme="frosted-light"] {
+  --chip: #ffffff9e;
+  --glint: #7951a6;
+  color-scheme: light;
+}
+.chess-assistant .ca-header {
+  padding: 12px 14px 11px;
+  background: transparent;
+  align-items: flex-start;
+}
+.chess-assistant .ca-header-title {
+  display: grid;
+  grid-template-columns: 16px 1fr;
+  gap: 1px 6px;
+  align-items: center;
+}
+.ca-header .ca-brand-mark {
+  width: 16px;
+  height: 16px;
+  color: var(--glint);
+  background: none;
+  border: 0;
+  position: relative;
+}
+.ca-brand-mark::after {
+  content: '✦'; font-size: 9px; position: absolute; top: -3px; right: -2px;
+}
+.ca-header .ca-title-text { font-size: 14px; letter-spacing: -.3px; }
+.ca-subtitle { grid-column: 1/-1; font-size: 12.5px; color: var(--quiet); font-weight: 500; }
+.ca-header-controls .ca-btn {
+  border: 0; background: none; width: 26px; height: 26px; color: var(--quiet);
+}
+.ca-header-controls .ca-btn:hover, .ca-header-controls .ca-btn-active,
+.ca-header-controls.ca-expanded .ca-window-more { background: var(--ca-bg-hover); color: var(--ink); }
+.ca-window-extra {
+  display: none; position: absolute; top: 32px; right: 0;
+  background: rgb(var(--ca-bg-rgb)); padding: 5px; gap: 5px;
+  border: 1px solid var(--ca-border); border-radius: 10px; box-shadow: 0 6px 20px #0003;
+}
+.ca-expanded .ca-window-extra { display: flex; }
+.ca-minimized .ca-window-extra { display: flex; position: static; border: 0; padding: 0; box-shadow: none; }
+.ca-minimized .ca-window-extra > :not(.ca-minimize-btn),
+.ca-minimized .ca-window-more, .ca-minimized .ca-subtitle { display: none; }
+.chess-assistant .ca-workspace-bar {
+  padding: 6px 12px; background: none; border: 0; gap: 2px;
+}
+.chess-assistant .ca-workspace-bar .ca-ws-tab {
+  font-size: 12px; height: 30px; border: 0; border-radius: 7px;
+  font-weight: 550; color: var(--quiet); background: transparent;
+}
+.chess-assistant .ca-workspace-bar .ca-ws-tab:is(.ca-active,:hover) {
+  background: var(--ca-bg-hover); color: var(--ink);
+}
+.chess-assistant .ca-ws-tab .ca-ws-badge {
+  font: 500 10px var(--ca-font-sans); color: var(--quiet); padding: 0; border: 0; background: none;
+}
+.chess-assistant .ca-toolbar, .chess-assistant .ca-footer {
+  background: transparent; border: 0; padding: 5px 14px;
+}
+.chess-assistant .ca-body { padding: 10px 12px 12px; }
+.chess-assistant .ca-board-container { border-radius: 8px; box-shadow: none; }
+.chess-assistant .ca-eval-bar { border-radius: 7px; }
+.ca-main-scroll, .ca-lib-list, .ca-quick-draft { scrollbar-width: thin; scrollbar-color: var(--ca-border-bright) transparent; }
+.chess-assistant :is(.ca-tools-button,.ca-lines-button,.ca-review-link,.ca-review-primary,
+ .ca-assist-pill,.ca-gameover-banner-actions button,.ca-history-panel button,.ca-coach-card button,
+ .ca-analysis-panel .ca-mini-action) {
+  background: var(--chip);
+  color: var(--quiet);
+  border: 1px solid var(--ca-border-subtle);
+  border-radius: 7px;
+  font: 550 12px/1.3 var(--ca-font-sans);
+  padding: 5px 9px;
+  min-height: 27px;
+  height: auto;
+  box-shadow: none;
+}
+.chess-assistant :is(.ca-history-panel,.ca-coach-card,.ca-analysis-panel,.ca-gameover-banner-actions,.ca-toolbar)
+  button:is(:hover,.ca-active,[aria-expanded="true"]), .chess-assistant .ca-lines-button:hover {
+  background-color: var(--ca-bg-hover); color: var(--ink);
+}
+.chess-assistant .ca-history-panel .ca-lib-del-btn:hover { color: var(--ca-accent-red); }
+.chess-assistant :is(.ca-review-primary,.ca-gameover-banner-actions button:first-child) {
+  color: var(--ink); background: var(--ca-bg-hover); font-size: 13px; font-weight: 600;
+}
+.chess-assistant .ca-match-accuracy > .ca-review-primary {
+  background: rgb(var(--ca-bg-sec-rgb)); color: var(--glint); min-height: 38px;
+}
+.chess-assistant .ca-color-switch, .chess-assistant .ca-mymoves-btn {
+  background: transparent; border-color: transparent; box-shadow: none;
+}
+.chess-assistant .ca-color-seg.ca-active, .chess-assistant .ca-mymoves-btn.ca-toggle-on {
+  color: var(--ink); background: var(--ca-bg-elevated); border-color: transparent;
+}
+.chess-assistant .ca-mymoves-dot, .chess-assistant .ca-status-dot.ca-active {
+  background: var(--glint); box-shadow: none; animation: none;
+}
+.chess-assistant :is(.ca-best-move-card,.ca-coach-card,.ca-analysis-panel,.ca-match-accuracy,
+  .ca-analysis-insights,.ca-gameover-banner,.ca-review-strip) {
+  background: none; border: none; padding: 5px 1px; box-shadow: none;
+}
+.chess-assistant .ca-best-move-value { font: 650 17px/1.25 var(--ca-font-sans); }
+.chess-assistant .ca-lines-button { width: auto; margin: 0 0 5px; }
+.chess-assistant .ca-pv-line { font-size: 12px; border: none; background: transparent; padding-left: 0; }
+.chess-assistant .ca-coach-card { border-radius: 0; border-top: 1px solid var(--ca-border); padding-top: 12px; }
+.chess-assistant .ca-coach-summary { color: var(--ink); font-size: 13px; line-height: 1.5; }
+.chess-assistant .ca-coach-title, .chess-assistant .ca-lib-item-title { font-size: 13px; }
+.chess-assistant :is(.ca-src-pill,.ca-coach-badge,.ca-lib-res-badge) {
+  font: 500 11px/1.4 var(--ca-font-sans); color: var(--quiet); background: transparent;
+  padding: 0; border: 0; text-transform: none;
+}
+.chess-assistant .ca-status-bar-shell {
+  padding: 8px 16px 10px; background: none; border: 0; color: var(--quiet); font-size: 11px;
+}
+.ca-quick-import {
+  display: grid; grid-template-columns: minmax(0, 1fr) 30px; align-items: center;
+  flex-shrink: 0; gap: 5px; padding: 10px 14px 12px; border-top: 1px solid var(--ca-border-subtle);
+}
+.ca-quick-draft {
+  resize: none; border: 0; background: transparent; outline: none; color: var(--ink);
+  font: 500 13px/20px var(--ca-font-sans); padding: 4px 1px;
+}
+.ca-quick-draft::placeholder { color: var(--ca-text-muted); }
+.ca-quick-submit {
+  background: transparent; font: 500 19px/1 var(--ca-font-sans); cursor: pointer;
+  border: 0; border-radius: 8px; color: var(--quiet); height: 30px;
+}
+.ca-quick-submit:hover, .ca-quick-import:focus-within .ca-quick-submit { color: var(--ink); background: var(--ca-bg-hover); }
+.ca-quick-error { grid-column: 1/-1; color: var(--ca-accent-red); }
+.ca-quick-error:empty, .chess-assistant:is(.ca-minimized,.ca-workspace-history,.ca-drawer-open) .ca-quick-import,
+.chess-assistant:has(.ca-analysis-panel:not(.ca-hidden) :is(.ca-review-strip,.ca-match-accuracy,.ca-analysis-io)) .ca-quick-import,
+.chess-assistant:has(.ca-puzzle-panel:not(.ca-hidden)) .ca-quick-import { display: none; }
+
+/* A finished game has one result and one set of next actions. */
+.chess-assistant:not(.ca-workspace-history,.ca-workspace-analysis) .ca-footer:has(> .ca-gameover-banner:not(.ca-hidden)) > :not(.ca-gameover-banner),
+.ca-workspace-analysis:has([data-review-view="empty"]) .ca-footer > :not(.ca-analysis-panel),
+.ca-analysis-panel[data-review-view="empty"] > :not(.ca-empty-review),
+.chess-assistant:has(:is(.ca-gameover-banner:not(.ca-hidden),[data-review-view="empty"])) :is(.ca-toolbar,.ca-status:not(:has(.ca-error))),
+.ca-workspace-history .ca-status:not(:has(.ca-error)) { display: none !important; }
+.ca-main-scroll:has(:is(.ca-gameover-banner:not(.ca-hidden),[data-review-view="empty"])) .ca-main-grid {
+  flex: 1 0 auto; justify-content: space-between;
+}
+.chess-assistant .ca-gameover-banner, .ca-empty-review {
+  display: flex; flex-direction: column; gap: 8px; align-items: flex-start;
+  padding: 15px 0 24px; margin: 0;
+}
+.chess-assistant .ca-gameover-banner-text,.ca-empty-review strong,.chess-assistant .ca-lib-title {
+  font: 650 16px/1.3 var(--ca-font-sans); letter-spacing: -.35px;
+}
+.ca-finish-note { color: var(--quiet); font-size: 13px; line-height: 1.5; }
+.chess-assistant .ca-gameover-banner-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 5px; }
+.chess-assistant .ca-history-panel { gap: 13px; padding: 6px 1px; }
+.chess-assistant .ca-lib-search {
+  border: 0; background: var(--ca-bg-elevated); border-radius: 8px;
+  font: 500 13px var(--ca-font-sans); padding: 10px 12px;
+}
+.chess-assistant .ca-lib-search:focus { outline: 1px solid var(--glint); }
+.ca-lib-search::placeholder { color: var(--ca-text-muted); }
+.chess-assistant .ca-lib-controls { gap: 10px; }
+.chess-assistant .ca-lib-list { max-height: none; overflow: visible; gap: 0; }
+.chess-assistant .ca-lib-item {
+  display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center;
+  padding: 14px 0; border: 0; border-top: 1px solid var(--ca-border); border-radius: 0;
+  background: transparent; gap: 6px;
+}
+.ca-lib-item-top,.ca-lib-item-meta { grid-column: 1/-1; }
+.chess-assistant .ca-lib-item-meta { font-size: 12px; color: var(--quiet); }
+.chess-assistant .ca-lib-item-actions { flex-direction: row-reverse; }
+.chess-assistant .ca-lib-item-actions .ca-lib-del-btn { background: none; border: 0; color: var(--ca-text-muted); }
+.chess-assistant .ca-lib-res-badge { font-weight: 650; color: var(--glint); }
+.chess-assistant[data-width-band="narrow"] .ca-lib-item > * { grid-column: 1/-1; }
+.chess-assistant[data-width-band="narrow"] .ca-lib-item-actions { justify-content: flex-end; }
+.chess-assistant .ca-color-switch .ca-color-seg.ca-active { box-shadow: none; }
+.chess-assistant.ca-workspace-history .ca-main-grid { justify-content: flex-start; }
+.chess-assistant.ca-workspace-history .ca-lib-item-actions { flex-wrap: nowrap; }
+.chess-assistant.ca-workspace-history .ca-lib-source-row { overflow-wrap: anywhere; }
+.chess-assistant .ca-review-grid .ca-accuracy-side { min-width: 0; padding-inline: 0; }
+.chess-assistant[data-width-band="narrow"] .ca-review-scores .ca-accuracy-side strong { font-size: 13px; }
+.chess-assistant[data-width-band="narrow"] .ca-review-grid { grid-template-columns: minmax(0, 1.6fr) 1fr 1fr; }
+.chess-assistant[data-width-band="narrow"] .ca-review-name { font-size: 11px; gap: 4px; }
