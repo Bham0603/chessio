@@ -992,23 +992,9 @@ async function runTests() {
       assert.strictEqual(sr.getElementById('ca-eval-label').textContent, '+1.0');
     }
 
-    // 1. Open Analysis Workspace, enable Suggestion Mode, import 4-ply PGN
-    sr.getElementById('ca-practice-launch').click();
-    assert.strictEqual(sr.getElementById('ca-local-play').textContent, 'Stop Auto Play');
-    await sleep(1450);
-    assert.match(sr.getElementById('ca-an-pos-label').textContent, /^Var: /);
-    sr.getElementById('ca-ws-live-btn').click();
     sr.getElementById('ca-ws-analysis-btn').click();
-    assert.ok(!sr.getElementById('ca-local-play'));
+    // Manual practice opens without starting a move sequence.
     sr.getElementById('ca-new-practice').click();
-    sr.getElementById('ca-local-play').click();
-    await sleep(1500);
-    const practiceLine = () => sr.getElementById('ca-an-pos-label').textContent;
-    assert.match(practiceLine(), /^Var: /);
-    sr.getElementById('ca-local-play').click();
-    const stoppedLine = practiceLine();
-    await sleep(1300);
-    assert.strictEqual(practiceLine(), stoppedLine);
     sr.getElementById('ca-an-io-btn').click();
     sr.getElementById('ca-analysis-io-input').value = SAMPLE_PGN;
     sr.getElementById('ca-an-load-pgn').click();

@@ -3264,29 +3264,6 @@ button.ca-review-count {
   cursor: pointer;
 }
 .ca-tools-button, .ca-lines-button, .ca-review-link { font-size: 12px; }
-.chess-assistant .ca-toolbar .ca-practice-launch {
-  color: var(--glint);
-  background: color-mix(in srgb, var(--glint) 12%, transparent);
-  white-space: nowrap;
-}
-.chess-assistant .ca-toolbar .ca-practice-launch:hover {
-  background: color-mix(in srgb, var(--glint) 22%, transparent);
-}
-.chess-assistant:not([data-width-band="wide"]) .ca-toolbar:not(.ca-tools-open) {
-  padding-inline: 8px;
-  gap: 3px;
-}
-.chess-assistant:not([data-width-band="wide"]) .ca-toolbar .ca-tools-button {
-  padding-inline: 5px;
-  font-size: 11px;
-}
-.chess-assistant:not([data-width-band="wide"]) .ca-toolbar .ca-color-seg {
-  min-width: 18px;
-  padding-inline: 3px;
-}
-.chess-assistant:not([data-width-band="wide"]) .ca-toolbar .ca-mymoves-btn {
-  padding-inline: 4px;
-}
 .ca-tools-button:hover, .ca-lines-button:hover, .ca-review-link:hover,
 button.ca-review-count:hover { background: var(--ca-bg-hover); }
 .ca-toolbar:not(.ca-tools-open) > .ca-toolbar-group:first-of-type,
