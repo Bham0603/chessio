@@ -1190,10 +1190,10 @@ async function testShadowDomIntegration() {
     assert.ok(!sr2.getElementById('ca-human-guard').classList.contains('ca-active'));
     assert.strictEqual(sr2.getElementById('ca-human-elo-input').value, '2000', 'Reloaded tab must restore humanElo=2000');
     assert.strictEqual(sr2.getElementById('ca-human-rating-slider').value, '2000');
-    assert.ok(sr2.getElementById('ca-engine-style-block').classList.contains('ca-hidden'));
+    assert.ok(!sr2.getElementById('ca-engine-style-block').classList.contains('ca-hidden'));
     assert.ok(sr2.querySelector('[data-setting-engine-style="tactical"]').classList.contains('ca-active'));
     assert.ok(sr2.querySelector('[data-setting-human-style="defensive"]').classList.contains('ca-active'));
-    assert.ok(sr2.querySelector('[data-setting-engine-mode="human"]').classList.contains('ca-active'));
+    assert.ok(sr2.querySelector('[data-setting-engine-mode="engine"]').classList.contains('ca-active'));
   } finally {
     tab2.cleanup();
   }
