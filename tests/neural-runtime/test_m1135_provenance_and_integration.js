@@ -274,6 +274,7 @@ function createDomEnvironment(initialUrl = 'https://lichess.org/analysis') {
       }
     }
     click() { this.dispatchEvent({ type: 'click', target: this }); }
+    focus() { this.ownerDocument.activeElement = this; }
     closest(selector) {
       let cur = this;
       while (cur) {
@@ -953,6 +954,16 @@ async function runTests() {
     assert.ok(tab.ctx.__chessAssistantUI);
     const sr = tab.ctx.__chessAssistantUI.shadowRoot;
     const ui = tab.ctx.__chessAssistantUI;
+    const more = sr.querySelector('.ca-window-more');
+    more.click();
+    assert.ok(sr.querySelector('.ca-header-controls').classList.contains('ca-expanded'));
+    more.click();
+    assert.ok(!sr.querySelector('.ca-header-controls').classList.contains('ca-expanded'));
+    const draft = sr.getElementById('ca-quick-draft');
+    draft.value = 'bad input';
+    sr.getElementById('ca-quick-submit').click();
+    assert.ok(sr.querySelector('.ca-quick-error').textContent);
+    assert.strictEqual(draft.value, 'bad input');
     ui.updateEval({ type: 'cp', value: 100 });
     for (const bottom of ['black', 'white']) {
       ui.updateBoard(START_FEN, bottom);
@@ -1062,6 +1073,12 @@ async function runTests() {
     assert.ok(sr.querySelector('.ca-review-strip'));
     sr.getElementById('ca-review-back').click();
     assert.ok(sr.getElementById('ca-match-accuracy'));
+    sr.getElementById('ca-ws-live-btn').click();
+    draft.value = '1. f3 e5 2. g4 Qh4# 0-1';
+    sr.getElementById('ca-quick-submit').click();
+    await sleep(80);
+    assert.strictEqual(draft.value, '');
+    assert.match(sr.getElementById('ca-match-accuracy').textContent, /\/4 plies/);
     console.log('  [PASS] D & E & Full UI E2E (Dual Graph, Neural Scan, Suggestion, Coach & Game Library Coexistence)');
   } finally {
     if (tab) tab.cleanup();
