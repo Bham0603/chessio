@@ -1571,7 +1571,6 @@
   }
 
   function analyzeCurrentPosition(forceRun = false, opts = {}) {
-    if (localPlay && opts.localSession !== localPlay) endLocalPlay();
     const fen = getActiveAnalysisFEN();
     if (!fen || !window.__chessAssistantUI) return;
 
@@ -1792,7 +1791,6 @@
   }
 
   function stopCurrentAnalysis() {
-    endLocalPlay();
     clearTimeout(analysisWatchdog);
     analysisDeepPending = false;
     gameScanActive = false;
@@ -2772,13 +2770,9 @@
       toolsButton.textContent = open ? 'Game tools  ▴' : 'Game tools  ▾';
     });
     toolbar.appendChild(toolsButton);
-    const autoPlay = reviewElement(toolbar, 'button', 'ca-tools-button ca-practice-launch', 'Auto Play');
-    autoPlay.id = 'ca-practice-launch';
-    autoPlay.title = 'Play both sides on a local copy of this position in Chessio';
     toolbar.appendChild(toolbarLeft);
     toolbar.appendChild(toolbarRight);
     toolbar.appendChild(assistBar);
-
     // ── Body (Mini-Board + Eval Bar) ──────────────────────────────────────
     const body = document.createElement('div');
     body.className = 'ca-body';
@@ -4056,7 +4050,6 @@
 
     const topMeta = formatScoreMeta(enrichedRes.whiteScore);
     const bestSan = enrichedRes.bestMoveSan || formatMoveLabel(currentFen, enrichedRes.bestMove || validLines[0].pv[0]);
-    queueLocalMove(currentFen, bestLegal ? enrichedRes.bestMove : validLines[0].pv[0], 'neural');
     const depthLabel = enrichedRes.depthLabel || 'D1+Q2';
 
     setBestMoveSummary(ui.shadowRoot, {
@@ -5175,77 +5168,6 @@
     analyzeCurrentPosition(gameCursor !== -1 || !!variationExplorer);
   }
 
-  // Auto Play advances only an in-memory variation on an imported local board.
-  // No site events, board clicks or external game mutations.
-  let localPlay = null;
-  function endLocalPlay() {
-    if (!localPlay) return;
-    clearTimeout(localPlay.timer);
-    localPlay = null;
-    const btn = window.__chessAssistantUI?.shadowRoot.getElementById('ca-local-play');
-    if (btn) {
-      btn.textContent = 'Auto Play';
-      if (btn.previousElementSibling) btn.previousElementSibling.textContent = 'Local practice · both sides';
-      btn.setAttribute('aria-pressed', 'false');
-      btn.classList.remove('ca-active');
-    }
-  }
-
-  function canPlayLocally() {
-    const s = getSettings();
-    return (gameSource === 'fen' || gameSource === 'pgn') && s.advancedAnalysis &&
-      !historyViewActive && !s.puzzleMode && !s.minimized && !document.hidden &&
-      !gameScanActive && !analysisIoOpen && reviewView === 'board';
-  }
-
-  function startLocalPlay() {
-    if (localPlay) return endLocalPlay();
-    if (!canPlayLocally()) return;
-    const fen = getActiveAnalysisFEN();
-    if (!fen || analysisApi().resolveTerminalScore(fen)) return;
-    const explorer = ensureVariationExplorer();
-    if (!explorer || explorer.currentFen() !== fen) return;
-    localPlay = { explorer, fen, mode: normalizeEngineMode(getSettings().engineMode),
-      count: 0, seen: new Map([[analysisApi().positionCoreKey(fen), 1]]) };
-    requestLocalMove();
-  }
-
-  function requestLocalMove() {
-    const session = localPlay;
-    session.pending = true;
-    session.timer = setTimeout(() => {
-      if (localPlay === session) endLocalPlay();
-    }, 30000);
-    analyzeCurrentPosition(true, { localSession: session });
-  }
-
-  function queueLocalMove(fen, move, mode) {
-    const session = localPlay;
-    if (!session?.pending || session.fen !== fen || session.mode !== mode) return;
-    session.pending = false;
-    clearTimeout(session.timer);
-    session.timer = setTimeout(() => {
-      if (session !== localPlay) return;
-      if (!canPlayLocally() || session.explorer !== variationExplorer ||
-          normalizeEngineMode(getSettings().engineMode) !== mode || getActiveAnalysisFEN() !== fen ||
-          !isMoveLegalForFEN(fen, move)) return endLocalPlay();
-      const node = session.explorer.playMove(move);
-      if (!node) return endLocalPlay();
-      session.fen = session.explorer.currentFen();
-      const key = analysisApi().positionCoreKey(session.fen);
-      session.seen.set(key, (session.seen.get(key) || 0) + 1);
-      varSelectedSq = lastLines = lastRawLines = lastNeuralResult = lastNeuralFen = null;
-      selectedSuggestionIdx = 0;
-      currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
-      resetCoachTransientState();
-      if (++session.count >= 40 || session.seen.get(key) >= 3 ||
-          Number(session.fen.split(' ')[4]) >= 100 || analysisApi().resolveTerminalScore(session.fen)) {
-        endLocalPlay();
-        analyzeCurrentPosition(true);
-      } else requestLocalMove();
-    }, 1000);
-  }
-
   function playVariationMove(shadowRoot, uciOrSan) {
     const exp = ensureVariationExplorer();
     if (!exp) return false;
@@ -5468,7 +5390,6 @@
   }
 
   function startOrStopGameScan(shadowRoot, forAccuracy = false) {
-    endLocalPlay();
     if (gameScanActive) {
       const wasNeural = gameScanSource === 'chessio-neural';
       gameScanActive = false;
@@ -5527,7 +5448,6 @@
   }
 
   function loadImportedPGNOrFEN(shadowRoot, rawText, forcedKind = null, opts = {}) {
-    endLocalPlay();
     const chess = chessApi();
     if (!chess || !rawText || !rawText.trim()) {
       return { ok: false, error: 'Please paste a PGN or FEN string.' };
@@ -5560,7 +5480,7 @@
       gameMoves = [];
       gameCursor = 0;
       analysisIoOpen = false;
-      if (!opts.deferAnalysis) analyzeCurrentPosition(true);
+      analyzeCurrentPosition(true);
       return { ok: true, kind: 'fen' };
     }
 
@@ -6608,17 +6528,9 @@
     navRow.appendChild(navBtns);
     navRow.appendChild(posStatus);
     panel.appendChild(navRow);
-    const practice = reviewElement(panel, 'div', 'ca-accuracy-row ca-local-practice');
     if (gameSource === 'live') {
-      reviewElement(practice, 'span', '', 'Auto Play · local practice only');
+      const practice = reviewElement(panel, 'div', 'ca-accuracy-row');
       reviewElement(practice, 'button', 'ca-mini-action', 'New practice board').id = 'ca-new-practice';
-    } else {
-      reviewElement(practice, 'span', '', localPlay ? 'Local practice · ' + localPlay.count + '/40' : 'Local practice · both sides');
-      const play = reviewElement(practice, 'button', 'ca-mini-action' + (localPlay ? ' ca-active' : ''), localPlay ? 'Stop Auto Play' : 'Auto Play');
-      play.id = 'ca-local-play';
-      play.title = 'Play up to 40 half-moves on this local variation using the selected mode';
-      play.setAttribute('aria-pressed', String(!!localPlay));
-      play.disabled = !localPlay && (gameScanActive || analysisIoOpen || !!anApi.resolveTerminalScore(activeFen));
     }
 
     // 4. Compute Separate Source-Strict Summaries (Stockfish vs Chessio Neural)
@@ -7664,7 +7576,6 @@
    * Toggle the UI panel visibility.
    */
   function toggleUI(container) {
-    endLocalPlay();
     const host = document.getElementById('chess-assistant-host');
     if (host) {
       const isHidden = host.style.display === 'none';
@@ -9396,10 +9307,6 @@
   let activeShortcutManager = null;
 
   function setupUIEventListeners(shadowRoot, container) {
-    document.addEventListener('visibilitychange', () => { if (document.hidden) endLocalPlay(); });
-    container.addEventListener('click', e => {
-      if (localPlay && !['ca-local-play', 'ca-practice-launch'].includes(e.target.id)) endLocalPlay();
-    }, true);
     const host = document.getElementById('chess-assistant-host');
 
     const syncAndApply = (partial, toastMsg = null, immediate = false) => {
@@ -10127,7 +10034,6 @@
 
     // Milestone 7 + Corrective + Milestone 10: Advanced Analysis, History & Workspace Switcher
     function setHistoryWorkspace(open) {
-      endLocalPlay();
       historyViewActive = !!open;
       shadowRoot.getElementById('ca-main-scroll').scrollTop = 0;
       const curSettings = getSettings();
@@ -10137,7 +10043,6 @@
     }
 
     function setAdvancedAnalysis(nextVal, opts = {}) {
-      endLocalPlay();
       historyViewActive = false;
       const targetVal = !!nextVal;
       reviewView = typeof opts.jumpPly === 'number' || opts.openIo ? 'board' : 'summary';
@@ -10185,12 +10090,6 @@
       refreshAnalysisPanel(shadowRoot);
       refreshCoachPanel(shadowRoot);
       refreshBoardForCurrentContext(shadowRoot);
-      if (opts.startPractice) {
-        reviewView = 'board';
-        startLocalPlay();
-        if (!localPlay) analyzeCurrentPosition(true);
-        return;
-      }
       if (targetVal && opts.autoScan && gameMoves.length > 0 && !gameScanActive) {
         startOrStopGameScan(shadowRoot);
         return;
@@ -10205,22 +10104,6 @@
     };
 
     const wsLiveBtnEl = shadowRoot.getElementById('ca-ws-live-btn');
-    shadowRoot.getElementById('ca-practice-launch').addEventListener('click', () => {
-      if (getSettings().puzzleMode) {
-        soundApi.showToast(shadowRoot, 'Exit puzzles to start Auto Play', true);
-        return;
-      }
-      const fen = lastFEN || chessApi().START_FEN;
-      if (analysisApi().resolveTerminalScore(fen)) {
-        soundApi.showToast(shadowRoot, 'Game over. Open a new practice board in Analysis.', true);
-        return;
-      }
-      // Snapshot once. Only the detached variation explorer receives moves.
-      const result = loadImportedPGNOrFEN(shadowRoot, fen, 'fen', { deferAnalysis: true });
-      if (!result.ok) return soundApi.showToast(shadowRoot, result.error, true);
-      setAdvancedAnalysis(true, { startPractice: true });
-      shadowRoot.getElementById('ca-main-scroll').scrollTop = 0;
-    });
     if (wsLiveBtnEl) wsLiveBtnEl.addEventListener('click', () => setAdvancedAnalysis(false));
     const wsAnBtnEl = shadowRoot.getElementById('ca-ws-analysis-btn');
     if (wsAnBtnEl) wsAnBtnEl.addEventListener('click', () => setAdvancedAnalysis(true));
@@ -10336,7 +10219,6 @@
           loadImportedPGNOrFEN(shadowRoot, chessApi().START_FEN, 'fen');
           return;
         }
-        if (hitId('ca-local-play')) { startLocalPlay(); return; }
         if (hitId('ca-empty-history')) { setHistoryWorkspace(true); return; }
         if (hitId('ca-empty-import')) {
           analysisIoOpen = true;
@@ -11683,7 +11565,6 @@
     }
 
     lastAnalyzedFEN = currentFen || null;
-    queueLocalMove(currentFen, chosenMove, isHumanMode ? 'human' : 'engine');
     lastRawLines = rawLines;
     lastLines = displayLines || null;
 
