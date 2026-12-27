@@ -2320,9 +2320,17 @@
     if (drawer) {
       if (settings.minimized) drawer.classList.remove('ca-open');
       const drawerOpen = drawer.classList.contains('ca-open') && !settings.minimized;
+      const workspace = isHistoryWs ? 'history' : isAnalysisWs ? 'analysis' : 'engine';
+      if (drawer.dataset.workspace !== workspace) {
+        drawer.dataset.workspace = workspace;
+        if (drawerOpen) selectSettingsPane(shadowRoot, workspace);
+      }
       container.classList.toggle('ca-drawer-open', drawerOpen);
       const settingsBtnEl = shadowRoot.getElementById('ca-settings-btn');
-      if (settingsBtnEl) settingsBtnEl.classList.toggle('ca-btn-active', drawerOpen);
+      if (settingsBtnEl) {
+        settingsBtnEl.classList.toggle('ca-btn-active', drawerOpen);
+        settingsBtnEl.setAttribute('aria-expanded', String(drawerOpen));
+      }
     }
 
     const minBtn = shadowRoot.getElementById('ca-minimize-btn');
@@ -7558,19 +7566,39 @@
     }
   }
 
+  function selectSettingsPane(shadowRoot, target) {
+    shadowRoot.querySelectorAll('[data-drawer-tab]').forEach(tab => {
+      const selected = tab.dataset.drawerTab === target;
+      tab.classList.toggle('ca-active', selected);
+      tab.setAttribute('aria-pressed', String(selected));
+    });
+    shadowRoot.querySelectorAll('[data-drawer-pane]').forEach(pane => {
+      pane.classList.toggle('ca-active', pane.dataset.drawerPane === target);
+    });
+    const drawer = shadowRoot.getElementById('ca-settings-drawer');
+    drawer.scrollTop = 0;
+    shadowRoot.getElementById('ca-main-scroll').scrollTop = 0;
+  }
+
   function buildSettingsDrawer() {
     const drawer = document.createElement('div');
     drawer.className = 'ca-settings-drawer';
     drawer.id = 'ca-settings-drawer';
 
-    // Tab Switcher: Engine | Suggest | Analysis | Train | Panel
+    const top = reviewElement(drawer, 'div', 'ca-settings-top');
+    const heading = reviewElement(top, 'div', 'ca-settings-heading');
+    reviewElement(heading, 'strong', '', 'Settings');
+    reviewElement(heading, 'button', 'ca-settings-done', 'Done').id = 'ca-settings-done';
     const tabs = document.createElement('div');
     tabs.className = 'ca-drawer-tabs';
+    tabs.setAttribute('role', 'group');
+    tabs.setAttribute('aria-label', 'Settings categories');
     for (const t of [
       { id: 'engine', label: 'Engine' },
-      { id: 'assist', label: 'Suggest' },
       { id: 'analysis', label: 'Analysis' },
-      { id: 'train', label: 'Train' },
+      { id: 'history', label: 'History' },
+      { id: 'assist', label: 'Hints' },
+      { id: 'train', label: 'Training' },
       { id: 'panel', label: 'Panel' },
     ]) {
       const btn = document.createElement('button');
@@ -7580,7 +7608,7 @@
       btn.textContent = t.label;
       tabs.appendChild(btn);
     }
-    drawer.appendChild(tabs);
+    top.appendChild(tabs);
 
     // ── Pane 1: Engine Center ─────────────────────────────────────────────
     const enginePane = document.createElement('div');
@@ -7648,7 +7676,7 @@
     const modeRow = document.createElement('div');
     modeRow.className = 'ca-setting-row';
     const modeLbl = document.createElement('span');
-    modeLbl.textContent = 'Trigger';
+    modeLbl.textContent = 'Run analysis';
     const autoPills = document.createElement('div');
     autoPills.className = 'ca-pill-group';
     for (const m of [
@@ -7668,7 +7696,8 @@
     const mpvRow = document.createElement('div');
     mpvRow.className = 'ca-setting-row';
     const mpvLbl = document.createElement('span');
-    mpvLbl.textContent = 'Lines (MultiPV)';
+    mpvLbl.textContent = 'Move suggestions';
+    mpvLbl.title = 'Number of engine lines (MultiPV)';
     const mpvPills = document.createElement('div');
     mpvPills.className = 'ca-pill-group';
     for (const n of [1, 2, 3, 4, 5]) {
@@ -7686,7 +7715,7 @@
     hashRow.className = 'ca-setting-row';
     hashRow.id = 'ca-hash-setting-row';
     const hashLbl = document.createElement('span');
-    hashLbl.textContent = 'Hash Table';
+    hashLbl.textContent = 'Engine memory';
     const hashPills = document.createElement('div');
     hashPills.className = 'ca-pill-group';
     for (const mb of [16, 32, 64]) {
@@ -7727,7 +7756,7 @@
     const eloLbl = document.createElement('label');
     eloLbl.className = 'ca-setting-label';
     eloLbl.setAttribute('for', 'ca-human-elo-input');
-    eloLbl.textContent = 'Playing strength = Elo';
+    eloLbl.textContent = 'Playing strength';
     const eloNumWrap = document.createElement('div');
     eloNumWrap.className = 'ca-elo-num-wrap';
     const eloInput = document.createElement('input');
@@ -7780,7 +7809,7 @@
 
     const eloHelp = document.createElement('div');
     eloHelp.className = 'ca-human-elo-help';
-    eloHelp.textContent = '400–2400 models Lichess play (not FIDE Elo). Protection favors safer analyzed moves and can raise playing strength above the setting.';
+    eloHelp.textContent = 'Based on Lichess ratings. Blunder protection can make play stronger than the selected level.';
     eloBlock.appendChild(eloHelp);
     const guard = document.createElement('button');
     guard.type = 'button';
@@ -7796,7 +7825,7 @@
     const styleHead = document.createElement('div');
     styleHead.className = 'ca-human-subheader';
     const styleLbl = document.createElement('span');
-    styleLbl.textContent = 'Playing preference = Style';
+    styleLbl.textContent = 'Playing style';
     const styleScope = document.createElement('span');
     styleScope.className = 'ca-style-scope-note';
     styleScope.id = 'ca-style-scope-note';
@@ -8613,13 +8642,13 @@
     anSec.className = 'ca-setting-section';
     const anTitle = document.createElement('div');
     anTitle.className = 'ca-setting-title';
-    anTitle.textContent = 'Advanced Position & Game Analysis';
+    anTitle.textContent = 'Game review';
     anSec.appendChild(anTitle);
 
     const anModeRow = document.createElement('div');
     anModeRow.className = 'ca-setting-row';
     const anModeLbl = document.createElement('span');
-    anModeLbl.textContent = 'Analysis Workspace';
+    anModeLbl.textContent = 'Analysis workspace';
     const anModeBtn = document.createElement('button');
     anModeBtn.type = 'button';
     anModeBtn.className = 'ca-pill';
@@ -8632,7 +8661,7 @@
     const anDeepRow = document.createElement('div');
     anDeepRow.className = 'ca-setting-row';
     const anDeepLbl = document.createElement('span');
-    anDeepLbl.textContent = 'Deep Analysis Depth';
+    anDeepLbl.textContent = 'Search depth';
     const anDeepPills = document.createElement('div');
     anDeepPills.className = 'ca-pill-group';
     for (const dd of [20, 22, 24]) {
@@ -8650,7 +8679,7 @@
     const anGraphRow = document.createElement('div');
     anGraphRow.className = 'ca-setting-row';
     const anGraphLbl = document.createElement('span');
-    anGraphLbl.textContent = 'Evaluation Graph';
+    anGraphLbl.textContent = 'Evaluation graph';
     const anGraphBtn = document.createElement('button');
     anGraphBtn.type = 'button';
     anGraphBtn.className = 'ca-pill';
@@ -8663,7 +8692,7 @@
     const anInsRow = document.createElement('div');
     anInsRow.className = 'ca-setting-row';
     const anInsLbl = document.createElement('span');
-    anInsLbl.textContent = 'Opening / Endgame Insights';
+    anInsLbl.textContent = 'Opening and endgame tips';
     const anInsBtn = document.createElement('button');
     anInsBtn.type = 'button';
     anInsBtn.className = 'ca-pill';
@@ -8676,7 +8705,7 @@
     const autoSaveRow = document.createElement('div');
     autoSaveRow.className = 'ca-setting-row';
     const autoSaveLbl = document.createElement('span');
-    autoSaveLbl.textContent = 'Auto-Save Finished Games';
+    autoSaveLbl.textContent = 'Auto-save finished games';
     const autoSaveBtn = document.createElement('button');
     autoSaveBtn.type = 'button';
     autoSaveBtn.className = 'ca-pill';
@@ -8689,7 +8718,7 @@
     const anGraphSrcRow = document.createElement('div');
     anGraphSrcRow.className = 'ca-setting-row';
     const anGraphSrcLbl = document.createElement('span');
-    anGraphSrcLbl.textContent = 'Graph Source';
+    anGraphSrcLbl.textContent = 'Graph source';
     const anGraphSrcPills = document.createElement('div');
     anGraphSrcPills.className = 'ca-pill-group';
     for (const gs of [
@@ -8711,7 +8740,7 @@
 
     const anNote = document.createElement('div');
     anNote.className = 'ca-setting-note';
-    anNote.textContent = 'Explore variations, Eval Graph, and PGN/FEN offline. Stockfish & Neural caches remain isolated.';
+    anNote.textContent = 'Active follows your selected engine. Both compares Stockfish and Neural on one graph.';
     anSec.appendChild(anNote);
     analysisPane.appendChild(anSec);
 
@@ -8720,7 +8749,7 @@
     coachSec.className = 'ca-setting-section';
     const coachTitle = document.createElement('div');
     coachTitle.className = 'ca-setting-title';
-    coachTitle.textContent = 'AI Coach & Learning Settings';
+    coachTitle.textContent = 'Coaching';
     coachSec.appendChild(coachTitle);
 
     const coachEnRow = document.createElement('div');
@@ -8739,7 +8768,7 @@
     const coachLvRow = document.createElement('div');
     coachLvRow.className = 'ca-setting-row';
     const coachLvLbl = document.createElement('span');
-    coachLvLbl.textContent = 'Learning Level';
+    coachLvLbl.textContent = 'Learning level';
     const coachLvPills = document.createElement('div');
     coachLvPills.className = 'ca-pill-group';
     for (const lv of [
@@ -8761,7 +8790,7 @@
     const coachQaRow = document.createElement('div');
     coachQaRow.className = 'ca-setting-row';
     const coachQaLbl = document.createElement('span');
-    coachQaLbl.textContent = 'Coach Mode';
+    coachQaLbl.textContent = 'Coach Q&A';
     const coachQaBtn = document.createElement('button');
     coachQaBtn.type = 'button';
     coachQaBtn.className = 'ca-pill';
@@ -8774,7 +8803,7 @@
     const coachDetRow = document.createElement('div');
     coachDetRow.className = 'ca-setting-row';
     const coachDetLbl = document.createElement('span');
-    coachDetLbl.textContent = 'Explanation Detail';
+    coachDetLbl.textContent = 'Explanation detail';
     const coachDetPills = document.createElement('div');
     coachDetPills.className = 'ca-pill-group';
     for (const dt of [
@@ -8795,7 +8824,7 @@
     const llmRow = document.createElement('div');
     llmRow.className = 'ca-setting-row';
     const llmLbl = document.createElement('span');
-    llmLbl.textContent = 'External AI Phrasing';
+    llmLbl.textContent = 'External AI phrasing';
     const llmBtn = document.createElement('button');
     llmBtn.type = 'button';
     llmBtn.className = 'ca-pill';
@@ -8808,7 +8837,7 @@
     const conRow = document.createElement('div');
     conRow.className = 'ca-setting-row';
     const conLbl = document.createElement('span');
-    conLbl.textContent = 'External Share Consent';
+    conLbl.textContent = 'External sharing consent';
     const conBtn = document.createElement('button');
     conBtn.type = 'button';
     conBtn.className = 'ca-pill';
@@ -8820,13 +8849,29 @@
 
     const coachNote = document.createElement('div');
     coachNote.className = 'ca-setting-note';
-    coachNote.textContent = 'Explanations are grounded strictly in verified Stockfish or Chessio Neural evaluations offline. External phrasing stays off unless explicitly enabled with consent.';
+    coachNote.textContent = 'Coach uses local engine evaluations. External phrasing requires your consent.';
     coachSec.appendChild(coachNote);
     analysisPane.appendChild(coachSec);
 
     drawer.appendChild(enginePane);
     drawer.appendChild(assistPane);
     drawer.appendChild(analysisPane);
+    const historyPane = reviewElement(drawer, 'div', 'ca-drawer-pane');
+    historyPane.dataset.drawerPane = 'history';
+    const library = reviewElement(historyPane, 'div', 'ca-setting-section');
+    reviewElement(library, 'div', 'ca-setting-title', 'Saving and sorting');
+    const saveRow = reviewElement(library, 'div', 'ca-setting-row');
+    reviewElement(saveRow, 'span', '', 'Auto-save finished games');
+    const save = reviewElement(saveRow, 'button', 'ca-pill');
+    save.id = 'ca-history-autosave';
+    save.setAttribute('aria-label', 'Auto-save finished games');
+    const sortRow = reviewElement(library, 'div', 'ca-setting-row');
+    reviewElement(sortRow, 'span', '', 'Default order');
+    const order = reviewElement(sortRow, 'div', 'ca-pill-group');
+    for (const [key, label] of [['newest','Newest'], ['oldest','Oldest'], ['result','Result']]) {
+      reviewElement(order, 'button', 'ca-pill', label).dataset.historyOrder = key;
+    }
+    reviewElement(library, 'div', 'ca-setting-note', 'Games stay on this device. Turning off auto-save keeps your existing games.');
     drawer.appendChild(trainPane);
     drawer.appendChild(panelPane);
     return drawer;
@@ -8948,7 +8993,7 @@
     if (ecTitleEl) {
       ecTitleEl.textContent = curEngineMode === 'neural'
         ? 'Chessio Neural Engine'
-        : (curEngineMode === 'human' ? 'Human Simulation (Stockfish)' : 'Stockfish 18 Engine');
+        : (curEngineMode === 'human' ? 'Human mode · Stockfish' : 'Stockfish 18');
     }
     const humanSecEl = shadowRoot.getElementById('ca-human-settings');
     if (humanSecEl) humanSecEl.classList.toggle('ca-hidden', curEngineMode !== 'human');
@@ -9043,9 +9088,7 @@
     if (summaryEl) {
       const isSparseBoundary = eloProf && (eloProf.regionConfidence === 'sparse_boundary_low' || eloProf.regionConfidence === 'sparse_boundary_high');
       summaryEl.classList.toggle('ca-boundary-warn', Boolean(isSparseBoundary));
-      const notes = [
-        `Calibrated continuous Elo (${eloProf ? eloProf.calibrationSource : 'phase2-cont-elo-v1'}) · Style ${stProf.label}: ${stProf.summary || stProf.description || ''}`,
-      ];
+      const notes = [stProf.summary || stProf.description || ''];
       if (isSparseBoundary && eloProf.uncertaintyNote) {
         notes.push(eloProf.uncertaintyNote);
       }
@@ -9154,11 +9197,18 @@
       anInsBtn.classList.toggle('ca-active', settings.analysisShowInsights !== false);
       anInsBtn.textContent = settings.analysisShowInsights !== false ? 'Shown' : 'Hidden';
     }
-    const autoSaveBtn = shadowRoot.getElementById('ca-an-autosave-toggle');
-    if (autoSaveBtn) {
+    for (const id of ['ca-an-autosave-toggle', 'ca-history-autosave']) {
+      const autoSaveBtn = shadowRoot.getElementById(id);
+      if (!autoSaveBtn) continue;
       autoSaveBtn.classList.toggle('ca-active', settings.autoSaveCompletedGames !== false);
-      autoSaveBtn.textContent = settings.autoSaveCompletedGames !== false ? 'Enabled' : 'Off';
+      autoSaveBtn.textContent = settings.autoSaveCompletedGames !== false ? 'On' : 'Off';
+      autoSaveBtn.setAttribute('aria-pressed', String(settings.autoSaveCompletedGames !== false));
     }
+    shadowRoot.querySelectorAll('[data-history-order]').forEach(btn => {
+      const selected = btn.dataset.historyOrder === (settings.librarySortOrder || 'newest');
+      btn.classList.toggle('ca-active', selected);
+      btn.setAttribute('aria-pressed', String(selected));
+    });
 
     // Milestone 9: AI Coach & Privacy Drawer & Toolbar controls
     const coachToolbarBtn = shadowRoot.getElementById('ca-coach-toggle-btn');
@@ -9249,11 +9299,22 @@
     const settingsBtn = shadowRoot.getElementById('ca-settings-btn');
     const settingsDrawer = shadowRoot.getElementById('ca-settings-drawer');
     if (settingsBtn && settingsDrawer) {
+      settingsBtn.setAttribute('aria-controls', settingsDrawer.id);
       settingsBtn.addEventListener('click', () => {
         const isOpen = settingsDrawer.classList.toggle('ca-open');
+        settingsBtn.setAttribute('aria-expanded', String(isOpen));
+        if (isOpen) selectSettingsPane(shadowRoot, settingsDrawer.dataset.workspace || 'engine');
         settingsBtn.classList.toggle('ca-btn-active', isOpen);
         container.classList.toggle('ca-drawer-open', isOpen);
         clampHostToViewport(host, container);
+      });
+      const closeDrawer = () => {
+        if (settingsDrawer.classList.contains('ca-open')) settingsBtn.click();
+        settingsBtn.focus?.();
+      };
+      shadowRoot.getElementById('ca-settings-done').addEventListener('click', closeDrawer);
+      settingsDrawer.addEventListener('keydown', e => {
+        if (e.key === 'Escape' && !settingsDrawer.querySelector('.ca-recording')) closeDrawer();
       });
     }
 
@@ -9424,15 +9485,7 @@
 
     // Drawer tab switching
     shadowRoot.querySelectorAll('[data-drawer-tab]').forEach((tab) => {
-      tab.addEventListener('click', () => {
-        const target = tab.dataset.drawerTab;
-        shadowRoot.querySelectorAll('[data-drawer-tab]').forEach((t) => {
-          t.classList.toggle('ca-active', t.dataset.drawerTab === target);
-        });
-        shadowRoot.querySelectorAll('[data-drawer-pane]').forEach((p) => {
-          p.classList.toggle('ca-active', p.dataset.drawerPane === target);
-        });
-      });
+      tab.addEventListener('click', () => selectSettingsPane(shadowRoot, tab.dataset.drawerTab));
     });
 
     // Engine Center settings pills
@@ -10284,13 +10337,20 @@
       });
     }
 
-    const autoSaveToggleBtn = shadowRoot.getElementById('ca-an-autosave-toggle');
-    if (autoSaveToggleBtn) {
+    for (const id of ['ca-an-autosave-toggle', 'ca-history-autosave']) {
+      const autoSaveToggleBtn = shadowRoot.getElementById(id);
+      if (!autoSaveToggleBtn) continue;
       autoSaveToggleBtn.addEventListener('click', () => {
         const nextVal = !(getSettings().autoSaveCompletedGames !== false);
         syncAndApply({ autoSaveCompletedGames: nextVal }, nextVal ? 'Auto-save games on' : 'Auto-save games off', true);
       });
     }
+    shadowRoot.querySelectorAll('[data-history-order]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        syncAndApply({ librarySortOrder: btn.dataset.historyOrder }, null, true);
+        if (historyViewActive) refreshHistoryPanel(shadowRoot);
+      });
+    });
 
     const histPanelEl = shadowRoot.getElementById('ca-history-panel');
     if (histPanelEl) {
