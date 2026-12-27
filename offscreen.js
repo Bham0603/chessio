@@ -14,6 +14,7 @@ let engineModule = null;
 let isEngineReady = false;
 let isInitializing = false;
 let pvLines = {};
+let pvLinesByDepth = {};
 let pendingCommands = [];
 
 // Module mode: serial command queue
@@ -34,6 +35,51 @@ let searchQueue = [];    // FIFO across distinct tabs; newest request replaces o
 // Cached UCI option state to avoid redundant setoption calls
 let currentMultiPV = 3;
 let currentHashMB = 16;
+
+// Strict MV3 background service worker sender authentication
+const STOCKFISH_BACKGROUND_SCRIPT = 'background.js';
+const STOCKFISH_HANDLED_TYPES = new Set([
+  'PING_ENGINE',
+  'ANALYZE_FEN',
+  'STOP_ENGINE',
+  'TAB_CLOSED',
+  'RESTART_ENGINE',
+]);
+
+function isTrustedBackgroundSender(sender) {
+  if (
+    typeof chrome === 'undefined' ||
+    !chrome ||
+    !chrome.runtime ||
+    typeof chrome.runtime.id !== 'string' ||
+    chrome.runtime.id.length === 0 ||
+    typeof chrome.runtime.getURL !== 'function'
+  ) {
+    return false;
+  }
+
+  const expectedBackgroundUrl = chrome.runtime.getURL(STOCKFISH_BACKGROUND_SCRIPT);
+  if (
+    typeof expectedBackgroundUrl !== 'string' ||
+    !expectedBackgroundUrl.startsWith(`chrome-extension://${chrome.runtime.id}/`)
+  ) {
+    return false;
+  }
+
+  if (!sender || typeof sender !== 'object' || Array.isArray(sender)) {
+    return false;
+  }
+  if (sender.tab !== undefined || sender.frameId !== undefined) {
+    return false;
+  }
+  if (typeof sender.id !== 'string' || sender.id !== chrome.runtime.id) {
+    return false;
+  }
+  if (typeof sender.url !== 'string' || sender.url !== expectedBackgroundUrl) {
+    return false;
+  }
+  return true;
+}
 
 // -----------------------------------------------------------------------------
 // Initialize / Restart — Try Worker, fall back to Module
@@ -114,6 +160,7 @@ function restartEngine(tabId = null) {
   activeSearch = null;
   terminalInfoScore = null;
   pvLines = {};
+  pvLinesByDepth = {};
   pendingCommands = [];
   moduleCommandQueue = [];
   moduleCommandRunning = false;
@@ -311,6 +358,10 @@ function handleEngineOutput(line) {
     if (parsed && parsed.pv && parsed.pv.length) {
       const mpv = parsed.multipv || 1;
       pvLines[mpv] = parsed;
+      if (activeSearch.completeFirst && parsed.depth > 0) {
+        if (!pvLinesByDepth[parsed.depth]) pvLinesByDepth[parsed.depth] = {};
+        pvLinesByDepth[parsed.depth][mpv] = parsed;
+      }
       if (mpv === 1) {
         const normScore = normalizeScoreToWhite(parsed.score, activeSearch.fen);
         safeSendMessage({
@@ -341,6 +392,7 @@ function handleEngineOutput(line) {
       // Discard aborted/cancelled bestmove and start next queued search if any
       activeSearch = null;
       pvLines = {};
+      pvLinesByDepth = {};
       if (searchQueue.length > 0) {
         const next = searchQueue.shift();
         startSearch(next);
@@ -351,6 +403,86 @@ function handleEngineOutput(line) {
     const finished = activeSearch;
     activeSearch = null;
     const maxLines = finished.multiPV || 3;
+
+    if (finished.completeFirst) {
+      const expectedMin = finished.expectedMultiPV != null
+        ? Math.min(maxLines, Math.max(1, finished.expectedMultiPV))
+        : maxLines;
+      const mergedByDepth = mergeDepthMaps(finished.prevByDepth, pvLinesByDepth);
+      const sel = selectCompleteIteration(mergedByDepth, expectedMin, maxLines, finished.fen);
+
+      const sameTabQueued = searchQueue.some((item) => item.tabId === finished.tabId);
+      if (
+        !sel.isComplete &&
+        !finished._rescueTried &&
+        !sameTabQueued &&
+        bestMove &&
+        bestMove !== '(none)' &&
+        expectedMin > 1 &&
+        finished.rescueDepth > 0
+      ) {
+        // Bounded adaptive rescue (at most once per request, never indefinite wait)
+        const rescueReq = {
+          ...finished,
+          depth: Math.min(finished.depth || 14, finished.rescueDepth || 12),
+          movetimeMs: finished.rescueMovetimeMs || 900,
+          _rescueTried: true,
+          prevByDepth: mergedByDepth,
+        };
+        pvLines = {};
+        pvLinesByDepth = {};
+        startSearch(rescueReq);
+        return;
+      }
+
+      const result = {
+        bestMove: sel.lines[0] && sel.lines[0].pv ? sel.lines[0].pv[0] : bestMove,
+        fen: finished.fen,
+        requestId: finished.requestId,
+        multiPV: maxLines,
+        completeFirst: true,
+        isCompleteMultiPV: sel.isComplete,
+        expectedMultiPV: expectedMin,
+        selectedIterationDepth: sel.selectedDepth,
+        droppedPartialDepth: sel.droppedPartialDepth,
+        rescueUsed: Boolean(finished._rescueTried),
+        lines: sel.lines,
+      };
+
+      if ((!bestMove || bestMove === '(none)') && result.lines.length === 0 && savedTerminal) {
+        result.lines.push({
+          rank: 1,
+          score: savedTerminal,
+          pv: [],
+          depth: 0,
+        });
+      } else if (bestMove && bestMove !== '(none)' && result.lines.length === 0) {
+        result.lines.push({
+          rank: 1,
+          score: { type: 'cp', value: 0 },
+          pv: [bestMove],
+          depth: 0,
+        });
+      } else if (bestMove && bestMove !== '(none)' && result.lines.length > 0 && !sel.isComplete) {
+        // Only reorder within single iteration when partial; never mix foreign depth into a complete iteration
+        const idx = result.lines.findIndex((l) => l.pv && l.pv[0] === bestMove);
+        if (idx > 0) {
+          const [chosen] = result.lines.splice(idx, 1);
+          result.lines.unshift(chosen);
+          result.lines.forEach((l, i) => { l.rank = i + 1; });
+        }
+      }
+
+      safeSendMessage({ type: 'ENGINE_RESULT', tabId: finished.tabId, data: result });
+      pvLines = {};
+      pvLinesByDepth = {};
+
+      if (searchQueue.length > 0) {
+        const next = searchQueue.shift();
+        startSearch(next);
+      }
+      return;
+    }
 
     const result = {
       bestMove,
@@ -399,6 +531,7 @@ function handleEngineOutput(line) {
 
     safeSendMessage({ type: 'ENGINE_RESULT', tabId: finished.tabId, data: result });
     pvLines = {};
+    pvLinesByDepth = {};
 
     // Start next queued tab search if waiting
     if (searchQueue.length > 0) {
@@ -407,6 +540,82 @@ function handleEngineOutput(line) {
     }
     return;
   }
+}
+
+// -----------------------------------------------------------------------------
+// Complete-Iteration Selector (Human Mode Phase 2.1 Timeout Resilience)
+// -----------------------------------------------------------------------------
+
+function mergeDepthMaps(prevMap, nextMap) {
+  const out = {};
+  for (const src of [prevMap, nextMap]) {
+    if (!src || typeof src !== 'object') continue;
+    for (const dKey of Object.keys(src)) {
+      const d = Number(dKey);
+      if (!Number.isFinite(d) || d <= 0) continue;
+      if (!out[d]) out[d] = {};
+      const slotMap = src[dKey];
+      for (const mpvKey of Object.keys(slotMap)) {
+        out[d][mpvKey] = slotMap[mpvKey];
+      }
+    }
+  }
+  return out;
+}
+
+function buildIterationLines(slotMap, maxLines, fen) {
+  const out = [];
+  const seenUci = new Set();
+  const keys = Object.keys(slotMap || {}).map(Number).filter(Number.isFinite).sort((a, b) => a - b);
+  for (const k of keys) {
+    const entry = slotMap[k];
+    const uci = entry && Array.isArray(entry.pv) && entry.pv[0] ? String(entry.pv[0]).trim().toLowerCase() : null;
+    if (!uci || seenUci.has(uci)) continue;
+    seenUci.add(uci);
+    out.push({
+      rank: out.length + 1,
+      score: normalizeScoreToWhite(entry.score, fen),
+      pv: entry.pv,
+      depth: entry.depth,
+    });
+    if (out.length >= maxLines) break;
+  }
+  return out;
+}
+
+function selectCompleteIteration(byDepth, expectedMin, maxLines, fen) {
+  const depthsDesc = Object.keys(byDepth || {}).map(Number).filter((d) => Number.isFinite(d) && d > 0).sort((a, b) => b - a);
+  const maxSeenDepth = depthsDesc.length ? depthsDesc[0] : 0;
+
+  for (const d of depthsDesc) {
+    const lines = buildIterationLines(byDepth[d], maxLines, fen);
+    if (lines.length >= expectedMin) {
+      return {
+        isComplete: true,
+        selectedDepth: d,
+        droppedPartialDepth: d < maxSeenDepth ? maxSeenDepth : null,
+        lines,
+      };
+    }
+  }
+
+  // Fallback if no single depth completed expectedMin: pick deepest iteration with max distinct lines (never mixing depths)
+  let bestDepth = 0;
+  let bestLines = [];
+  for (const d of depthsDesc) {
+    const lines = buildIterationLines(byDepth[d], maxLines, fen);
+    if (lines.length > bestLines.length) {
+      bestDepth = d;
+      bestLines = lines;
+    }
+  }
+
+  return {
+    isComplete: bestLines.length >= expectedMin && expectedMin > 0 && bestLines.length > 0,
+    selectedDepth: bestDepth,
+    droppedPartialDepth: bestDepth > 0 && bestDepth < maxSeenDepth ? maxSeenDepth : null,
+    lines: bestLines,
+  };
 }
 
 // -----------------------------------------------------------------------------
@@ -509,6 +718,7 @@ function startSearch(req) {
   stopSentForCurrent = false;
   terminalInfoScore = null;
   pvLines = {};
+  pvLinesByDepth = {};
 
   const targetMPV = Math.max(1, Math.min(5, req.multiPV || 3));
   if (targetMPV !== currentMultiPV) {
@@ -525,7 +735,7 @@ function startSearch(req) {
   const strengthCmds = strengthCommands(req.elo);
   const goDepth = effectiveDepth(req.elo, req.depth);
   const goMovetime = req.movetimeMs
-    ? Math.max(1000, Math.min(20000, Math.round(req.movetimeMs)))
+    ? Math.max(250, Math.min(20000, Math.round(req.movetimeMs)))
     : searchTime(req.elo, goDepth);
   const goCmd = `go depth ${goDepth} movetime ${goMovetime}`;
 
@@ -538,7 +748,19 @@ function startSearch(req) {
 // Message Listener
 // -----------------------------------------------------------------------------
 
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+function handleStockfishRuntimeMessage(message, sender, sendResponse) {
+  if (
+    !message ||
+    typeof message !== 'object' ||
+    typeof message.type !== 'string' ||
+    !STOCKFISH_HANDLED_TYPES.has(message.type)
+  ) {
+    return false;
+  }
+  if (!isTrustedBackgroundSender(sender)) {
+    return false;
+  }
+
   if (message.type === 'PING_ENGINE') {
     if (!stockfishWorker && !engineModule && !isInitializing) initEngine();
     if (isEngineReady) {
@@ -556,6 +778,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       multiPV: message.multiPV || 3,
       hashMB: message.hashMB || 16,
       movetimeMs: typeof message.movetimeMs === 'number' ? message.movetimeMs : null,
+      completeFirst: Boolean(message.completeFirst),
+      expectedMultiPV: typeof message.expectedMultiPV === 'number' ? message.expectedMultiPV : null,
+      rescueDepth: typeof message.rescueDepth === 'number' ? message.rescueDepth : null,
+      rescueMovetimeMs: typeof message.rescueMovetimeMs === 'number' ? message.rescueMovetimeMs : null,
       tabId: message.tabId ?? null,
       requestId: message.requestId ?? null,
     };
@@ -613,7 +839,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   return false;
-});
+}
+
+chrome.runtime.onMessage.addListener(handleStockfishRuntimeMessage);
 
 // -----------------------------------------------------------------------------
 // Auto-initialize

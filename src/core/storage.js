@@ -15,7 +15,7 @@
 
   const STORAGE_KEY = 'chessio_settings';
   const FALLBACK_KEY = 'chessio_settings_fallback_v1';
-  const SCHEMA_VERSION = 1;
+  const SCHEMA_VERSION = 2;
 
   const VALID_LAYOUT_MODES = ['full', 'compact'];
   const VALID_DOCKS = ['top-left', 'top-right', 'bottom-left', 'bottom-right', 'free'];
@@ -27,8 +27,17 @@
   const VALID_SOUND_SCOPES = ['all', 'results', 'actions'];
   const VALID_PLAYER_COLORS = ['auto', 'white', 'black'];
   const VALID_BOARD_ORIENTATIONS = ['auto', 'white', 'black'];
-  const VALID_ENGINE_MODES = ['engine', 'human'];
-  const VALID_HUMAN_SKILLS = ['beginner', 'intermediate', 'advanced', 'expert', 'custom'];
+  const VALID_ENGINE_MODES = ['engine', 'human', 'neural'];
+  const VALID_NEURAL_MODEL_VERSIONS = ['v2c', 'v1'];
+  const MIN_HUMAN_ELO = 400;
+  const MAX_HUMAN_ELO = 2400;
+  const DEFAULT_HUMAN_ELO = 1200;
+  const LEGACY_SKILL_ELO_MAP = {
+    beginner: 600,
+    intermediate: 1000,
+    advanced: 1400,
+    expert: 1800,
+  };
   const VALID_HUMAN_STYLES = ['balanced', 'aggressive', 'defensive', 'positional', 'tactical', 'risky'];
   const VALID_BLIND_PRESETS = ['hide_all', 'hide_opponent', 'hide_own'];
   const VALID_PUZZLE_DIFFS = ['all', 'beginner', 'intermediate', 'advanced'];
@@ -45,6 +54,7 @@
   ];
   const VALID_LEARNING_LEVELS = ['beginner', 'intermediate', 'advanced'];
   const VALID_EXPLANATION_DETAILS = ['concise', 'detailed'];
+  const VALID_GRAPH_SOURCES = ['active', 'stockfish', 'neural', 'both'];
 
   const DEFAULT_SHORTCUTS = {
     togglePanel: 'Ctrl+Shift+A',
@@ -85,8 +95,8 @@
     hashMB: 16,
     autoAnalysis: true,
     engineMode: 'engine',
-    humanSkill: 'intermediate',
-    humanCustomRating: 1200,
+    neuralModelVersion: 'v2c',
+    humanElo: DEFAULT_HUMAN_ELO,
     humanStyle: 'balanced',
     suggestionMode: false,
     showExplanations: true,
@@ -109,12 +119,15 @@
     analysisDeepDepth: 22,
     analysisShowGraph: true,
     analysisShowInsights: true,
+    analysisGraphSource: 'active',
     aiCoachEnabled: true,
     learningLevel: 'intermediate',
     coachModeEnabled: false,
     explanationDetail: 'concise',
     llmProviderEnabled: false,
     externalAnalysisConsent: false,
+    autoSaveCompletedGames: true,
+    librarySortOrder: 'newest',
     puzzleStats: {
       solved: 0,
       failed: 0,
@@ -154,6 +167,52 @@
     };
   }
 
+  function parseFiniteNumber(val) {
+    if (typeof val === 'number' && !Number.isNaN(val) && Number.isFinite(val)) return val;
+    if (typeof val === 'string' && val.trim() !== '') {
+      const n = Number(val);
+      if (!Number.isNaN(n) && Number.isFinite(n)) return n;
+    }
+    return null;
+  }
+
+  /**
+   * Idempotently resolve canonical `humanElo` (400..2400, default 1200) from either
+   * already-migrated records or legacy v1/v2 `humanSkill` + `humanCustomRating` records.
+   */
+  function migrateHumanEloFromLegacy(raw) {
+    if (!raw || typeof raw !== 'object') return DEFAULT_HUMAN_ELO;
+
+    // Already migrated or explicitly written `humanElo` takes priority (idempotent!)
+    if (Object.prototype.hasOwnProperty.call(raw, 'humanElo') && raw.humanElo !== undefined && raw.humanElo !== null) {
+      const explicitNum = parseFiniteNumber(raw.humanElo);
+      if (explicitNum !== null) {
+        return Math.round(clamp(explicitNum, MIN_HUMAN_ELO, MAX_HUMAN_ELO, DEFAULT_HUMAN_ELO));
+      }
+      return DEFAULT_HUMAN_ELO;
+    }
+
+    const legacySkill = typeof raw.humanSkill === 'string' ? raw.humanSkill.toLowerCase().trim() : '';
+    const customNum = parseFiniteNumber(raw.humanCustomRating);
+
+    if (legacySkill === 'custom') {
+      if (customNum !== null) {
+        return Math.round(clamp(customNum, MIN_HUMAN_ELO, MAX_HUMAN_ELO, DEFAULT_HUMAN_ELO));
+      }
+      return DEFAULT_HUMAN_ELO;
+    }
+
+    if (legacySkill && Object.prototype.hasOwnProperty.call(LEGACY_SKILL_ELO_MAP, legacySkill)) {
+      return LEGACY_SKILL_ELO_MAP[legacySkill];
+    }
+
+    if (customNum !== null) {
+      return Math.round(clamp(customNum, MIN_HUMAN_ELO, MAX_HUMAN_ELO, DEFAULT_HUMAN_ELO));
+    }
+
+    return DEFAULT_HUMAN_ELO;
+  }
+
   /**
    * Migrate settings from older or unversioned schemas to SCHEMA_VERSION.
    */
@@ -165,6 +224,18 @@
     if (version < 1) {
       migrated.schemaVersion = 1;
     }
+    if (version < 2) {
+      migrated.neuralModelVersion = VALID_NEURAL_MODEL_VERSIONS.includes(migrated.neuralModelVersion)
+        ? migrated.neuralModelVersion
+        : DEFAULTS.neuralModelVersion;
+      migrated.schemaVersion = 2;
+    }
+
+    // M4.1 Phase 3 Continuous Elo field migration (idempotent, preserves schemaVersion = 2)
+    migrated.humanElo = migrateHumanEloFromLegacy(migrated);
+    delete migrated.humanSkill;
+    delete migrated.humanCustomRating;
+
     return migrated;
   }
 
@@ -231,10 +302,10 @@
     if (VALID_ENGINE_MODES.includes(migrated.engineMode)) {
       out.engineMode = migrated.engineMode;
     }
-    if (VALID_HUMAN_SKILLS.includes(migrated.humanSkill)) {
-      out.humanSkill = migrated.humanSkill;
+    if (VALID_NEURAL_MODEL_VERSIONS.includes(migrated.neuralModelVersion)) {
+      out.neuralModelVersion = migrated.neuralModelVersion;
     }
-    out.humanCustomRating = Math.round(clamp(migrated.humanCustomRating, 400, 2400, DEFAULTS.humanCustomRating));
+    out.humanElo = Math.round(clamp(migrated.humanElo, MIN_HUMAN_ELO, MAX_HUMAN_ELO, DEFAULTS.humanElo));
     if (VALID_HUMAN_STYLES.includes(migrated.humanStyle)) {
       out.humanStyle = migrated.humanStyle;
     }
@@ -266,12 +337,17 @@
     out.analysisDeepDepth = Math.round(clamp(migrated.analysisDeepDepth, 20, 24, DEFAULTS.analysisDeepDepth));
     out.analysisShowGraph = typeof migrated.analysisShowGraph === 'boolean' ? migrated.analysisShowGraph : DEFAULTS.analysisShowGraph;
     out.analysisShowInsights = typeof migrated.analysisShowInsights === 'boolean' ? migrated.analysisShowInsights : DEFAULTS.analysisShowInsights;
+    if (VALID_GRAPH_SOURCES.includes(migrated.analysisGraphSource)) {
+      out.analysisGraphSource = migrated.analysisGraphSource;
+    }
     out.aiCoachEnabled = typeof migrated.aiCoachEnabled === 'boolean' ? migrated.aiCoachEnabled : DEFAULTS.aiCoachEnabled;
     out.learningLevel = VALID_LEARNING_LEVELS.includes(migrated.learningLevel) ? migrated.learningLevel : DEFAULTS.learningLevel;
     out.coachModeEnabled = typeof migrated.coachModeEnabled === 'boolean' ? migrated.coachModeEnabled : DEFAULTS.coachModeEnabled;
     out.explanationDetail = VALID_EXPLANATION_DETAILS.includes(migrated.explanationDetail) ? migrated.explanationDetail : DEFAULTS.explanationDetail;
     out.llmProviderEnabled = typeof migrated.llmProviderEnabled === 'boolean' ? migrated.llmProviderEnabled : DEFAULTS.llmProviderEnabled;
     out.externalAnalysisConsent = typeof migrated.externalAnalysisConsent === 'boolean' ? migrated.externalAnalysisConsent : DEFAULTS.externalAnalysisConsent;
+    out.autoSaveCompletedGames = typeof migrated.autoSaveCompletedGames === 'boolean' ? migrated.autoSaveCompletedGames : DEFAULTS.autoSaveCompletedGames;
+    out.librarySortOrder = ['newest', 'oldest', 'result'].includes(migrated.librarySortOrder) ? migrated.librarySortOrder : DEFAULTS.librarySortOrder;
     if (migrated.puzzleStats && typeof migrated.puzzleStats === 'object') {
       const ps = migrated.puzzleStats;
       out.puzzleStats = {
@@ -404,6 +480,17 @@
     }
 
     currentSettings = validateSettings(raw);
+    if (
+      raw &&
+      typeof raw === 'object' &&
+      (
+        raw.humanElo !== currentSettings.humanElo ||
+        Object.prototype.hasOwnProperty.call(raw, 'humanSkill') ||
+        Object.prototype.hasOwnProperty.call(raw, 'humanCustomRating')
+      )
+    ) {
+      persistNow(currentSettings);
+    }
     return get();
   }
 
@@ -554,8 +641,13 @@
     VALID_PLAYER_COLORS,
     VALID_BOARD_ORIENTATIONS,
     VALID_ENGINE_MODES,
-    VALID_HUMAN_SKILLS,
+    VALID_NEURAL_MODEL_VERSIONS,
+    MIN_HUMAN_ELO,
+    MAX_HUMAN_ELO,
+    DEFAULT_HUMAN_ELO,
+    LEGACY_SKILL_ELO_MAP,
     VALID_HUMAN_STYLES,
+    migrateHumanEloFromLegacy,
     VALID_BLIND_PRESETS,
     VALID_PUZZLE_DIFFS,
     VALID_PUZZLE_THEMES,

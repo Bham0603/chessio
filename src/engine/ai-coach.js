@@ -18,6 +18,19 @@
 
   const VALID_LEVELS = ['beginner', 'intermediate', 'advanced'];
   const VALID_DETAIL = ['concise', 'detailed'];
+  const VALID_SOURCES = ['stockfish', 'chessio-neural', 'chessio-neural-v1', 'chessio-neural-v2c', 'human', 'unknown'];
+  const SOURCE_LABELS = Object.freeze({
+    stockfish: 'Stockfish',
+    'chessio-neural': 'Chessio Neural',
+    'chessio-neural-v1': 'Chessio Neural V1',
+    'chessio-neural-v2c': 'Chessio Neural V2-C',
+    human: 'Human Mode',
+    unknown: 'Unknown',
+  });
+
+  function isNeuralSource(src) {
+    return src === 'chessio-neural' || src === 'chessio-neural-v1' || src === 'chessio-neural-v2c';
+  }
   const FILES = 'abcdefgh';
   const PIECE_NAMES = {
     p: 'pawn',
@@ -82,8 +95,12 @@
       if (Array.isArray(parts)) return parts.join('::');
       const fenParts = String(parts.fen || '').trim().split(/\s+/);
       const fenCore = `${fenParts[0] || ''}|${fenParts[1] || 'w'}|${fenParts[2] || '-'}|${fenParts[3] || '-'}`;
+      const src = VALID_SOURCES.includes(parts.engineSource) ? parts.engineSource : 'unknown';
+      const mHash = parts.modelHash ? String(parts.modelHash).toLowerCase() : '-';
       return [
         parts.kind || 'pos',
+        src,
+        mHash,
         fenCore,
         parts.playedUci || '-',
         parts.evalSig || '-',
@@ -301,11 +318,99 @@
   // Verified Tactical Motif & Transition Validator
   // ---------------------------------------------------------------------------
 
-  function validateEngineCandidates(fen, engineLines) {
+  function validateEngineCandidates(fen, engineLines, sourceMeta = null) {
     if (ns.suggestions && typeof ns.suggestions.buildSuggestions === 'function') {
-      return ns.suggestions.buildSuggestions(fen, engineLines, { maxCandidates: 5 });
+      return ns.suggestions.buildSuggestions(fen, engineLines, {
+        maxCandidates: 5,
+        engineSource: sourceMeta ? sourceMeta.engineSource : undefined,
+        modelVersion: sourceMeta ? sourceMeta.modelVersion : undefined,
+        modelHash: sourceMeta ? sourceMeta.modelHash : undefined,
+      });
     }
     return { fen, valid: false, terminal: false, candidates: [] };
+  }
+
+  function resolveSourceMeta(params = {}) {
+    const rawFromLines = (lines) => {
+      if (!Array.isArray(lines) || lines.length === 0) return null;
+      const first = lines[0];
+      if (!first) return null;
+      return first.engineSource || (isNeuralSource(first.source) ? first.source : null);
+    };
+    const nc = params.neuralContext && typeof params.neuralContext === 'object' ? params.neuralContext : null;
+    const raw = params.engineSource
+      || (params.provenance && params.provenance.engineSource)
+      || (nc && (nc.engineSource || (isNeuralSource(nc.source) ? nc.source : null)))
+      || rawFromLines(params.engineLines)
+      || rawFromLines(params.engineLinesBefore)
+      || rawFromLines(params.engineLinesAfter)
+      || 'unknown';
+    const engineSource = VALID_SOURCES.includes(raw) ? raw : 'unknown';
+    const isNeuralSrc = isNeuralSource(engineSource);
+    const defaultVer = engineSource === 'chessio-neural-v2c' ? 'CHN2-v2-L384-H64x64-G26-P48-i8' : 'CHNN-v1';
+    const modelVersion = isNeuralSrc
+      ? (params.modelVersion || params.provenance?.modelVersion || nc?.modelVersion || defaultVer)
+      : null;
+    const modelHash = isNeuralSrc
+      ? (params.modelHash || params.provenance?.modelHash || nc?.modelHash || null)
+      : null;
+    const searchDepth = isNeuralSrc
+      ? (params.searchDepth ?? nc?.searchDepth ?? params.engineLines?.[0]?.depth ?? 1)
+      : (params.searchDepth ?? params.engineLines?.[0]?.depth ?? null);
+    const quiescenceDepth = isNeuralSrc
+      ? (params.quiescenceDepth ?? nc?.quiescenceDepth ?? params.engineLines?.[0]?.quiescenceDepth ?? 2)
+      : null;
+    const policyHints = isNeuralSrc && Array.isArray(nc?.policyHints)
+      ? nc.policyHints
+      : (isNeuralSrc && Array.isArray(params.policyHints) ? params.policyHints : []);
+
+    const actorShort = SOURCE_LABELS[engineSource] || 'Unknown';
+    const actorName = isNeuralSrc
+      ? (modelVersion ? `${actorShort} (${modelVersion})` : actorShort)
+      : (engineSource === 'stockfish'
+          ? 'Stockfish'
+          : (engineSource === 'human' ? 'Human Mode' : 'Evaluation analysis'));
+
+    const depthLabel = isNeuralSrc
+      ? `D${searchDepth ?? 1}+Q${quiescenceDepth ?? 2}`
+      : (searchDepth != null ? `depth ${searchDepth}` : 'verified lines');
+
+    return {
+      engineSource,
+      isNeural: isNeuralSrc,
+      engineLabel: actorShort,
+      actorName,
+      modelVersion,
+      modelHash,
+      searchDepth,
+      quiescenceDepth,
+      policyHints,
+      depthLabel,
+      neuralContext: nc,
+    };
+  }
+
+  function formatNeuralPolicyContext(meta) {
+    if (!meta || !meta.isNeural || !Array.isArray(meta.policyHints) || meta.policyHints.length === 0) return '';
+    const top = meta.policyHints.slice(0, 3).map((h) => `${h.san || h.uci} ${Math.round((h.prob || 0) * 100)}%`);
+    return `Learned policy hints: ${top.join(', ')}`;
+  }
+
+  function formatNeuralWdlContext(meta, turnChar) {
+    if (!meta || !meta.isNeural || !meta.neuralContext) return '';
+    const nc = meta.neuralContext;
+    const wdlW = nc.wdlWhite || null;
+    const wdlS = nc.wdlStm || nc.wdl || null;
+    if (!wdlW && !wdlS) return '';
+    const parts = [];
+    if (wdlW) {
+      parts.push(`White W ${Math.round((wdlW.win || 0) * 100)}% / D ${Math.round((wdlW.draw || 0) * 100)}% / L ${Math.round((wdlW.loss || 0) * 100)}%`);
+    }
+    if (wdlS) {
+      const stmWin = Math.round(((wdlS.win || 0) + 0.5 * (wdlS.draw || 0)) * 100);
+      parts.push(`${sideWord(turnChar)} (STM) win prob ${stmWin}%`);
+    }
+    return parts.join(' · ');
   }
 
   function detectPVMotifs(fenBefore, bestCand, baseThreatReport) {
@@ -361,19 +466,42 @@
 
     // Check Removal of Defender on capture/attack:
     // If m1 captures a piece that was defending a valuable enemy piece in baseThreatReport
-    if (m1.move.captured && baseThreatReport && baseThreatReport.squareMap) {
+    if (
+      m1.move.captured &&
+      baseThreatReport &&
+      baseThreatReport.valid !== false &&
+      baseThreatReport.squareMap &&
+      typeof baseThreatReport.squareMap === 'object' &&
+      !Array.isArray(baseThreatReport.squareMap) &&
+      r1 &&
+      r1.valid &&
+      r1.squareMap &&
+      typeof r1.squareMap === 'object'
+    ) {
       const capturedSq = m1.move.to;
       const capPieceName = PIECE_NAMES[m1.move.captured.toLowerCase()] || 'piece';
-      if (threatsApi && s0.board) {
+      const enemySide = moverSide === 'white' ? 'black' : 'white';
+      if (threatsApi && typeof threatsApi.getEffectiveDefenders === 'function' && s0.board) {
         for (const sqName of Object.keys(baseThreatReport.squareMap)) {
+          if (sqName === capturedSq) continue;
           const sqInfo = baseThreatReport.squareMap[sqName];
-          if (!sqInfo || sqInfo.owner !== (moverSide === 'white' ? 'black' : 'white')) continue;
+          if (!sqInfo || typeof sqInfo !== 'object') continue;
+          const beforeColor = sqInfo.color || sqInfo.owner;
+          if (beforeColor !== enemySide) continue;
+          if (typeof sqInfo.piece !== 'string' || !sqInfo.piece || sqInfo.type === 'k' || sqInfo.piece.toLowerCase() === 'k') continue;
           const coords = chess.sqToCoords(sqName);
-          if (!coords) continue;
+          if (!coords || !s0.board[coords[0]]) continue;
+          const boardPiece = s0.board[coords[0]][coords[1]];
+          if (!boardPiece || boardPiece !== sqInfo.piece) continue;
           const defsBefore = threatsApi.getEffectiveDefenders(s0.board, coords[0], coords[1], enemyChar);
-          if (defsBefore.some((d) => d.sq === capturedSq) && defsBefore.length === 1) {
-            const victimAfter = r1 && r1.squareMap ? r1.squareMap[sqName] : null;
-            if (victimAfter && victimAfter.attackers > 0 && victimAfter.isHanging) {
+          if (Array.isArray(defsBefore) && defsBefore.some((d) => d.sq === capturedSq) && defsBefore.length === 1) {
+            const victimAfter = r1.squareMap[sqName];
+            const afterColor = victimAfter && (victimAfter.color || victimAfter.owner);
+            const afterAttCount = victimAfter && Array.isArray(victimAfter.attackers) ? victimAfter.attackers.length : 0;
+            const afterDefCount = victimAfter && Array.isArray(victimAfter.defenders)
+              ? victimAfter.defenders.length
+              : (victimAfter && victimAfter.isDefended ? 1 : 0);
+            if (victimAfter && afterColor === enemySide && afterAttCount > 0 && afterDefCount === 0 && victimAfter.isHanging === true) {
               motifs.push({
                 key: 'removal_of_defender',
                 label: 'Removal of Defender',
@@ -470,13 +598,16 @@
     const moverLabel = sideWord(moverChar);
     const enemyLabel = sideWord(moverChar === 'w' ? 'b' : 'w');
 
+    const sourceMeta = resolveSourceMeta(params);
+
+    // Reject cross-source contamination when Neural lines are not verified for requested source
     const linesBefore = Array.isArray(params.engineLinesBefore) ? params.engineLinesBefore : [];
     const evalBefore = params.evalBefore || (linesBefore[0] && linesBefore[0].score) || null;
     const evalAfter = params.evalAfter ||
       (Array.isArray(params.engineLinesAfter) && params.engineLinesAfter[0] && params.engineLinesAfter[0].score) ||
       (anApi ? anApi.resolveTerminalScore(playedRes.fen) : null);
 
-    // Require engine evaluation unless checkmate/stalemate/forced 1-legal-move
+    // Require evaluation unless checkmate/stalemate/forced 1-legal-move
     const playedIsCheckmate = chess.isCheckmate(playedRes.state);
     if ((!evalBefore || !evalAfter) && !isForcedMove && !playedIsCheckmate) {
       return {
@@ -484,11 +615,13 @@
         missingEngine: true,
         fen: fenBefore,
         playedSan: playedRes.san,
-        error: 'Stockfish evaluation before/after this move is unavailable yet. Run Analyze or Scan Game first to generate an engine-backed explanation.',
+        engineSource: sourceMeta.engineSource,
+        provenance: { engineSource: sourceMeta.engineSource, engineLabel: sourceMeta.engineLabel, modelVersion: sourceMeta.modelVersion, modelHash: sourceMeta.modelHash },
+        error: `${sourceMeta.actorShort || sourceMeta.actorName} evaluation before/after this move is unavailable yet. Run Analyze or Scan first to generate a grounded explanation.`,
       };
     }
 
-    const sugBefore = linesBefore.length > 0 ? validateEngineCandidates(fenBefore, linesBefore) : null;
+    const sugBefore = linesBefore.length > 0 ? validateEngineCandidates(fenBefore, linesBefore, sourceMeta) : null;
     const bestCand = sugBefore && sugBefore.candidates[0] ? sugBefore.candidates[0] : null;
     const secondCand = sugBefore && sugBefore.candidates[1] ? sugBefore.candidates[1] : null;
     const bestMoveBefore = params.bestMoveBefore || (bestCand && bestCand.uci) || (isForcedMove ? playedRes.uci : null);
@@ -582,13 +715,14 @@
 
     // B. Why good or bad?
     let partB = '';
+    const actor = sourceMeta.actorName;
     if (isForcedMove) {
       partB = `${playedRes.san} is the only legal move available, so ${moverLabel} has no alternative choice.`;
     } else if (isOnlyMove) {
       partB = pickLevelText(level, {
         beginner: `${playedRes.san} is essentially the only safe move here — other moves lose a lot of ground (Eval ${evalChangeStr}).`,
-        intermediate: `${playedRes.san} is an only move: Stockfish shows every alternative dropping by at least ${(secondCand.cpDelta / 100).toFixed(2)} pawns (Eval ${evalChangeStr}).`,
-        advanced: `${playedRes.san} is critical/only-move accurate; runner-up ${secondCand.san} surrenders ${(secondCand.cpDelta / 100).toFixed(2)} pawns (Eval ${evalChangeStr}).`,
+        intermediate: `${playedRes.san} is an only move: ${actor} shows every alternative dropping by at least ${(secondCand.cpDelta / 100).toFixed(2)} pawns (Eval ${evalChangeStr}).`,
+        advanced: `${playedRes.san} is critical/only-move accurate (${sourceMeta.depthLabel}); runner-up ${secondCand.san} surrenders ${(secondCand.cpDelta / 100).toFixed(2)} pawns (Eval ${evalChangeStr}).`,
       });
     } else if (missedMate) {
       partB = `${moverLabel} missed a forced checkmate available with ${bestSanBefore} (${evalChangeStr}).`;
@@ -596,9 +730,9 @@
       const evalNote = evalAfter ? `Eval stays at ${formatEvalText(evalAfter)}.` : '';
       partB = cls.key === 'best'
         ? pickLevelText(level, {
-            beginner: `${playedRes.san} is the strongest move Stockfish finds. ${evalNote}`,
-            intermediate: `${playedRes.san} matches Stockfish's top choice (${cls.cpLoss} cp loss). ${evalNote}`,
-            advanced: `${playedRes.san} maintains optimal precision (${cls.cpLoss} cp delta; ${evalChangeStr}).`,
+            beginner: `${playedRes.san} is the strongest move ${actor} finds. ${evalNote}`,
+            intermediate: `${playedRes.san} matches ${actor}'s top choice (${cls.cpLoss} cp loss). ${evalNote}`,
+            advanced: `${playedRes.san} maintains optimal precision per ${actor} (${cls.cpLoss} cp delta; ${evalChangeStr}).`,
           })
         : pickLevelText(level, {
             beginner: `${playedRes.san} is a solid, playable move (${evalChangeStr}).`,
@@ -614,6 +748,11 @@
       });
     }
 
+    const wdlMoveNote = formatNeuralWdlContext(sourceMeta, moverChar);
+    if (wdlMoveNote) {
+      partB = `${partB} [${wdlMoveNote}]`;
+    }
+
     // C. Alternative & Continuation
     let partC = '';
     const bestPvText = bestCand && Array.isArray(bestCand.pvSan) && bestCand.pvSan.length > 0
@@ -621,16 +760,16 @@
       : bestSanBefore;
     if (playedRes.uci === bestMoveBefore || cls.key === 'best') {
       if (secondCand) {
-        partC = `Alternative: ${secondCand.san} (${secondCand.evalText}, ${secondCand.deltaText}) was Stockfish's next choice.`;
+        partC = `Alternative: ${secondCand.san} (${secondCand.evalText}, ${secondCand.deltaText}) was ${actor}'s next choice.`;
       } else {
         partC = `Suggested continuation: ${bestPvText}.`;
       }
     } else if (bestSanBefore) {
       partC = missedMate
         ? `Stronger continuation: ${bestSanBefore} sets up forced checkmate (${bestPvText}).`
-        : `Better alternative: Stockfish recommends ${bestSanBefore} (${bestPvText}), keeping ${(cls.cpLoss / 100).toFixed(2)} more pawns of advantage.`;
+        : `Better alternative: ${actor} recommends ${bestSanBefore} (${bestPvText}), keeping ${(cls.cpLoss / 100).toFixed(2)} more pawns of advantage.`;
     } else {
-      partC = 'No better engine alternative was identified.';
+      partC = `No better alternative was identified by ${actor}.`;
     }
 
     // D. Tactical & Positional Consequences
@@ -705,6 +844,19 @@
     return {
       ok: true,
       kind: 'move',
+      engineSource: sourceMeta.engineSource,
+      engineLabel: sourceMeta.engineLabel,
+      modelVersion: sourceMeta.modelVersion,
+      modelHash: sourceMeta.modelHash,
+      provenance: {
+        engineSource: sourceMeta.engineSource,
+        engineLabel: sourceMeta.engineLabel,
+        modelVersion: sourceMeta.modelVersion,
+        modelHash: sourceMeta.modelHash,
+        searchDepth: sourceMeta.searchDepth,
+        quiescenceDepth: sourceMeta.quiescenceDepth,
+      },
+      wdlSummary: wdlMoveNote || null,
       fen: fenBefore,
       fenAfter: playedRes.fen,
       playedUci: playedRes.uci,
@@ -779,15 +931,18 @@
       };
     }
 
+    const sourceMeta = resolveSourceMeta(params);
     const lines = Array.isArray(params.engineLines) ? params.engineLines : [];
-    const sug = lines.length > 0 ? validateEngineCandidates(fen, lines) : null;
+    const sug = lines.length > 0 ? validateEngineCandidates(fen, lines, sourceMeta) : null;
     const best = sug && sug.candidates[0] ? sug.candidates[0] : null;
     if (!best) {
       return {
         ok: false,
         missingEngine: true,
         fen,
-        error: 'Stockfish analysis is not ready for this position yet. Wait for evaluation or click Analyze first.',
+        engineSource: sourceMeta.engineSource,
+        provenance: { engineSource: sourceMeta.engineSource, engineLabel: sourceMeta.engineLabel, modelVersion: sourceMeta.modelVersion, modelHash: sourceMeta.modelHash },
+        error: `${sourceMeta.actorName} analysis is not ready for this position yet. Wait for evaluation or click Analyze first.`,
       };
     }
 
@@ -802,24 +957,30 @@
       : `${matDiff > 0 ? 'White' : 'Black'} leads by +${(Math.abs(matDiff) / 100).toFixed(1)} pawns`;
 
     const opPrefix = posFeatures.opening ? `${posFeatures.opening.eco} ${posFeatures.opening.name} · ` : '';
-    const partA = `${opPrefix}${posFeatures.phaseLabel} position with ${turnSide} to move. ${matNote}. Engine evaluation: ${best.evalText}.`;
+    const wdlPosText = formatNeuralWdlContext(sourceMeta, state.turn);
+    const policyPosText = formatNeuralPolicyContext(sourceMeta);
+    const partA = `${opPrefix}${posFeatures.phaseLabel} position with ${turnSide} to move. ${matNote}. ${sourceMeta.engineLabel} evaluation: ${best.evalText}${wdlPosText ? ` (${wdlPosText})` : ''}.`;
 
     const motifSummary = bestMotifs.length > 0 ? bestMotifs[0].text : (best.explanation?.summary || '');
+    const actor = sourceMeta.actorName;
+    const depthMeta = sourceMeta.isNeural
+      ? sourceMeta.depthLabel
+      : `depth ${best.depth ?? '?'}`;
     const partB = onlyMove
       ? pickLevelText(level, {
           beginner: `${best.san} is essentially the only safe move here — runner-up ${second.san} falls far behind (${best.evalText}). ${motifSummary}`,
-          intermediate: `${best.san} stands out as a critical/only move (runner-up ${second.san} drops ${(second.cpDelta / 100).toFixed(2)} pawns). ${motifSummary}`,
-          advanced: `${best.san} (${best.evalText}, depth ${best.depth ?? '?'}) is a critical only-move continuation; ${second.san} concedes ${(second.cpDelta / 100).toFixed(2)} pawns. ${motifSummary}`,
+          intermediate: `${best.san} stands out as a critical/only move per ${actor} (runner-up ${second.san} drops ${(second.cpDelta / 100).toFixed(2)} pawns). ${motifSummary}`,
+          advanced: `${best.san} (${best.evalText}, ${depthMeta}) is a critical only-move continuation; ${second.san} concedes ${(second.cpDelta / 100).toFixed(2)} pawns. ${motifSummary}`,
         })
       : pickLevelText(level, {
-          beginner: `${best.san} is Stockfish's best move here. ${motifSummary}`,
-          intermediate: `Stockfish recommends ${best.san} (${best.evalText}). ${motifSummary}`,
-          advanced: `${best.san} (${best.evalText}, depth ${best.depth ?? '?'}) is top choice. ${motifSummary}`,
+          beginner: `${best.san} is ${actor}'s best move here. ${motifSummary}`,
+          intermediate: `${actor} recommends ${best.san} (${best.evalText}). ${motifSummary}`,
+          advanced: `${best.san} (${best.evalText}, ${depthMeta}, ${sourceMeta.engineLabel}) is top choice. ${motifSummary}`,
         });
 
-    const altNote = second
+    const altNote = `${second
       ? `Main alternative: ${second.san} (${second.evalText}, ${second.deltaText}). Main PV: ${best.pvSan.slice(0, 4).join(' ')}.`
-      : `Best line: ${best.pvSan.slice(0, 4).join(' ')}.`;
+      : `Best line: ${best.pvSan.slice(0, 4).join(' ')}.`}${policyPosText ? ` (${policyPosText})` : ''}`;
 
     const posHighlights = [];
     if (activeThreats.length > 0) {
@@ -865,6 +1026,19 @@
     return {
       ok: true,
       kind: 'position',
+      engineSource: sourceMeta.engineSource,
+      engineLabel: sourceMeta.engineLabel,
+      modelVersion: sourceMeta.modelVersion,
+      modelHash: sourceMeta.modelHash,
+      provenance: {
+        engineSource: sourceMeta.engineSource,
+        engineLabel: sourceMeta.engineLabel,
+        modelVersion: sourceMeta.modelVersion,
+        modelHash: sourceMeta.modelHash,
+        searchDepth: sourceMeta.searchDepth,
+        quiescenceDepth: sourceMeta.quiescenceDepth,
+      },
+      wdlSummary: wdlPosText || null,
       fen,
       bestUci: best.uci,
       bestSan: best.san,
@@ -900,14 +1074,17 @@
     if (!chess || !fen || !chess.parseFEN(fen)) {
       return { ok: false, invalidFen: true, error: 'Invalid FEN position.' };
     }
+    const sourceMeta = resolveSourceMeta(params);
     const lines = Array.isArray(params.engineLines) ? params.engineLines : [];
-    const sug = validateEngineCandidates(fen, lines);
+    const sug = validateEngineCandidates(fen, lines, sourceMeta);
     if (!sug.valid || sug.candidates.length === 0) {
       return {
         ok: false,
         missingEngine: true,
         fen,
-        error: 'Candidate comparison requires Stockfish MultiPV lines first. Run Analyze to populate candidates.',
+        engineSource: sourceMeta.engineSource,
+        provenance: { engineSource: sourceMeta.engineSource, engineLabel: sourceMeta.engineLabel, modelVersion: sourceMeta.modelVersion, modelHash: sourceMeta.modelHash },
+        error: `Candidate comparison requires ${sourceMeta.engineLabel === 'Unknown' ? 'engine' : sourceMeta.engineLabel} lines first. Run Analyze to populate candidates.`,
       };
     }
     if (sug.candidates.length < 2) {
@@ -915,6 +1092,10 @@
       return {
         ok: true,
         kind: 'compare',
+        engineSource: sourceMeta.engineSource,
+        engineLabel: sourceMeta.engineLabel,
+        modelVersion: sourceMeta.modelVersion,
+        modelHash: sourceMeta.modelHash,
         fen,
         singleCandidate: true,
         primary: only,
@@ -923,7 +1104,7 @@
         evalText: only.evalText,
         candidates: sug.candidates,
         classification: { badgeLabel: 'Single Line Available', tone: 'neutral' },
-        shortSummary: `Only one candidate line (${only.san}, ${only.evalText}) is currently cached. Enable MultiPV >= 2 to compare alternatives.`,
+        shortSummary: `Only one candidate line (${only.san}, ${only.evalText}) from ${sourceMeta.actorName} is currently available. Increase MultiPV >= 2 to compare alternatives.`,
         sections: {
           whatHappened: `Current line: #1 ${only.san} (${only.evalText}).`,
           whyGoodOrBad: only.explanation?.summary || 'Top engine choice.',
@@ -969,6 +1150,10 @@
     return {
       ok: true,
       kind: 'compare',
+      engineSource: sourceMeta.engineSource,
+      engineLabel: sourceMeta.engineLabel,
+      modelVersion: sourceMeta.modelVersion,
+      modelHash: sourceMeta.modelHash,
       fen,
       candidates: sug.candidates,
       primary: candA,
@@ -1023,13 +1208,15 @@
       return { ok: false, error: 'Valid FEN required for Coach Mode.' };
     }
 
+    const sourceMeta = resolveSourceMeta(params);
     const lines = Array.isArray(params.engineLines) ? params.engineLines : [];
-    const sug = validateEngineCandidates(fen, lines);
+    const sug = validateEngineCandidates(fen, lines, sourceMeta);
     if (!sug.valid || sug.candidates.length === 0) {
       return {
         ok: false,
         missingEngine: true,
-        error: 'Waiting for Stockfish evaluation before Coach Mode can ask a grounded question.',
+        engineSource: sourceMeta.engineSource,
+        error: `Waiting for ${sourceMeta.engineLabel === 'Unknown' ? 'engine' : sourceMeta.engineLabel} evaluation before Coach Mode can ask a grounded question.`,
       };
     }
 
@@ -1065,6 +1252,11 @@
     return {
       ok: true,
       fen,
+      engineSource: sourceMeta.engineSource,
+      engineLabel: sourceMeta.engineLabel,
+      modelVersion: sourceMeta.modelVersion,
+      modelHash: sourceMeta.modelHash,
+      neuralContext: sourceMeta.neuralContext,
       prompt,
       bestUci: best.uci,
       bestSan: best.san,
@@ -1100,15 +1292,25 @@
 
     const posExplanation = explainPosition({
       fen: question.fen,
+      engineSource: question.engineSource || 'unknown',
+      modelVersion: question.modelVersion,
+      modelHash: question.modelHash,
+      neuralContext: question.neuralContext,
       engineLines: question.suggestionsData.candidates.map((c) => ({
         rank: c.rank,
         pv: c.pvUci,
         score: c.score,
         depth: c.depth,
+        quiescenceDepth: c.quiescenceDepth,
+        source: isNeuralSource(question.engineSource) ? question.engineSource : undefined,
       })),
       learningLevel: question.learningLevel,
       detail: 'detailed',
     });
+
+    const qSrcLabel = isNeuralSource(question.engineSource)
+      ? (SOURCE_LABELS[question.engineSource] || 'Chessio Neural')
+      : (question.engineSource === 'stockfish' ? 'Stockfish' : 'the active engine');
 
     let verdict = 'Good Effort';
     const gotMoveRight = !!(candEval && candEval.isBest);
@@ -1120,7 +1322,7 @@
     else verdict = 'Review Idea';
 
     const understoodParts = [];
-    if (gotMoveRight) understoodParts.push(`You spotted Stockfish's top move ${question.bestSan}.`);
+    if (gotMoveRight) understoodParts.push(`You spotted ${qSrcLabel}'s top move ${question.bestSan}.`);
     else if (candEval && candEval.cpDelta != null && candEval.cpDelta <= 30) understoodParts.push(`You picked a strong alternative (${candEval.guessedSan}, ${candEval.cpDelta} cp difference).`);
     if (gotIdeaRight) understoodParts.push(`Your reasoning correctly identified: ${matchedConcepts.join(', ')}.`);
     if (understoodParts.length === 0) understoodParts.push('Good practice trying to formulate a concrete plan before checking the engine.');
@@ -1158,7 +1360,15 @@
     const startFen = params.startFen || (ns.chess ? ns.chess.START_FEN : null);
     const level = normLevel(params.learningLevel);
     const playerFocus = params.playerColor === 'white' || params.playerColor === 'black' ? params.playerColor : null;
-    const summary = params.gameSummary || (anApi && startFen ? anApi.computeGameSummary(startFen, moves, params.evalLookupFn) : null);
+    const reqSource = VALID_SOURCES.includes(params.engineSource)
+      ? params.engineSource
+      : (params.gameSummary && VALID_SOURCES.includes(params.gameSummary.engineSource) ? params.gameSummary.engineSource : 'unknown');
+    const isNeuralSrc = isNeuralSource(reqSource);
+    const summary = params.gameSummary || (anApi && startFen
+      ? (isNeuralSrc && typeof anApi.computeNeuralGameSummary === 'function'
+          ? anApi.computeNeuralGameSummary(startFen, moves, params.evalLookupFn, { engineSource: reqSource })
+          : anApi.computeGameSummary(startFen, moves, params.evalLookupFn))
+      : null);
 
     if (!summary || moves.length === 0) {
       return {
@@ -1170,27 +1380,33 @@
 
     const opening = anApi ? anApi.identifyOpening(moves, moves[moves.length - 1]?.fenAfter || startFen) : null;
     const evaluatedCount = summary.evaluatedPlies || 0;
+    const baseSrcLbl = SOURCE_LABELS[reqSource] || 'Chessio Neural';
+    const sourceBadgeLabel = isNeuralSrc
+      ? `${baseSrcLbl}${summary.modelVersion ? ` (${summary.modelVersion})` : ''}`
+      : (reqSource === 'unknown' ? 'Legacy / Unattributed' : 'Stockfish');
     if (evaluatedCount === 0) {
       return {
         ok: true,
         okWithMissingEvals: true,
         missingEvals: true,
+        engineSource: reqSource,
+        modelVersion: summary.modelVersion || null,
         opening,
         evaluatedPlies: 0,
         totalPlies: summary.totalPlies,
         badges: {
           engineEval: 'Not scanned yet',
-          accuracyEstimate: 'Unavailable until moves are evaluated',
-          interpretation: 'Run Scan Game to evaluate every move with Stockfish.',
+          accuracyEstimate: isNeuralSrc ? 'Neural move-loss unavailable until scanned' : 'Unavailable until moves are evaluated',
+          interpretation: `Run Scan Game to evaluate every move with ${isNeuralSrc ? baseSrcLbl : 'Stockfish'}.`,
         },
         summaryTab: {
-          headline: `${opening ? `${opening.eco} ${opening.name}` : 'Game'} (${moves.length} plies) pending Stockfish scan.`,
+          headline: `${opening ? `${opening.eco} ${opening.name}` : 'Game'} (${moves.length} plies) pending ${sourceBadgeLabel} scan.`,
           openingAssessment: opening ? `Played ${opening.eco} ${opening.name}.` : 'Custom or uncatalogued opening.',
-          middlegameAssessment: 'Pending Stockfish scan.',
-          endgameAssessment: 'Pending Stockfish scan.',
+          middlegameAssessment: `Pending ${sourceBadgeLabel} scan.`,
+          endgameAssessment: `Pending ${sourceBadgeLabel} scan.`,
         },
         momentsTab: { criticalMoments: [], bestMoves: [], missedOpportunities: [] },
-        planTab: { tacticalWeaknesses: [], positionalWeaknesses: [], recommendations: ['Click "Scan" in Analysis Workspace to evaluate the game moves first.'] },
+        planTab: { tacticalWeaknesses: [], positionalWeaknesses: [], recommendations: [`Click "Scan" in Analysis Workspace to evaluate the game moves with ${isNeuralSrc ? baseSrcLbl : 'Stockfish'}.`] },
       };
     }
 
@@ -1272,18 +1488,25 @@
       recs.push('Review the critical turning points in the timeline above and test alternative candidate lines with +PV.');
     }
 
-    const wAccStr = summary.whiteAccuracy != null ? `White ~${summary.whiteAccuracy}% (${summary.whiteACPL} ACPL)` : 'White —';
-    const bAccStr = summary.blackAccuracy != null ? `Black ~${summary.blackAccuracy}% (${summary.blackACPL} ACPL)` : 'Black —';
+    const accuracySummaryBadge = isNeuralSrc
+      ? `Neural Avg Δ (non-ACPL, not Elo): W ${summary.neuralWhiteAvgLossCp != null ? `${summary.neuralWhiteAvgLossCp}cp` : '—'} · B ${summary.neuralBlackAvgLossCp != null ? `${summary.neuralBlackAvgLossCp}cp` : '—'}`
+      : (() => {
+          const wAccStr = summary.whiteAccuracy != null ? `White ~${summary.whiteAccuracy}% (${summary.whiteACPL} ACPL)` : 'White —';
+          const bAccStr = summary.blackAccuracy != null ? `Black ~${summary.blackAccuracy}% (${summary.blackACPL} ACPL)` : 'Black —';
+          return `Estimated accuracy (from ACPL, not an Elo rating): ${wAccStr} · ${bAccStr}`;
+        })();
 
     return {
       ok: true,
+      engineSource: reqSource,
+      modelVersion: summary.modelVersion || null,
       opening,
       evaluatedPlies: evaluatedCount,
       totalPlies: summary.totalPlies,
       learningLevel: level,
       badges: {
-        engineEval: `Stockfish evaluated ${evaluatedCount}/${summary.totalPlies} plies`,
-        accuracyEstimate: `Estimated accuracy (from ACPL, not an Elo rating): ${wAccStr} · ${bAccStr}`,
+        engineEval: `${sourceBadgeLabel} evaluated ${evaluatedCount}/${summary.totalPlies} plies`,
+        accuracyEstimate: accuracySummaryBadge,
         interpretation: 'AI Educational Summary grounded strictly in verified evaluations & positions.',
       },
       summaryTab: {
@@ -1314,6 +1537,8 @@
     // Strip complete PGNs, headers, usernames, cookies, and API keys; send only verified position facts
     return {
       kind: localResult.kind || 'position',
+      engineSource: localResult.engineSource || 'unknown',
+      modelVersion: localResult.modelVersion || null,
       fen: localResult.fen,
       learningLevel: localResult.learningLevel,
       classification: localResult.classification?.label || localResult.classification?.badgeLabel || null,
@@ -1378,7 +1603,7 @@
       return {
         usedExternalLLM: true,
         reason: 'ok',
-        disclosure: 'Natural-language phrasing enhanced from verified Stockfish facts via configured proxy.',
+        disclosure: `Natural-language phrasing enhanced from verified ${localResult.engineLabel && localResult.engineLabel !== 'Unknown' ? localResult.engineLabel : 'engine'} facts via configured proxy.`,
         result: {
           ...localResult,
           llmSummary: payload.text.trim(),
