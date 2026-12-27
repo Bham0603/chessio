@@ -2082,8 +2082,10 @@
     coachCompareIdxB = 1;
   }
 
+  // Mode belongs to this page. Opening a new tab must not switch an existing one.
+  let pageEngineMode = 'engine';
   function getSettings() {
-    return storageApi ? storageApi.get() : {
+    return storageApi ? { ...storageApi.get(), engineMode: pageEngineMode } : {
       layoutMode: 'full',
       dock: 'top-right',
       position: { x: null, y: null },
@@ -2108,7 +2110,7 @@
       hashMB: 16,
       autoAnalysis: true,
       myMovesOnly: true,
-      engineMode: 'engine',
+      engineMode: pageEngineMode,
       humanElo: 1200,
       humanStyle: 'balanced',
       engineStyle: 'balanced',
@@ -2161,8 +2163,10 @@
   }
 
   function updateSettings(partial, immediate = false) {
-    if (storageApi) {
-      return storageApi.update(partial, immediate);
+    const { engineMode, ...persistent } = partial;
+    if (engineMode !== undefined) pageEngineMode = normalizeEngineMode(engineMode);
+    if (storageApi && Object.keys(persistent).length) {
+      return { ...storageApi.update(persistent, immediate), engineMode: pageEngineMode };
     }
     return getSettings();
   }
@@ -2768,6 +2772,9 @@
       toolsButton.textContent = open ? 'Game tools  ▴' : 'Game tools  ▾';
     });
     toolbar.appendChild(toolsButton);
+    const autoPlay = reviewElement(toolbar, 'button', 'ca-tools-button ca-practice-launch', 'Auto Play');
+    autoPlay.id = 'ca-practice-launch';
+    autoPlay.title = 'Play both sides on a local copy of this position in Chessio';
     toolbar.appendChild(toolbarLeft);
     toolbar.appendChild(toolbarRight);
     toolbar.appendChild(assistBar);
@@ -3055,9 +3062,6 @@
 
     // ── Wire up event listeners ───────────────────────────────────────────
     setupUIEventListeners(shadowRoot, container);
-    if (normalizeEngineMode(initialSettings.engineMode) === 'neural' && neuralApi()) {
-      neuralApi().init({ modelVersion: initialSettings.neuralModelVersion || 'v2c' }).catch(() => {});
-    }
     if (initialSettings.blindMode) refreshBlindModeView(shadowRoot);
     if (initialSettings.puzzleMode) startOrRefreshPuzzleMode(shadowRoot, false);
     if (initialSettings.advancedAnalysis && !initialSettings.puzzleMode) refreshAnalysisPanel(shadowRoot);
@@ -5556,7 +5560,7 @@
       gameMoves = [];
       gameCursor = 0;
       analysisIoOpen = false;
-      analyzeCurrentPosition(true);
+      if (!opts.deferAnalysis) analyzeCurrentPosition(true);
       return { ok: true, kind: 'fen' };
     }
 
@@ -6893,7 +6897,7 @@
       emptyBox.className = 'ca-analysis-empty';
       emptyBox.id = 'ca-analysis-empty-state';
       if (gameSource === 'fen') {
-        emptyBox.textContent = 'Position loaded. Move a piece to explore a line.';
+        emptyBox.textContent = 'This practice board is separate from the game. Choose Live to return.';
       } else if (completion.ended || gameExtractionStatus === 'unavailable') {
         emptyBox.textContent = 'Move history is unavailable. Paste the game below for a full review.';
       } else {
@@ -9394,7 +9398,7 @@
   function setupUIEventListeners(shadowRoot, container) {
     document.addEventListener('visibilitychange', () => { if (document.hidden) endLocalPlay(); });
     container.addEventListener('click', e => {
-      if (localPlay && e.target.id !== 'ca-local-play') endLocalPlay();
+      if (localPlay && !['ca-local-play', 'ca-practice-launch'].includes(e.target.id)) endLocalPlay();
     }, true);
     const host = document.getElementById('chess-assistant-host');
 
@@ -10181,6 +10185,12 @@
       refreshAnalysisPanel(shadowRoot);
       refreshCoachPanel(shadowRoot);
       refreshBoardForCurrentContext(shadowRoot);
+      if (opts.startPractice) {
+        reviewView = 'board';
+        startLocalPlay();
+        if (!localPlay) analyzeCurrentPosition(true);
+        return;
+      }
       if (targetVal && opts.autoScan && gameMoves.length > 0 && !gameScanActive) {
         startOrStopGameScan(shadowRoot);
         return;
@@ -10195,6 +10205,22 @@
     };
 
     const wsLiveBtnEl = shadowRoot.getElementById('ca-ws-live-btn');
+    shadowRoot.getElementById('ca-practice-launch').addEventListener('click', () => {
+      if (getSettings().puzzleMode) {
+        soundApi.showToast(shadowRoot, 'Exit puzzles to start Auto Play', true);
+        return;
+      }
+      const fen = lastFEN || chessApi().START_FEN;
+      if (analysisApi().resolveTerminalScore(fen)) {
+        soundApi.showToast(shadowRoot, 'Game over. Open a new practice board in Analysis.', true);
+        return;
+      }
+      // Snapshot once. Only the detached variation explorer receives moves.
+      const result = loadImportedPGNOrFEN(shadowRoot, fen, 'fen', { deferAnalysis: true });
+      if (!result.ok) return soundApi.showToast(shadowRoot, result.error, true);
+      setAdvancedAnalysis(true, { startPractice: true });
+      shadowRoot.getElementById('ca-main-scroll').scrollTop = 0;
+    });
     if (wsLiveBtnEl) wsLiveBtnEl.addEventListener('click', () => setAdvancedAnalysis(false));
     const wsAnBtnEl = shadowRoot.getElementById('ca-ws-analysis-btn');
     if (wsAnBtnEl) wsAnBtnEl.addEventListener('click', () => setAdvancedAnalysis(true));
@@ -11076,7 +11102,8 @@
     const resetShortcutsBtn = shadowRoot.getElementById('ca-reset-shortcuts');
     if (resetShortcutsBtn && storageApi && typeof storageApi.resetShortcuts === 'function') {
       resetShortcutsBtn.addEventListener('click', () => {
-        const next = storageApi.resetShortcuts();
+        storageApi.resetShortcuts();
+        const next = getSettings();
         applyVisualSettings(shadowRoot, host, container, next);
         syncSettingsDrawerUI(shadowRoot, next);
         soundApi.showToast(shadowRoot, 'Shortcuts reset to defaults', next.notificationsEnabled);
@@ -11086,6 +11113,7 @@
     const resetBtn = shadowRoot.getElementById('ca-reset-settings');
     if (resetBtn && storageApi) {
       resetBtn.addEventListener('click', () => {
+        pageEngineMode = 'engine';
         const def = storageApi.reset();
         engineElo = def.elo;
         analysisDepth = def.depth;
@@ -11209,6 +11237,7 @@
     if (storageApi && typeof storageApi.subscribe === 'function') {
       storageApi.subscribe((next, meta) => {
         if (!meta || !meta.external) return;
+        next = { ...next, engineMode: pageEngineMode };
         const changed = Array.isArray(meta.changedKeys) ? meta.changedKeys : null;
         engineElo = next.elo;
         analysisDepth = next.depth;
@@ -11228,7 +11257,7 @@
         }
         applyVisualSettings(shadowRoot, host, container, next);
         syncSettingsDrawerUI(shadowRoot, next);
-        if (changed && (changed.includes('engineMode') || changed.includes('neuralModelVersion'))) {
+        if (changed && changed.includes('neuralModelVersion')) {
           const nextVer = next.neuralModelVersion === 'v1' ? 'v1' : 'v2c';
           if (normalizeEngineMode(next.engineMode) === 'neural') {
             clearTimeout(analysisWatchdog);

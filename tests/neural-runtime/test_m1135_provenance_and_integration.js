@@ -993,6 +993,11 @@ async function runTests() {
     }
 
     // 1. Open Analysis Workspace, enable Suggestion Mode, import 4-ply PGN
+    sr.getElementById('ca-practice-launch').click();
+    assert.strictEqual(sr.getElementById('ca-local-play').textContent, 'Stop Auto Play');
+    await sleep(1450);
+    assert.match(sr.getElementById('ca-an-pos-label').textContent, /^Var: /);
+    sr.getElementById('ca-ws-live-btn').click();
     sr.getElementById('ca-ws-analysis-btn').click();
     assert.ok(!sr.getElementById('ca-local-play'));
     sr.getElementById('ca-new-practice').click();

@@ -1312,7 +1312,9 @@ async function main() {
         throw new Error(`Timed out waiting for UI (${label}): ${JSON.stringify(dbg)}`);
       };
 
-      // 1. Wait for default V2-C analysis in live Shadow DOM UI
+      // A legacy Neural preference must not override the new page's Engine mode.
+      const startup = await waitForShadow(s => s.querySelector('[data-setting-engine-mode="engine"]')?.classList.contains('ca-active'), 'Engine startup');
+      startup.querySelector('[data-setting-engine-mode="neural"]').click();
       const sr = await waitForShadow((s) =>
         s.getElementById('ca-neural-version')?.textContent === APPROVED_V2C_VERSION &&
         /Qxf7#|h5f7/.test(s.getElementById('ca-best-move-value')?.textContent || '') &&
