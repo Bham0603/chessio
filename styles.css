@@ -990,10 +990,12 @@
   flex-shrink: 0;
 }
 
+.ca-assist-pill.ca-active-suggest,
+.ca-pv-tag.ca-tag-best,
 .ca-best-eval-badge.ca-score-pos {
-  color: var(--ca-accent-green);
-  background: var(--ca-accent-green-bg);
-  border-color: var(--ca-accent-green-border);
+  color: var(--glint);
+  background: color-mix(in srgb, var(--glint) 14%, transparent);
+  border-color: color-mix(in srgb, var(--glint) 34%, transparent);
 }
 
 .ca-best-eval-badge.ca-score-neg {
@@ -1103,7 +1105,7 @@
 }
 
 .ca-pv-score.ca-score-pos {
-  color: var(--ca-accent-green);
+  color: var(--glint);
 }
 
 .ca-pv-score.ca-score-neg {
@@ -1619,11 +1621,6 @@
   color: var(--ca-text-primary);
 }
 
-.ca-assist-pill.ca-active-suggest {
-  background: var(--ca-accent-green-bg);
-  border-color: var(--ca-accent-green-border);
-  color: var(--ca-accent-green);
-}
 
 .ca-assist-pill.ca-active-threats {
   background: var(--ca-accent-red-bg);
@@ -1660,10 +1657,6 @@
   flex-shrink: 0;
 }
 
-.ca-pv-tag.ca-tag-best {
-  color: var(--ca-accent-green);
-  background: var(--ca-accent-green-bg);
-}
 
 .ca-pv-tag.ca-tag-warn {
   color: var(--ca-accent-amber);
@@ -3048,7 +3041,7 @@
   font-size: 10.5px;
   font-weight: 700;
   letter-spacing: 0.01em;
-  color: var(--ca-ui-accent);
+  color: var(--glint);
 }
 
 .ca-neural-meta-pill {

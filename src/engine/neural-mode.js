@@ -32,7 +32,7 @@
       modelKey: 'v2c',
       engineSource: 'chessio-neural-v2c',
       engineLabel: 'Chessio Neural V2-C',
-      archLabel: 'V2-C (L384-H64x64 · 50ms)',
+      archLabel: 'V2-C (L384-H64x64)',
       modelHash: APPROVED_V2C_MODEL_HASH,
       modelVersion: APPROVED_V2C_MODEL_VERSION,
       fileSizeBytes: 8007280,

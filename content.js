@@ -1564,7 +1564,14 @@
     }
   }
 
+  function activeEngineStyle(settings) {
+    return normalizeEngineMode(settings.engineMode) === 'engine' &&
+      !settings.puzzleMode && !settings.suggestionMode &&
+      settings.engineStyle && settings.engineStyle !== 'balanced' ? settings.engineStyle : null;
+  }
+
   function analyzeCurrentPosition(forceRun = false, opts = {}) {
+    if (localPlay && opts.localSession !== localPlay) endLocalPlay();
     const fen = getActiveAnalysisFEN();
     if (!fen || !window.__chessAssistantUI) return;
 
@@ -1582,6 +1589,7 @@
     if (curMode === 'neural' && neuralApi()) {
       analyzeNeuralPosition(fen, settings, {
         forceRun,
+        forceFresh: opts.forceFresh,
         isReviewContext,
         playerColor,
         boardOrientation,
@@ -1604,7 +1612,8 @@
     const legalMovesCount = parsedForCount ? chess.generateLegalMoves(parsedForCount).length : 5;
     const expectedMultiPV = isHumanMode ? Math.min(5, Math.max(1, legalMovesCount)) : null;
     const baseMultiPV = settings.multiPV || 3;
-    const multiPV = isHumanMode
+    const useEngineStyle = !opts.deep && activeEngineStyle(settings);
+    const multiPV = isHumanMode || useEngineStyle
       ? Math.max(5, baseMultiPV)
       : ((settings.suggestionMode || opts.deep) ? Math.max(3, baseMultiPV) : baseMultiPV);
     const hashMB = settings.hashMB || 16;
@@ -1783,6 +1792,7 @@
   }
 
   function stopCurrentAnalysis() {
+    endLocalPlay();
     clearTimeout(analysisWatchdog);
     analysisDeepPending = false;
     gameScanActive = false;
@@ -2014,7 +2024,7 @@
         modelHash: (metaMatches && meta.modelHash) || spec?.modelHash || 'de7511145bad0deb1e3e9d09e64265739b7073e46fdab6a456b22bf38b7aed2a',
         modelVersion: (metaMatches && meta.modelVersion) || spec?.modelVersion || 'CHN2-v2-L384-H64x64-G26-P48-i8',
         searchDepth: d.maxDepth || 12,
-        maxTimeMs: d.maxTimeMs || 50,
+        maxTimeMs: settings.neuralTimeMs || 500,
         quiescenceDepth: d.quiescenceDepth ?? 2,
         multiPV: settings?.multiPV || 3,
         nodeLimit: d.nodeLimit || 250000,
@@ -2101,6 +2111,7 @@
       engineMode: 'engine',
       humanElo: 1200,
       humanStyle: 'balanced',
+      engineStyle: 'balanced',
       humanBlunderGuard: true,
       suggestionMode: false,
       showExplanations: true,
@@ -3570,7 +3581,7 @@
 
       const rankSpan = document.createElement('span');
       rankSpan.className = 'ca-pv-rank';
-      rankSpan.style.color = rankColors[i] || '#9ca3af';
+      rankSpan.style.color = i === 0 ? 'var(--glint)' : (rankColors[i] || 'var(--quiet)');
       rankSpan.textContent = String(i + 1);
 
       const scoreSpan = document.createElement('span');
@@ -3614,6 +3625,12 @@
       el.classList.toggle('ca-active', el.dataset.settingNeuralModel === modelKey);
     });
     const badgeEl = shadowRoot.getElementById('ca-neural-model-badge');
+    shadowRoot.getElementById('ca-neural-budget')?.classList.toggle('ca-hidden', modelKey !== 'v2c');
+    shadowRoot.querySelectorAll('[data-neural-time]').forEach(btn => {
+      const active = Number(btn.dataset.neuralTime) === (settings.neuralTimeMs || 500);
+      btn.classList.toggle('ca-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
     const summaryEl = shadowRoot.getElementById('ca-neural-summary');
     if (!nApi) {
       if (badgeEl) badgeEl.textContent = 'Unavailable';
@@ -3634,7 +3651,8 @@
           : 'verified';
         const mb = meta.fileSizeBytes ? `${(meta.fileSizeBytes / (1024 * 1024)).toFixed(1)} MB` : '';
         if (modelKey === 'v2c') {
-          summaryEl.textContent = `Active: ${meta.modelVersion} (${mb}, sha256: ${shortHash}). Live search: 50ms ID+AB · TT 64K · Q2 · CheckExt · PolicyOrdering OFF. Policy hints & WDL shown as static model outputs.`;
+          summaryEl.textContent = 'V2-C uses its own model. More time allows deeper search. Elo targets and playing styles do not apply in Neural mode.';
+          summaryEl.title = `${meta.modelVersion} (${mb}, sha256: ${shortHash}). Policy ordering off. Static policy and WDL hints.`;
         } else {
           summaryEl.textContent = `Rollback active: ${meta.modelVersion} (${mb}, sha256: ${shortHash}). Fixed D1+Q2 baseline search, isolated cache, offline & independent of Stockfish.`;
         }
@@ -3642,7 +3660,7 @@
         summaryEl.textContent = `Loading local ${spec ? spec.modelVersion : modelKey.toUpperCase()} quantized weights in background offscreen worker…`;
       } else {
         summaryEl.textContent = modelKey === 'v2c'
-          ? 'Independent offline CHN2 V2-C (L384, H64x64) + 50ms iterative-deepening search (PolicyOrdering OFF). Weights load lazily only when Neural Mode is active.'
+          ? 'Independent offline model. Select thinking time here. For a target Elo, choose Human mode.'
           : 'V1 Rollback: CHNN-v1 (L256, H32x32) fixed D1+Q2 baseline. Switch anytime without losing preferences or caches.';
       }
     }
@@ -3691,7 +3709,7 @@
     } else if (res && res.depthLabel) {
       depthPill.textContent = res.depthLabel;
     } else {
-      depthPill.textContent = isV2C ? '50ms·Q2' : 'D1+Q2';
+      depthPill.textContent = isV2C ? 'D12 max' : 'D1+Q2';
     }
 
     head.appendChild(brand);
@@ -3701,8 +3719,8 @@
       const cfgPill = document.createElement('span');
       cfgPill.className = 'ca-neural-meta-pill';
       cfgPill.id = 'ca-neural-config-pill';
-      cfgPill.textContent = '50ms · PO:OFF';
-      cfgPill.title = 'Validated V2-C search (maxTimeMs=50, TT 64K, CheckExt, Policy Ordering OFF)';
+      cfgPill.textContent = `${res?.searchConfig?.maxTimeMs || filter.maxTimeMs}ms · PO:OFF`;
+      cfgPill.title = 'V2-C search budget · Policy ordering off';
       head.appendChild(cfgPill);
     }
     panel.appendChild(head);
@@ -3735,7 +3753,7 @@
       info.textContent = (res && res.loading)
         ? `Initializing offline ${isV2C ? 'CHN2 V2-C' : 'CHNN V1'} weights & verifying SHA-256…`
         : ((res && res.analyzing)
-            ? `Evaluating with ${isV2C ? 'V2-C search (50ms · PO:OFF)' : 'V1 D1+Q2 search'}…`
+            ? `Evaluating with ${isV2C ? 'V2-C search' : 'V1 D1+Q2 search'}…`
             : 'Ready — click Analyze (▶) or make a move.');
       panel.appendChild(info);
       return;
@@ -3834,7 +3852,7 @@
       setBestMoveSummary(shadowRoot, {
         evalText: '?',
         moveText: 'Quiz: Pick Best',
-        depthText: neuralRes?.depthLabel || (settings.neuralModelVersion === 'v1' ? 'D1+Q2' : '50ms'),
+        depthText: neuralRes?.depthLabel || (settings.neuralModelVersion === 'v1' ? 'D1+Q2' : 'V2-C'),
         tone: 'neutral',
       });
       const qMsg = document.createElement('div');
@@ -3883,7 +3901,7 @@
 
       const rankSpan = document.createElement('span');
       rankSpan.className = 'ca-pv-rank';
-      rankSpan.style.color = rankColors[i] || '#9ca3af';
+      rankSpan.style.color = i === 0 ? 'var(--glint)' : (rankColors[i] || 'var(--quiet)');
       rankSpan.textContent = String(i + 1);
 
       const scoreSpan = document.createElement('span');
@@ -4034,6 +4052,7 @@
 
     const topMeta = formatScoreMeta(enrichedRes.whiteScore);
     const bestSan = enrichedRes.bestMoveSan || formatMoveLabel(currentFen, enrichedRes.bestMove || validLines[0].pv[0]);
+    queueLocalMove(currentFen, bestLegal ? enrichedRes.bestMove : validLines[0].pv[0], 'neural');
     const depthLabel = enrichedRes.depthLabel || 'D1+Q2';
 
     setBestMoveSummary(ui.shadowRoot, {
@@ -4118,7 +4137,7 @@
 
     const activeFilter = getActiveNeuralFilter(settings);
     const activeBrand = activeFilter.modelKey === 'v2c' ? 'Chessio Neural V2-C' : 'Chessio Neural V1';
-    const waitingDepthTag = activeFilter.modelKey === 'v2c' ? '50ms' : 'D1+Q2';
+    const waitingDepthTag = activeFilter.modelKey === 'v2c' ? activeFilter.maxTimeMs + 'ms' : 'D1+Q2';
 
     if (!autoAnalysis && !forceRun) {
       nApi.stop();
@@ -4162,6 +4181,7 @@
     renderNeuralPanel(ui.shadowRoot, { loading: needsInit, analyzing: !needsInit, fen, modelKey: activeFilter.modelKey });
 
     const reqOpts = { modelVersion: activeFilter.modelKey, multiPV, policyOrdering: false };
+    if (activeFilter.modelKey === 'v2c') reqOpts.maxTimeMs = activeFilter.maxTimeMs;
     const reqPromise = forceRun
       ? nApi.analyze(fen, reqOpts)
       : nApi.analyzeDebounced(fen, { ...reqOpts, debounceMs: 120 });
@@ -5151,6 +5171,77 @@
     analyzeCurrentPosition(gameCursor !== -1 || !!variationExplorer);
   }
 
+  // Auto Play advances only an in-memory variation on an imported local board.
+  // No site events, board clicks or external game mutations.
+  let localPlay = null;
+  function endLocalPlay() {
+    if (!localPlay) return;
+    clearTimeout(localPlay.timer);
+    localPlay = null;
+    const btn = window.__chessAssistantUI?.shadowRoot.getElementById('ca-local-play');
+    if (btn) {
+      btn.textContent = 'Auto Play';
+      if (btn.previousElementSibling) btn.previousElementSibling.textContent = 'Local practice · both sides';
+      btn.setAttribute('aria-pressed', 'false');
+      btn.classList.remove('ca-active');
+    }
+  }
+
+  function canPlayLocally() {
+    const s = getSettings();
+    return (gameSource === 'fen' || gameSource === 'pgn') && s.advancedAnalysis &&
+      !historyViewActive && !s.puzzleMode && !s.minimized && !document.hidden &&
+      !gameScanActive && !analysisIoOpen && reviewView === 'board';
+  }
+
+  function startLocalPlay() {
+    if (localPlay) return endLocalPlay();
+    if (!canPlayLocally()) return;
+    const fen = getActiveAnalysisFEN();
+    if (!fen || analysisApi().resolveTerminalScore(fen)) return;
+    const explorer = ensureVariationExplorer();
+    if (!explorer || explorer.currentFen() !== fen) return;
+    localPlay = { explorer, fen, mode: normalizeEngineMode(getSettings().engineMode),
+      count: 0, seen: new Map([[analysisApi().positionCoreKey(fen), 1]]) };
+    requestLocalMove();
+  }
+
+  function requestLocalMove() {
+    const session = localPlay;
+    session.pending = true;
+    session.timer = setTimeout(() => {
+      if (localPlay === session) endLocalPlay();
+    }, 30000);
+    analyzeCurrentPosition(true, { localSession: session });
+  }
+
+  function queueLocalMove(fen, move, mode) {
+    const session = localPlay;
+    if (!session?.pending || session.fen !== fen || session.mode !== mode) return;
+    session.pending = false;
+    clearTimeout(session.timer);
+    session.timer = setTimeout(() => {
+      if (session !== localPlay) return;
+      if (!canPlayLocally() || session.explorer !== variationExplorer ||
+          normalizeEngineMode(getSettings().engineMode) !== mode || getActiveAnalysisFEN() !== fen ||
+          !isMoveLegalForFEN(fen, move)) return endLocalPlay();
+      const node = session.explorer.playMove(move);
+      if (!node) return endLocalPlay();
+      session.fen = session.explorer.currentFen();
+      const key = analysisApi().positionCoreKey(session.fen);
+      session.seen.set(key, (session.seen.get(key) || 0) + 1);
+      varSelectedSq = lastLines = lastRawLines = lastNeuralResult = lastNeuralFen = null;
+      selectedSuggestionIdx = 0;
+      currentQuizState = { revealed: false, guessResult: null, shuffledUcis: [] };
+      resetCoachTransientState();
+      if (++session.count >= 40 || session.seen.get(key) >= 3 ||
+          Number(session.fen.split(' ')[4]) >= 100 || analysisApi().resolveTerminalScore(session.fen)) {
+        endLocalPlay();
+        analyzeCurrentPosition(true);
+      } else requestLocalMove();
+    }, 1000);
+  }
+
   function playVariationMove(shadowRoot, uciOrSan) {
     const exp = ensureVariationExplorer();
     if (!exp) return false;
@@ -5215,7 +5306,7 @@
     const filter = getActiveNeuralFilter(settings);
     while (gameScanQueue.length > 0) {
       const fen = gameScanQueue[0];
-      if (nCache && nCache.getByFenAny(fen, { modelHash: filter.modelHash })) {
+      if (nCache && nCache.getByFenAny(fen, { ...filter, minTimeMs: filter.maxTimeMs })) {
         gameScanQueue.shift();
         continue;
       }
@@ -5246,7 +5337,8 @@
 
     const scanSettings = getSettings();
     const scanFilter = getActiveNeuralFilter(scanSettings);
-    nApi.analyze(nextFen, { modelVersion: scanFilter.modelKey, multiPV: 1, policyOrdering: false }).then(
+    nApi.analyze(nextFen, { modelVersion: scanFilter.modelKey, multiPV: 1, policyOrdering: false,
+      ...(scanFilter.modelKey === 'v2c' ? { maxTimeMs: scanFilter.maxTimeMs } : {}) }).then(
       (neuralRes) => {
         if (!gameScanActive || gameScanSource !== 'chessio-neural' || gameScanReqId !== scanId) return;
         if (normalizeEngineMode(getSettings().engineMode) !== 'neural') return;
@@ -5372,6 +5464,7 @@
   }
 
   function startOrStopGameScan(shadowRoot, forAccuracy = false) {
+    endLocalPlay();
     if (gameScanActive) {
       const wasNeural = gameScanSource === 'chessio-neural';
       gameScanActive = false;
@@ -5409,7 +5502,7 @@
     if (gameScanSource === 'chessio-neural') {
       const nCache = getNeuralCache();
       const filter = getActiveNeuralFilter(settings);
-      gameScanQueue = fens.filter((f) => !(nCache && nCache.getByFenAny(f, { modelHash: filter.modelHash, engineSource: filter.engineSource })));
+      gameScanQueue = fens.filter((f) => !(nCache && nCache.getByFenAny(f, { ...filter, minTimeMs: filter.maxTimeMs })));
     } else {
       const cache = getEvalCache();
       gameScanQueue = fens.filter((f) => !(cache && cache.getByFenAny(f)));
@@ -5430,6 +5523,7 @@
   }
 
   function loadImportedPGNOrFEN(shadowRoot, rawText, forcedKind = null, opts = {}) {
+    endLocalPlay();
     const chess = chessApi();
     if (!chess || !rawText || !rawText.trim()) {
       return { ok: false, error: 'Please paste a PGN or FEN string.' };
@@ -5455,6 +5549,7 @@
       if (!parsedFen) return { ok: false, error: 'Invalid FEN format.' };
       multiGameImports = null;
       gameSource = 'fen';
+      reviewView = 'board';
       gameExtractionStatus = 'start';
       gameStartFen = chess.generateFEN(parsedFen);
       gameHeaders = { Event: 'Imported FEN' };
@@ -6509,6 +6604,18 @@
     navRow.appendChild(navBtns);
     navRow.appendChild(posStatus);
     panel.appendChild(navRow);
+    const practice = reviewElement(panel, 'div', 'ca-accuracy-row ca-local-practice');
+    if (gameSource === 'live') {
+      reviewElement(practice, 'span', '', 'Auto Play · local practice only');
+      reviewElement(practice, 'button', 'ca-mini-action', 'New practice board').id = 'ca-new-practice';
+    } else {
+      reviewElement(practice, 'span', '', localPlay ? 'Local practice · ' + localPlay.count + '/40' : 'Local practice · both sides');
+      const play = reviewElement(practice, 'button', 'ca-mini-action' + (localPlay ? ' ca-active' : ''), localPlay ? 'Stop Auto Play' : 'Auto Play');
+      play.id = 'ca-local-play';
+      play.title = 'Play up to 40 half-moves on this local variation using the selected mode';
+      play.setAttribute('aria-pressed', String(!!localPlay));
+      play.disabled = !localPlay && (gameScanActive || analysisIoOpen || !!anApi.resolveTerminalScore(activeFen));
+    }
 
     // 4. Compute Separate Source-Strict Summaries (Stockfish vs Chessio Neural)
     const cache = getEvalCache();
@@ -7553,6 +7660,7 @@
    * Toggle the UI panel visibility.
    */
   function toggleUI(container) {
+    endLocalPlay();
     const host = document.getElementById('chess-assistant-host');
     if (host) {
       const isHidden = host.style.display === 'none';
@@ -7819,41 +7927,49 @@
 
     humanSec.appendChild(eloBlock);
 
-    const styleCol = document.createElement('div');
-    styleCol.className = 'ca-human-subblock ca-human-style-block';
-    styleCol.id = 'ca-human-style-block';
-    const styleHead = document.createElement('div');
-    styleHead.className = 'ca-human-subheader';
-    const styleLbl = document.createElement('span');
-    styleLbl.textContent = 'Playing style';
-    const styleScope = document.createElement('span');
-    styleScope.className = 'ca-style-scope-note';
-    styleScope.id = 'ca-style-scope-note';
-    styleScope.textContent = 'Keeps ~1200 Elo skill';
-    styleHead.appendChild(styleLbl);
-    styleHead.appendChild(styleScope);
-    const stylePills = document.createElement('div');
-    stylePills.className = 'ca-pill-group';
-    stylePills.setAttribute('role', 'radiogroup');
-    stylePills.setAttribute('aria-label', 'Human Playing Style');
-    for (const st of [
-      { id: 'balanced', label: 'Balanced' },
-      { id: 'aggressive', label: 'Aggressive' },
-      { id: 'defensive', label: 'Defensive' },
-      { id: 'positional', label: 'Positional' },
-      { id: 'tactical', label: 'Tactical' },
-      { id: 'risky', label: 'Risky' },
-    ]) {
-      const p = document.createElement('button');
-      p.type = 'button';
-      p.className = 'ca-pill';
-      p.dataset.settingHumanStyle = st.id;
-      p.textContent = st.label;
-      stylePills.appendChild(p);
+    function createStyleControls(engine) {
+      const styleCol = document.createElement('div');
+      styleCol.className = 'ca-human-subblock ca-human-style-block';
+      styleCol.id = engine ? 'ca-engine-style-block' : 'ca-human-style-block';
+      const styleHead = document.createElement('div');
+      styleHead.className = 'ca-human-subheader';
+      const styleLbl = document.createElement('span');
+      styleLbl.textContent = 'Playing style';
+      const styleScope = document.createElement('span');
+      styleScope.className = 'ca-style-scope-note';
+      styleScope.id = engine ? 'ca-engine-style-scope' : 'ca-style-scope-note';
+      styleScope.textContent = engine ? 'Stockfish' : 'Base rating';
+      styleHead.appendChild(styleLbl);
+      styleHead.appendChild(styleScope);
+      const stylePills = document.createElement('div');
+      stylePills.className = 'ca-pill-group';
+      stylePills.setAttribute('role', 'radiogroup');
+      stylePills.setAttribute('aria-label', engine ? 'Engine playing style' : 'Human playing style');
+      for (const st of [
+        { id: 'balanced', label: 'Balanced' },
+        { id: 'aggressive', label: 'Aggressive' },
+        { id: 'defensive', label: 'Defensive' },
+        { id: 'positional', label: 'Positional' },
+        { id: 'tactical', label: 'Tactical' },
+        { id: 'risky', label: 'Risky' },
+      ]) {
+        const p = document.createElement('button');
+        p.type = 'button';
+        p.className = 'ca-pill';
+        p.setAttribute('role', 'radio');
+        if (engine) p.dataset.settingEngineStyle = st.id;
+        else p.dataset.settingHumanStyle = st.id;
+        p.textContent = st.label;
+        stylePills.appendChild(p);
+      }
+      styleCol.appendChild(styleHead);
+      styleCol.appendChild(stylePills);
+      return styleCol;
     }
-    styleCol.appendChild(styleHead);
-    styleCol.appendChild(stylePills);
-    humanSec.appendChild(styleCol);
+    const engineStyles = createStyleControls(true);
+    engineStyles.classList.add('ca-hidden');
+    reviewElement(engineStyles, 'div', 'ca-human-summary', '').id = 'ca-engine-style-summary';
+    humanSec.appendChild(createStyleControls(false));
 
     const humanSummary = document.createElement('div');
     humanSummary.className = 'ca-human-summary';
@@ -7884,7 +8000,7 @@
     const neuralVerPills = document.createElement('div');
     neuralVerPills.className = 'ca-pill-group';
     for (const mOpt of [
-      { id: 'v2c', label: 'V2-C (Default)', title: 'CHN2 V2-C L384-H64x64 · 50ms search (PolicyOrdering OFF)' },
+      { id: 'v2c', label: 'V2-C (Default)', title: 'CHN2 V2-C L384-H64x64 · adjustable search time' },
       { id: 'v1', label: 'V1 (Rollback)', title: 'CHNN V1 L256-H32x32 · fixed D1+Q2 baseline fallback' },
     ]) {
       const mp = document.createElement('button');
@@ -7898,11 +8014,18 @@
     neuralVerCol.appendChild(neuralVerLbl);
     neuralVerCol.appendChild(neuralVerPills);
     neuralSec.appendChild(neuralVerCol);
+    const budget = reviewElement(neuralSec, 'div', 'ca-setting-row');
+    budget.id = 'ca-neural-budget';
+    reviewElement(budget, 'span', '', 'Thinking time per move');
+    const times = reviewElement(budget, 'div', 'ca-pill-group');
+    for (const ms of [50, 500, 1500]) {
+      reviewElement(times, 'button', 'ca-pill', ms + ' ms').dataset.neuralTime = String(ms);
+    }
 
     const neuralSummary = document.createElement('div');
     neuralSummary.className = 'ca-human-summary';
     neuralSummary.id = 'ca-neural-summary';
-    neuralSummary.textContent = 'Independent offline CHN2 V2-C (L384, H64x64) + 50ms iterative-deepening search (PolicyOrdering OFF). Weights load lazily only when Neural Mode is active.';
+    neuralSummary.textContent = 'Neural uses an independent model without an Elo target.';
     neuralSec.appendChild(neuralSummary);
 
     const strengthNote = document.createElement('div');
@@ -7912,6 +8035,7 @@
 
     enginePane.appendChild(statusSec);
     enginePane.appendChild(modeSec);
+    enginePane.appendChild(engineStyles);
     enginePane.appendChild(humanSec);
     enginePane.appendChild(neuralSec);
     enginePane.appendChild(strengthNote);
@@ -9020,7 +9144,7 @@
     if (depthSelectEl) {
       depthSelectEl.disabled = curEngineMode === 'neural';
       depthSelectEl.title = curEngineMode === 'neural'
-        ? (settings.neuralModelVersion === 'v1' ? 'Chessio Neural V1 uses fixed quiescence depth (D1+Q2)' : 'Chessio Neural V2-C uses fixed 50ms iterative deepening (D12/Q2)')
+        ? (settings.neuralModelVersion === 'v1' ? 'Chessio Neural V1 uses fixed quiescence depth (D1+Q2)' : 'V2-C uses the thinking time in Engine settings')
         : 'Analysis Depth';
     }
     shadowRoot.querySelectorAll('[data-setting-hash]').forEach((el) => {
@@ -9028,7 +9152,7 @@
       el.title = curEngineMode === 'neural' ? 'Stockfish hash setting unused in Neural Mode' : '';
     });
     const bestLblEl = shadowRoot.getElementById('ca-best-label');
-    if (bestLblEl) {
+    if (bestLblEl && !activeEngineStyle(settings)) {
       bestLblEl.textContent = settings.puzzleMode
         ? 'Puzzle'
         : (curEngineMode === 'human' ? 'Human Move' : (curEngineMode === 'neural' ? 'Neural Best' : 'Best Move'));
@@ -9073,9 +9197,25 @@
       el.classList.toggle('ca-active', Number(el.dataset.eloJump) === nearestTick);
     });
 
+    const engineStyle = settings.engineStyle || 'balanced';
+    shadowRoot.getElementById('ca-engine-style-block')?.classList.toggle('ca-hidden', curEngineMode !== 'engine');
+    shadowRoot.querySelectorAll('[data-setting-engine-style]').forEach(el => {
+      const active = el.dataset.settingEngineStyle === engineStyle;
+      el.classList.toggle('ca-active', active);
+      el.setAttribute('aria-checked', String(active));
+    });
+    const engineSummary = shadowRoot.getElementById('ca-engine-style-summary');
+    if (engineSummary) {
+      const limit = engineStyle === 'risky' ? '0.40' : '0.25';
+      engineSummary.textContent = settings.puzzleMode || settings.suggestionMode
+        ? 'Style is paused during puzzles and move comparisons.'
+        : engineStyle === 'balanced' ? 'Uses the original Stockfish move.'
+          : (hApi?.getStyleProfile(engineStyle).summary || '') + ' Within ' + limit + ' pawns of the top line.';
+    }
     const curHumanStyle = settings.humanStyle || 'balanced';
     shadowRoot.querySelectorAll('[data-setting-human-style]').forEach((el) => {
       el.classList.toggle('ca-active', el.dataset.settingHumanStyle === curHumanStyle);
+      el.setAttribute('aria-checked', String(el.dataset.settingHumanStyle === curHumanStyle));
     });
 
     const badgeEl = shadowRoot.getElementById('ca-human-rating-badge');
@@ -9252,6 +9392,10 @@
   let activeShortcutManager = null;
 
   function setupUIEventListeners(shadowRoot, container) {
+    document.addEventListener('visibilitychange', () => { if (document.hidden) endLocalPlay(); });
+    container.addEventListener('click', e => {
+      if (localPlay && e.target.id !== 'ca-local-play') endLocalPlay();
+    }, true);
     const host = document.getElementById('chess-assistant-host');
 
     const syncAndApply = (partial, toastMsg = null, immediate = false) => {
@@ -9524,6 +9668,14 @@
       });
     });
 
+    shadowRoot.querySelectorAll('[data-neural-time]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        neuralAnalyzeToken++;
+        lastNeuralResult = lastNeuralFen = null;
+        syncAndApply({ neuralTimeMs: Number(btn.dataset.neuralTime) }, null, true);
+        analyzeCurrentPosition(true, {forceFresh:true});
+      });
+    });
     shadowRoot.querySelectorAll('[data-setting-neural-model]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const prevVer = getSettings().neuralModelVersion === 'v1' ? 'v1' : 'v2c';
@@ -9654,6 +9806,12 @@
       analyzeCurrentPosition(false);
     });
 
+    shadowRoot.querySelectorAll('[data-setting-engine-style]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        syncAndApply({ engineStyle: btn.dataset.settingEngineStyle }, null, true);
+        analyzeCurrentPosition(false);
+      });
+    });
     shadowRoot.querySelectorAll('[data-setting-human-style]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const style = btn.dataset.settingHumanStyle;
@@ -9678,7 +9836,9 @@
       const hasSrc = isNeural
         ? Boolean(lookupActiveNeuralForFen(activeFen, next))
         : Boolean(((next.engineMode === 'human' && lastRawLines) ? lastRawLines : (lastRawLines || lastLines))?.length >= 2);
-      if (nextVal && activeFen && !hasSrc && next.autoAnalysis !== false) {
+      if (activeFen && (activeEngineStyle(cur) || activeEngineStyle(next))) {
+        analyzeCurrentPosition(false);
+      } else if (nextVal && activeFen && !hasSrc && next.autoAnalysis !== false) {
         if (lastFEN || activeFen) analyzeCurrentPosition(false);
         else refreshSuggestionView(shadowRoot, activeFen);
       } else {
@@ -9963,6 +10123,7 @@
 
     // Milestone 7 + Corrective + Milestone 10: Advanced Analysis, History & Workspace Switcher
     function setHistoryWorkspace(open) {
+      endLocalPlay();
       historyViewActive = !!open;
       shadowRoot.getElementById('ca-main-scroll').scrollTop = 0;
       const curSettings = getSettings();
@@ -9972,6 +10133,7 @@
     }
 
     function setAdvancedAnalysis(nextVal, opts = {}) {
+      endLocalPlay();
       historyViewActive = false;
       const targetVal = !!nextVal;
       reviewView = typeof opts.jumpPly === 'number' || opts.openIo ? 'board' : 'summary';
@@ -10144,6 +10306,11 @@
         const hitId = (id) => (e.target.closest ? e.target.closest(`#${id}`) : null);
 
         const stepsBtn = e.target.closest?.('[data-review-steps]');
+        if (hitId('ca-new-practice')) {
+          loadImportedPGNOrFEN(shadowRoot, chessApi().START_FEN, 'fen');
+          return;
+        }
+        if (hitId('ca-local-play')) { startLocalPlay(); return; }
         if (hitId('ca-empty-history')) { setHistoryWorkspace(true); return; }
         if (hitId('ca-empty-import')) {
           analysisIoOpen = true;
@@ -11455,6 +11622,17 @@
     let chosenMove = effectiveBestMove;
     let displayLines = rawLines;
     let humanMeta = null;
+    let engineStyleLabel = '';
+    if (!wasDeep && activeEngineStyle(settings)) {
+      const api = humanApi();
+      const pick = api?.selectEngineStyleLine(currentFen, rawLines, settings.engineStyle);
+      if (pick) {
+        engineStyleLabel = api.getStyleProfile(settings.engineStyle).label;
+        chosenMove = pick.pv[0];
+        displayLines = [pick, ...rawLines.filter(line => line !== pick)]
+          .slice(0, settings.multiPV || 3).map((line, i) => ({ ...line, rank: i + 1 }));
+      }
+    }
 
     if (isHumanMode) {
       const hApi = humanApi();
@@ -11472,10 +11650,11 @@
     }
 
     if (bestLabelEl) {
-      bestLabelEl.textContent = settings.puzzleMode ? 'Puzzle' : (humanMeta ? 'Human Move' : 'Best Move');
+      bestLabelEl.textContent = settings.puzzleMode ? 'Puzzle' : (humanMeta ? 'Human Move' : engineStyleLabel ? engineStyleLabel + ' move' : 'Best Move');
     }
 
     lastAnalyzedFEN = currentFen || null;
+    queueLocalMove(currentFen, chosenMove, isHumanMode ? 'human' : 'engine');
     lastRawLines = rawLines;
     lastLines = displayLines || null;
 
@@ -11506,6 +11685,9 @@
       const fbTag = humanMeta.fallbackActivated ? ' · Fallback' : '';
       updateEngineCenterState('ready', `${depthStr} · Human ${sanBest}${fbTag}`);
       ui.setStatus(`Human (Lichess ~${humanMeta.elo} · ${humanMeta.styleLabel}${fbTag}) — ${sanBest}`, 'active');
+    } else if (engineStyleLabel) {
+      updateEngineCenterState('ready', depthStr + ' · ' + engineStyleLabel + ' ' + sanBest);
+      ui.setStatus(depthStr + ' · ' + eloLabel + ' · ' + engineStyleLabel + ' — ' + sanBest, 'active');
     } else if (wasDeep) {
       updateEngineCenterState('ready', `Deep ${depthStr} · ${sanBest}`);
       ui.setStatus(`Deep ${depthStr} · ${sanBest}`, 'active');

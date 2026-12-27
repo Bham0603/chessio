@@ -385,6 +385,21 @@ function testStylesAndStrengthParity() {
   // Verify style distribution sensitivity on castling/attack choice position
   const lines = buildRealisticTop5Lines(ctx, CASTLE_CHOICE_FEN);
   const scoredByStyle = {};
+  const closeLines = ['d2d3', 'b1c3', 'd1e2', 'e1g1', 'c4d5'].map((uci, i) =>
+    ({ rank: i + 1, depth: 13, score: { type: 'cp', value: 30 - i }, pv: [uci] }));
+  const pick = (style, candidateLines = closeLines) =>
+    h.selectEngineStyleLine(CASTLE_CHOICE_FEN, candidateLines, style);
+  assert.strictEqual(pick('balanced'), closeLines[0]);
+  assert.strictEqual(pick('defensive').pv[0], 'e1g1');
+  const mate = { ...closeLines[0], score: { type: 'mate', value: 3 } };
+  const losingCastle = { ...closeLines[3], score: { type: 'cp', value: -20 } };
+  for (const style of styles) {
+    assert.strictEqual(pick(style, [mate, ...closeLines.slice(1)]), mate);
+    assert.strictEqual(pick(style, [closeLines[0], losingCastle]), closeLines[0]);
+  }
+  const guardedCastle = style => h.scorePosition(CASTLE_CHOICE_FEN, closeLines,
+    { elo: 2000, style, blunderGuard: true }).candidates.find(c => c.uci === 'e1g1').probability;
+  assert.ok(guardedCastle('defensive') > guardedCastle('risky'));
   for (const st of styles) {
     const sc = h.scorePosition(CASTLE_CHOICE_FEN, lines, { elo: 2000, style: st });
     assert.ok(sc, `scorePosition failed for style=${st}`);
@@ -1152,10 +1167,16 @@ async function testShadowDomIntegration() {
     assert.strictEqual(mem.chessio_settings.humanElo, 2000);
     assert.strictEqual(mem.chessio_settings.humanStyle, 'defensive');
 
-    // Switching back to Engine keeps Human settings hidden & preserved, then return to Human
+    // Engine and Human styles persist independently.
     sr.querySelector('[data-setting-engine-mode="engine"]').click();
     await sleep(40);
     assert.ok(sr.getElementById('ca-human-settings').classList.contains('ca-hidden'));
+    assert.strictEqual(sr.querySelectorAll('[data-setting-engine-style]').length, 6);
+    assert.ok(!sr.getElementById('ca-engine-style-block').classList.contains('ca-hidden'));
+    sr.querySelector('[data-setting-engine-style="tactical"]').click();
+    await sleep(50);
+    assert.strictEqual(mem.chessio_settings.engineStyle, 'tactical');
+    assert.strictEqual(mem.chessio_settings.humanStyle, 'defensive');
     sr.querySelector('[data-setting-engine-mode="human"]').click();
     await sleep(180); // wait past debounce persist if any
   } finally {
@@ -1169,6 +1190,8 @@ async function testShadowDomIntegration() {
     assert.ok(!sr2.getElementById('ca-human-guard').classList.contains('ca-active'));
     assert.strictEqual(sr2.getElementById('ca-human-elo-input').value, '2000', 'Reloaded tab must restore humanElo=2000');
     assert.strictEqual(sr2.getElementById('ca-human-rating-slider').value, '2000');
+    assert.ok(sr2.getElementById('ca-engine-style-block').classList.contains('ca-hidden'));
+    assert.ok(sr2.querySelector('[data-setting-engine-style="tactical"]').classList.contains('ca-active'));
     assert.ok(sr2.querySelector('[data-setting-human-style="defensive"]').classList.contains('ca-active'));
     assert.ok(sr2.querySelector('[data-setting-engine-mode="human"]').classList.contains('ca-active'));
   } finally {

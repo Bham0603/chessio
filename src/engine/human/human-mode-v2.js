@@ -76,6 +76,9 @@
     const styleAdj = new Array(s1.candidates.length);
     for (let i = 0; i < s1.candidates.length; i++) {
       styleAdj[i] = stylesMod.computeStyleAdjustment(s1.candidates[i], s1.posCtx, elo, style.id);
+      // Protection narrows the pool to searched moves. Restore contrast between
+      // sound alternatives without relaxing the loss cap or changing Balanced.
+      if (options.blunderGuard && s1.candidates[i].inEngine) styleAdj[i] *= 1.75;
     }
 
     const dist = eloMod.computeMoveDistribution(s1.posCtx, s1.candidates, elo, styleAdj, {

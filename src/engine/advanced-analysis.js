@@ -393,6 +393,7 @@
         if (reqHash && entry.modelHash !== reqHash) continue;
         if (reqVer && entry.modelVersion !== reqVer) continue;
         if (reqSrc && entry.engineSource !== reqSrc) continue;
+        if (opts.maxTimeMs > 0 && entry.maxTimeMs !== opts.maxTimeMs) continue;
         if (reqDepth !== null && entry.searchDepth !== reqDepth) continue;
         if (reqQDepth !== null && entry.quiescenceDepth !== reqQDepth) continue;
         if ((entry.multiPV || 1) < reqMultiPV) continue;
@@ -417,6 +418,7 @@
         if (entry.core !== core) continue;
         if (reqHash && entry.modelHash !== reqHash) continue;
         if (reqSrc && entry.engineSource !== reqSrc) continue;
+        if (opts.minTimeMs > 0 && (entry.maxTimeMs || 0) < opts.minTimeMs) continue;
         if (!best || entry.effectiveDepth > best.effectiveDepth || entry.timestamp > best.timestamp) {
           best = entry;
         }
@@ -508,6 +510,7 @@
         wdl: provenance.wdl,
         wdlWhite: provenance.wdlWhite,
         rankedMoves: Array.isArray(storedResult.rankedMoves) ? storedResult.rankedMoves : [],
+        maxTimeMs,
         searchDepth,
         quiescenceDepth,
         effectiveDepth: searchDepth + quiescenceDepth,

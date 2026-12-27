@@ -1091,6 +1091,9 @@ async function main() {
     assert.strictEqual(sfCache.set(START_FEN, { depth: 12, multiPV: 1 }, { engineSource: 'chessio-neural-v2c', lines: [] }), false, 'Neural result must not enter Stockfish cache');
 
     assert.strictEqual(nCache.getExact(START_FEN, optsV2).result.evaluationWhiteCp, 42);
+    assert.strictEqual(nCache.lookup(START_FEN, { ...optsV2, maxTimeMs: 500 }), null);
+    assert.strictEqual(nCache.getByFenAny(START_FEN, { minTimeMs: 500 }), null);
+    assert.strictEqual(nCache.getByFenAny(START_FEN, { minTimeMs: 50 }).maxTimeMs, 50);
     assert.strictEqual(nCache.getExact(START_FEN, optsV1).result.evaluationWhiteCp, 15);
     assert.strictEqual(sfCache.getExact(START_FEN, 12, 1)?.result?.lines?.[0]?.score?.value ?? sfCache.getExact(START_FEN, { depth: 12, multiPV: 1 })?.result?.lines?.[0]?.score?.value, 28);
 
@@ -1317,7 +1320,10 @@ async function main() {
       'V2-C initial UI render');
 
       assert.match(sr.getElementById('ca-neural-model-badge')?.textContent || '', /V2-C/);
-      assert.match(sr.getElementById('ca-neural-config-pill')?.textContent || '', /50ms.*PO:OFF/i);
+      assert.match(sr.getElementById('ca-neural-config-pill')?.textContent || '', /500ms.*PO:OFF/i);
+      sr.querySelector('[data-neural-time="50"]').click();
+      await waitForShadow(s => /50ms.*PO:OFF/i.test(s.getElementById('ca-neural-config-pill')?.textContent || ''), '50ms selection');
+      assert.strictEqual(bus.storageData.chessio_settings.neuralTimeMs, 50);
       assert.strictEqual(sr.querySelector('[data-setting-neural-model="v2c"]').classList.contains('ca-active'), true);
       const sfAnalyzeCalls = bus.stockfishCalls.filter((c) => c && c.type === 'ANALYZE_FEN');
       assert.strictEqual(sfAnalyzeCalls.length, 0, `Stockfish ANALYZE_FEN must remain idle in Neural V2-C mode (saw: ${JSON.stringify(bus.stockfishCalls.map((c) => c.type))})`);

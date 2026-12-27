@@ -96,8 +96,10 @@
     autoAnalysis: true,
     engineMode: 'engine',
     neuralModelVersion: 'v2c',
+    neuralTimeMs: 500,
     humanElo: DEFAULT_HUMAN_ELO,
     humanStyle: 'balanced',
+    engineStyle: 'balanced',
     humanBlunderGuard: true,
     suggestionMode: false,
     showExplanations: true,
@@ -306,7 +308,9 @@
     if (VALID_NEURAL_MODEL_VERSIONS.includes(migrated.neuralModelVersion)) {
       out.neuralModelVersion = migrated.neuralModelVersion;
     }
+    if ([50, 500, 1500].includes(migrated.neuralTimeMs)) out.neuralTimeMs = migrated.neuralTimeMs;
     out.humanElo = Math.round(clamp(migrated.humanElo, MIN_HUMAN_ELO, MAX_HUMAN_ELO, DEFAULTS.humanElo));
+    if (VALID_HUMAN_STYLES.includes(migrated.engineStyle)) out.engineStyle = migrated.engineStyle;
     if (VALID_HUMAN_STYLES.includes(migrated.humanStyle)) {
       out.humanStyle = migrated.humanStyle;
     }
