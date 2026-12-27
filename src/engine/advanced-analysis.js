@@ -1028,6 +1028,81 @@
     return Math.round(Math.max(0, Math.min(100, raw)));
   }
 
+  // Chessio estimate: map White's evaluation onto a bounded 0–100 scale,
+  // penalize only drops for the mover, then give every played move equal weight.
+  // Mate sentinels therefore cannot dominate the average for an entire game.
+  function meanMoveAccuracy(moves, color) {
+    const sign = color === 'white' ? 1 : -1;
+    const chances = score => 100 / (1 + Math.exp(-sign * scoreToWhiteCP(score) / 270));
+    let total = 0, count = 0;
+    for (const move of moves) {
+      if (move.color !== color) continue;
+      const drop = Math.max(0, chances(move.scoreBefore) - chances(move.scoreAfter));
+      total += move.bestMoveBefore && move.bestMoveBefore === move.uci
+        ? 100 : Math.max(0, 103.1668 * Math.exp(-0.04354 * drop) - 3.1668);
+      count++;
+    }
+    return count ? Math.round(total / count) : null;
+  }
+
+  // Review annotations are separate from the base quality keys used by Coach.
+  const reviewTypes = [
+    ['brilliant', 'Brilliant', '!!', '#23c6b0', 'A sound piece sacrifice found by Stockfish.'],
+    ['great', 'Great', '!', '#65afff', 'A strong tactical move in a difficult position.'],
+    ['tricky', 'Tricky', '!?', '#af91ff', 'A sound forcing alternative to the top move.'],
+    ['book', 'Book', '▤', '#dfac7d', 'Follows a line in the Chessio opening book.'],
+    ['best', 'Best', '★', '#91ce55', 'The top choice or a near-equivalent move.'],
+    ['excellent', 'Excellent', '◆', '#90bf70', 'Very close to the top choice.'],
+    ['good', 'Good', '✓', '#a1bd8e', 'A solid move with a small loss.'],
+    ['inaccuracy', 'Inaccuracy', '?!', '#ffca42', 'Gives away a small advantage.'],
+    ['mistake', 'Mistake', '?', '#ff964d', 'A better move was available.'],
+    ['miss', 'Miss', '×', '#ff7967', 'Missed a forced mate or gave up a winning advantage.'],
+    ['blunder', 'Blunder', '??', '#ff5259', 'A major drop in the evaluation.'],
+  ].map(([key,label,symbol,color,hint]) => ({key,label,symbol,color,hint}));
+
+  function reviewGame(startFen, summary) {
+    const moves = summary.analyzedMoves;
+    const book = startFen === ns.chess.START_FEN ? identifyOpening(moves)?.plyMatched || 0 : 0;
+    const rows = reviewTypes.map(type => ({...type, white: [], black: []}));
+    const byKey = new Map(rows.map(row => [row.key, row]));
+    const byPly = new Map();
+    const samples = { white: 0, black: 0 };
+    for (const mv of moves) {
+      if (!mv.classification) continue;
+      const sign = mv.color === 'white' ? 1 : -1;
+      const before = sign * scoreToWhiteCP(mv.scoreBefore);
+      const after = sign * scoreToWhiteCP(mv.scoreAfter);
+      const top = mv.bestMoveBefore === mv.uci;
+      const forcing = /[x+#=]/.test(mv.san);
+      let key = mv.classification.key;
+      if (mv.ply <= book) key = 'book';
+      else if (!top && ((before > 5000 && after < 5000 && after < 250) ||
+               (before >= 200 && after <= 30))) key = 'miss';
+      else if (top && after >= -80 && before < 300) {
+        if (forcing && (before <= -40 || /#/.test(mv.san) || after > 5000)) key = 'great';
+        // Require a real material offer on the destination, net of any capture.
+        if (ns.threats?.seeCaptureGain && /^[NBRQ]/.test(mv.san) && !mv.san.includes('#')) {
+          const state = ns.chess.parseFEN(mv.fenAfter);
+          const [r,c] = ns.chess.sqToCoords(mv.uci.slice(2,4));
+          const captured = ns.chess.parseFEN(mv.fenBefore).board[r][c]?.toLowerCase();
+          const gain = ({p:100,n:320,b:330,r:500,q:900})[captured] || 0;
+          if (ns.threats.seeCaptureGain(state.board,r,c,state.turn) - gain >= 150) key = 'brilliant';
+        }
+      } else if (!top && forcing && after >= -80 && mv.classification.cpLoss <= 30) key = 'tricky';
+      const row = byKey.get(key);
+      row[mv.color].push(mv.ply);
+      byPly.set(mv.ply, row);
+      if (key !== 'book' && Math.abs(before) < 5000) samples[mv.color]++;
+    }
+    // A coarse game-quality scale, not a fitted player rating or an Elo update.
+    function estimate(side) {
+      const accuracy = summary[side + 'Accuracy'];
+      if (accuracy == null || samples[side] < 10) return null;
+      return 400 + 50 * Math.round(40 * Math.pow(accuracy / 100, 3));
+    }
+    return { rows, byPly, white: estimate('white'), black: estimate('black') };
+  }
+
   /**
    * Compute Stockfish move-by-move evaluations, ACPL, accuracy %, critical swings & graph data.
    * Strictly rejects Chessio Neural, Human Mode, or unattributed Unknown entries so Stockfish ACPL
@@ -1144,6 +1219,8 @@
     const avg = (arr) => (arr.length ? Math.round((arr.reduce((a, b) => a + b, 0) / arr.length) * 10) / 10 : null);
     const whiteACPL = avg(whiteLosses);
     const blackACPL = avg(blackLosses);
+    const scoredPlies = whiteLosses.length + blackLosses.length;
+    const complete = scoredPlies === moves.length;
 
     return {
       engineSource: ENGINE_SOURCES.STOCKFISH,
@@ -1153,8 +1230,9 @@
       criticalMoments: criticalMoments.slice(0, 6),
       whiteACPL,
       blackACPL,
-      whiteAccuracy: accuracyFromACPL(whiteACPL),
-      blackAccuracy: accuracyFromACPL(blackACPL),
+      scoredPlies,
+      whiteAccuracy: complete ? meanMoveAccuracy(analyzedMoves, 'white') : null,
+      blackAccuracy: complete ? meanMoveAccuracy(analyzedMoves, 'black') : null,
       whiteCounts,
       blackCounts,
       evaluatedPlies: points.filter((p) => p.ply > 0 && p.evaluated).length,
@@ -1454,6 +1532,7 @@
     formatEvalText,
     classifyMoveQuality,
     accuracyFromACPL,
+    reviewGame,
     computeGameSummary,
     computeNeuralGameSummary,
     comparePositions,

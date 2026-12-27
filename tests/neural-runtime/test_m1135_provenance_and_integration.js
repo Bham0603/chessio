@@ -716,6 +716,29 @@ async function runTests() {
     const pgn = chess.parsePGN(SAMPLE_PGN);
     const nCache = analysis.createNeuralEvalCache({ maxEntries: 32 });
     const sfCache = analysis.createEvalCache(32);
+    const partial = analysis.computeGameSummary(pgn.startFen, pgn.moves, (fen) =>
+      fen === pgn.moves[1].fenAfter ? null :
+        { engineSource: 'stockfish', lines: [{ score: { type: 'cp', value: 20 } }] });
+    assert.strictEqual(partial.scoredPlies, 2);
+    assert.strictEqual(partial.whiteAccuracy, null);
+    assert.strictEqual(partial.blackAccuracy, null);
+    const mate = analysis.computeGameSummary(pgn.startFen, pgn.moves, (fen) => ({
+      engineSource: 'stockfish',
+      lines: [{ score: pgn.moves.slice(2).some(m => m.fenAfter === fen)
+        ? { type: 'mate', value: -1 } : { type: 'cp', value: 0 } }],
+    }));
+    assert.ok(mate.whiteAccuracy >= 50 && mate.whiteAccuracy < 60);
+    assert.strictEqual(mate.blackAccuracy, 100);
+    const shortReview = analysis.reviewGame(pgn.startFen, mate);
+    assert.strictEqual(shortReview.rows.length, 11);
+    assert.strictEqual(shortReview.white, null);
+    assert.strictEqual(shortReview.byPly.get(1).key, 'book');
+    const annotated = analysis.reviewGame('custom', { analyzedMoves: [
+      { ...mate.analyzedMoves[0], scoreBefore:{type:'cp', value:350}, scoreAfter:{type:'cp', value:0} },
+      { ...mate.analyzedMoves[1], scoreBefore:{type:'cp', value:-350}, scoreAfter:{type:'cp', value:0} },
+    ] });
+    assert.strictEqual(annotated.byPly.get(1).key, 'miss');
+    assert.strictEqual(annotated.byPly.get(2).key, 'miss');
 
     // Populate ONLY Neural cache with simulated blunder (-300cp)
     for (const fen of [pgn.startFen, ...pgn.moves.map((m) => m.fenAfter)]) {
@@ -929,6 +952,13 @@ async function runTests() {
     for (let i = 0; i < 120 && !tab.ctx.__chessAssistantUI; i++) await sleep(20);
     assert.ok(tab.ctx.__chessAssistantUI);
     const sr = tab.ctx.__chessAssistantUI.shadowRoot;
+    const ui = tab.ctx.__chessAssistantUI;
+    ui.updateEval({ type: 'cp', value: 100 });
+    for (const bottom of ['black', 'white']) {
+      ui.updateBoard(START_FEN, bottom);
+      assert.strictEqual(sr.getElementById('ca-eval-bar').classList.contains('ca-black-bottom'), bottom === 'black');
+      assert.strictEqual(sr.getElementById('ca-eval-label').textContent, '+1.0');
+    }
 
     // 1. Open Analysis Workspace, enable Suggestion Mode, import 4-ply PGN
     sr.getElementById('ca-ws-analysis-btn').click();
@@ -938,12 +968,17 @@ async function runTests() {
     await sleep(60);
 
     // Run Stockfish Scan in Engine Mode
-    sr.getElementById('ca-an-scan-btn').click();
+    assert.ok(sr.getElementById('ca-match-accuracy'));
+    assert.ok(!sr.getElementById('ca-accuracy-white'));
+    sr.getElementById('ca-accuracy-scan').click();
     for (let i = 0; i < 120; i++) {
       if (sr.getElementById('ca-sf-accuracy-metrics')) break;
       await sleep(25);
     }
     assert.ok(sr.getElementById('ca-sf-accuracy-metrics'), 'Stockfish Scan must populate Stockfish ACPL metrics');
+    for (const side of ['white', 'black']) {
+      assert.match(sr.getElementById('ca-accuracy-' + side).textContent, /^\d+%$/);
+    }
     assert.ok(sr.getElementById('ca-eval-graph-legend').textContent.includes('Stockfish'));
 
     // Switch to Neural Mode inside Analysis Workspace & verify Deep D22 button disabled
@@ -997,6 +1032,36 @@ async function runTests() {
     assert.ok(sr.getElementById('ca-analysis-graph').querySelector('[data-series="stockfish"]'));
     assert.ok(sr.getElementById('ca-analysis-graph').querySelector('[data-series="chessio-neural-v2c"]') || sr.getElementById('ca-analysis-graph').querySelector('[data-series="chessio-neural"]'));
 
+    // A long review must survive more than the former 128 cached positions.
+    // Request Stockfish accuracy while the active engine is still Neural.
+    const { chess } = tab.ctx.__chessio;
+    const sans = [];
+    let state = chess.parseFEN(START_FEN);
+    let seed = 1;
+    for (let i = 0; i < 142; i++) {
+      const legal = chess.generateLegalMoves(state);
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      const move = legal[seed % legal.length];
+      sans.push(chess.moveToSAN(state, move.uci));
+      state = chess.makeMove(state, move.uci).state;
+    }
+    if (!sr.getElementById('ca-analysis-io-input')) sr.getElementById('ca-an-io-btn').click();
+    sr.getElementById('ca-analysis-io-input').value = sans.join(' ') + ' 0-1';
+    sr.getElementById('ca-an-load-pgn').click();
+    await sleep(100);
+    sr.getElementById('ca-accuracy-scan').click();
+    for (let i = 0; i < 600 && !sr.getElementById('ca-accuracy-white'); i++) await sleep(25);
+    assert.match(sr.getElementById('ca-match-accuracy').textContent, /142\/142/);
+    assert.ok(sr.getElementById('ca-accuracy-black'));
+    assert.strictEqual(sr.querySelectorAll('.ca-review-category').length, 11);
+    assert.ok(sr.querySelector('.ca-review-rating').textContent.includes('~'));
+    const categories = Array.from(sr.querySelectorAll('.ca-review-count'));
+    assert.strictEqual(categories.reduce((n,el) => n + Number(el.textContent), 0), 142);
+    categories.find(el => el.dataset.reviewSteps).click();
+    await sleep(80);
+    assert.ok(sr.querySelector('.ca-review-strip'));
+    sr.getElementById('ca-review-back').click();
+    assert.ok(sr.getElementById('ca-match-accuracy'));
     console.log('  [PASS] D & E & Full UI E2E (Dual Graph, Neural Scan, Suggestion, Coach & Game Library Coexistence)');
   } finally {
     if (tab) tab.cleanup();

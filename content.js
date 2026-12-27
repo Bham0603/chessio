@@ -1270,6 +1270,8 @@
   let variationExplorer = null;
   let varSelectedSq = null;
   let analysisIoOpen = false;
+  let reviewView = 'summary';
+  let reviewSteps = [];
   let analysisDeepPending = false;
   let gameScanActive = false;
   let gameScanSource = 'stockfish';
@@ -1353,6 +1355,7 @@
         doc: document,
       });
       if (res.resetReason) {
+        reviewView = 'summary';
         variationExplorer = null;
         varSelectedSq = null;
         gameScanActive = false;
@@ -1975,7 +1978,8 @@
 
   function getEvalCache() {
     if (!evalCacheInstance && analysisApi()) {
-      evalCacheInstance = analysisApi().createEvalCache(128);
+      // A full review needs both endpoints of every ply, plus live/deep variants.
+      evalCacheInstance = analysisApi().createEvalCache(1024);
     }
     return evalCacheInstance;
   }
@@ -2097,6 +2101,7 @@
       engineMode: 'engine',
       humanElo: 1200,
       humanStyle: 'balanced',
+      humanBlunderGuard: true,
       suggestionMode: false,
       showExplanations: true,
       suggestionQuizMode: false,
@@ -2708,6 +2713,18 @@
     assistBar.appendChild(assistLeft);
     assistBar.appendChild(assistRight);
 
+    const toolsButton = document.createElement('button');
+    toolsButton.className = 'ca-tools-button';
+    toolsButton.type = 'button';
+    toolsButton.textContent = 'Game tools  ▾';
+    toolsButton.setAttribute('aria-expanded', 'false');
+    toolsButton.addEventListener('click', () => {
+      const open = !toolbar.classList.contains('ca-tools-open');
+      toolbar.classList.toggle('ca-tools-open', open);
+      toolsButton.setAttribute('aria-expanded', String(open));
+      toolsButton.textContent = open ? 'Game tools  ▴' : 'Game tools  ▾';
+    });
+    toolbar.appendChild(toolsButton);
     toolbar.appendChild(toolbarLeft);
     toolbar.appendChild(toolbarRight);
     toolbar.appendChild(assistBar);
@@ -2877,6 +2894,18 @@
 
     footer.appendChild(gameOverBanner);
     footer.appendChild(bestCard);
+    const linesButton = document.createElement('button');
+    linesButton.className = 'ca-lines-button';
+    linesButton.type = 'button';
+    linesButton.textContent = 'Show more lines  ▾';
+    linesButton.setAttribute('aria-expanded', 'false');
+    linesButton.addEventListener('click', () => {
+      const open = !pvLinesEl.classList.contains('ca-lines-open');
+      pvLinesEl.classList.toggle('ca-lines-open', open);
+      linesButton.setAttribute('aria-expanded', String(open));
+      linesButton.textContent = open ? 'Hide extra lines  ▴' : 'Show more lines  ▾';
+    });
+    footer.appendChild(linesButton);
     footer.appendChild(pvLinesEl);
     footer.appendChild(neuralPanel);
     footer.appendChild(suggestPanel);
@@ -3015,6 +3044,10 @@
 
     const squares = boardEl.querySelectorAll('.ca-square');
     const isFlipped = playerColor === 'black';
+    const reviewedMove = settings.advancedAnalysis && reviewView === 'guided' && !variationExplorer
+      ? gameMoves[(gameCursor < 0 ? gameMoves.length : gameCursor) - 1]?.uci : null;
+    // Follow the rendered board, including manual flips, without negating White's score.
+    shadowRoot.getElementById('ca-eval-bar')?.classList.toggle('ca-black-bottom', isFlipped);
 
     for (let row = 0; row < 8; row++) {
       const rank = ranks[row];
@@ -3053,6 +3086,9 @@
         square.className = `ca-square ${
           (displayRow + displayCol) % 2 === 0 ? 'ca-light' : 'ca-dark'
         }`;
+        if (reviewedMove && [reviewedMove.slice(0,2), reviewedMove.slice(2,4)].includes(sqName)) {
+          square.classList.add('ca-reviewed-square');
+        }
         if (piece && !hidePiece) {
           square.classList.add(piece === piece.toUpperCase() ? 'ca-white-piece' : 'ca-black-piece');
         } else if (hidePiece) {
@@ -5267,7 +5303,7 @@
     });
   }
 
-  function startOrStopGameScan(shadowRoot) {
+  function startOrStopGameScan(shadowRoot, forAccuracy = false) {
     if (gameScanActive) {
       const wasNeural = gameScanSource === 'chessio-neural';
       gameScanActive = false;
@@ -5287,13 +5323,13 @@
 
     const settings = getSettings();
     const curMode = normalizeEngineMode(settings.engineMode);
-    gameScanSource = curMode === 'neural' ? 'chessio-neural' : 'stockfish';
+    gameScanSource = !forAccuracy && curMode === 'neural' ? 'chessio-neural' : 'stockfish';
 
     const fens = [];
     const seen = new Set();
     const addFen = (f) => {
       if (!f) return;
-      const k = fenPositionKey(f);
+      const k = analysisApi().positionCoreKey(f);
       if (!seen.has(k)) {
         seen.add(k);
         fens.push(f);
@@ -5331,6 +5367,7 @@
       return { ok: false, error: 'Please paste a PGN or FEN string.' };
     }
     const text = rawText.trim();
+    reviewView = 'summary';
     gameScanActive = false;
     gameScanQueue = [];
     gameScanReqId = null;
@@ -5371,6 +5408,7 @@
       gameSource = 'pgn';
       gameStartFen = picked.startFen;
       gameHeaders = picked.headers || {};
+      gameExtractionStatus = picked.ok ? 'ok' : 'partial';
       gameMoves = picked.moves;
       gameCursor = picked.moves.length;
       if (opts.closeIo) analysisIoOpen = false;
@@ -5386,6 +5424,7 @@
     gameSource = 'pgn';
     gameStartFen = pgnRes.startFen;
     gameHeaders = pgnRes.headers || {};
+    gameExtractionStatus = pgnRes.ok ? 'ok' : 'partial';
     gameMoves = pgnRes.moves;
     gameCursor = pgnRes.moves.length;
     analysisIoOpen = false;
@@ -5855,7 +5894,7 @@
     }
   }
 
-  function buildEvalGraphSVG({ sfSummary, neuralSummary, displayMode = 'stockfish', activePly = 0 }) {
+  function buildEvalGraphSVG({ sfSummary, neuralSummary, displayMode = 'stockfish', activePly = 0, review = null }) {
     const SVG_NS = 'http://www.w3.org/2000/svg';
     const svg = document.createElementNS(SVG_NS, 'svg');
     svg.setAttribute('class', 'ca-eval-graph-svg');
@@ -5940,18 +5979,20 @@
 
       for (const c of sfCoords) {
         const isCur = c.p.ply === activePly;
+        const reviewMark = review?.byPly.get(c.p.ply);
         const dot = document.createElementNS(SVG_NS, 'circle');
         dot.setAttribute('class', 'ca-eval-graph-pt ca-pt-stockfish');
         dot.setAttribute('cx', String(c.x));
         dot.setAttribute('cy', String(c.y));
         dot.setAttribute('r', isCur ? '3.8' : (c.p.evaluated ? '2.5' : '1.8'));
         const qTone = c.p.classification ? c.p.classification.tone : null;
-        dot.setAttribute('fill', isCur ? '#38bdf8' : (toneFill[qTone] || (c.p.evaluated ? '#e2e8f0' : 'rgba(255,255,255,0.28)')));
+        dot.setAttribute('fill', reviewMark?.color || (isCur ? '#38bdf8' : (toneFill[qTone] || (c.p.evaluated ? '#e2e8f0' : 'rgba(255,255,255,0.28)'))));
         dot.dataset.anPly = String(c.p.ply);
         dot.setAttribute('data-an-ply', String(c.p.ply));
         dot.setAttribute('data-series', 'stockfish');
         const ttl = document.createElementNS(SVG_NS, 'title');
         ttl.textContent = `Stockfish${c.p.depth ? ` D${c.p.depth}` : ''} · ${c.p.ply === 0 ? 'Start' : c.p.san}: ${c.p.evalText}${c.p.classification ? ` (${c.p.classification.label})` : ''}`;
+        if (reviewMark) ttl.textContent = c.p.san + ' · ' + reviewMark.label + ' · ' + c.p.evalText;
         dot.appendChild(ttl);
         svg.appendChild(dot);
       }
@@ -6080,6 +6121,107 @@
     banner.appendChild(btns);
   }
 
+  function reviewElement(parent, tag, cls, text) {
+    const el = document.createElement(tag);
+    el.className = cls;
+    if (tag === 'button') el.type = 'button';
+    if (text != null) el.textContent = text;
+    parent.appendChild(el);
+    return el;
+  }
+
+  function reviewBadge(parent, row) {
+    const badge = reviewElement(parent, 'span', 'ca-review-icon', row.symbol);
+    badge.style.setProperty('--mark', row.color);
+    badge.title = row.label + ' · ' + row.hint;
+    return badge;
+  }
+
+  function renderMatchAccuracy(panel, summary, review, activePly, settings) {
+    const card = document.createElement('div');
+    card.id = 'ca-match-accuracy';
+    card.className = 'ca-match-accuracy';
+    const heading = document.createElement('div');
+    heading.className = 'ca-accuracy-row';
+    const title = document.createElement('strong');
+    const partial = gameExtractionStatus === 'partial' || gameExtractionStatus === 'unavailable';
+    title.textContent = partial ? 'Recorded moves only' : 'Game review';
+    heading.appendChild(title);
+    const coverage = document.createElement('span');
+    coverage.textContent = `Stockfish · ${summary.scoredPlies}/${summary.totalPlies} plies`;
+    heading.appendChild(coverage);
+    card.appendChild(heading);
+
+    if (summary.scoredPlies < summary.totalPlies) {
+      reviewElement(card, 'span', 'ca-review-help', 'Analyze both sides to see accuracy, game ratings and key moves.');
+      const scan = document.createElement('button');
+      scan.id = 'ca-accuracy-scan';
+      scan.type = 'button';
+      scan.className = 'ca-review-primary';
+      scan.disabled = gameScanActive && gameScanSource !== 'stockfish';
+      scan.textContent = scan.disabled ? 'Waiting for Neural scan' :
+        gameScanActive ? `Stop scan · ${gameScanQueue.length} left` : 'Analyze game';
+      card.appendChild(scan);
+    } else {
+      if (settings.analysisShowGraph !== false && reviewView === 'summary') {
+        const plot = reviewElement(card, 'div', 'ca-review-plot');
+        plot.appendChild(buildEvalGraphSVG({sfSummary:summary, activePly, review}));
+      }
+      const scores = document.createElement('div');
+      scores.id = 'ca-sf-accuracy-metrics';
+      scores.className = 'ca-review-grid ca-review-scores';
+      reviewElement(scores, 'strong', '', 'Accuracy');
+      const player = gameSource === 'live' ? detectPlayerColor() : null;
+      for (const side of ['white', 'black']) {
+        const cell = document.createElement('div');
+        cell.className = 'ca-accuracy-side';
+        const name = side === 'white' ? 'White' : 'Black';
+        const value = summary[side + 'Accuracy'];
+        const label = document.createElement('span');
+        const user = gameHeaders[name];
+        label.textContent = side === player ? name + ' (You)' : name;
+        label.title = user || name;
+        const score = document.createElement('strong');
+        score.id = 'ca-accuracy-' + side;
+        score.textContent = value == null ? '—' : value + '%';
+        cell.appendChild(label);
+        cell.appendChild(score);
+        scores.appendChild(cell);
+      }
+      card.appendChild(scores);
+      const rating = reviewElement(card, 'div', 'ca-review-grid ca-review-rating');
+      reviewElement(rating, 'strong', '', 'Game rating');
+      for (const side of ['white','black']) {
+        reviewElement(rating,'b','',partial || !review[side] ? '—' : '~' + review[side]);
+      }
+      rating.title = 'Chessio game-quality scale: 400 + 2000 × (accuracy / 100)³, rounded to 50. This is an uncalibrated estimate for one game.';
+      reviewElement(card, 'span', 'ca-review-help', 'Estimated from accuracy · Tap a count to review.' +
+        (!partial && (!review.white || !review.black) ? ' Needs 10 non-book moves per side outside forced mates.' : ''));
+      const table = reviewElement(card, 'div', 'ca-review-table');
+      for (const row of review.rows) {
+        const line = reviewElement(table, 'div', 'ca-review-grid ca-review-category');
+        line.title = row.hint;
+        const label = reviewElement(line, 'span', 'ca-review-name');
+        reviewBadge(label, row);
+        reviewElement(label, 'span', '', row.label);
+        for (const side of ['white','black']) {
+          const count = row[side].length;
+          const btn = reviewElement(line, count ? 'button' : 'span', 'ca-review-count', String(count));
+          if (count) {
+            btn.style.setProperty('--mark', row.color);
+            btn.dataset.reviewSteps = row[side].join(',');
+            btn.setAttribute('aria-label', 'Review ' + side + ' ' + row.label + ' moves, ' + count);
+          }
+        }
+      }
+      const start = reviewElement(card,'button','ca-review-primary','Start review  →');
+      start.dataset.reviewSteps = summary.analyzedMoves.map(m => m.ply).join(',');
+    }
+    const explore = reviewElement(card,'button','ca-review-link','Explore board & tools');
+    explore.id = 'ca-review-explore';
+    panel.appendChild(card);
+  }
+
   function refreshAnalysisPanel(shadowRoot) {
     if (!shadowRoot) return;
     refreshGameOverBanner(shadowRoot);
@@ -6090,6 +6232,7 @@
     const settings = getSettings();
     const anApi = analysisApi();
     if (!settings.advancedAnalysis || settings.puzzleMode || !anApi) {
+      panel.dataset.reviewView = 'board';
       panel.classList.add('ca-hidden');
       panel.textContent = '';
       refreshCoachPanel(shadowRoot);
@@ -6307,6 +6450,39 @@
       },
       { requireExplicitSource: true }
     );
+    const review = gameMoves.length && (completion.ended || gameSource === 'pgn' || lastLiveEnded)
+      ? anApi.reviewGame(startFen, sfSummary) : null;
+    const current = sfSummary.analyzedMoves[activePly - 1];
+    const mark = review?.byPly.get(activePly);
+    const step = reviewSteps.indexOf(activePly);
+    if (reviewView === 'guided' && (!mark || step < 0 || variationExplorer)) reviewView = 'board';
+    const view = review && !analysisIoOpen ? reviewView : 'board';
+    panel.dataset.reviewView = view;
+    if (review && view === 'summary') {
+      renderMatchAccuracy(panel, sfSummary, review, activePly, settings);
+    } else if (review) {
+      const strip = reviewElement(panel,'div','ca-review-strip');
+      const back = reviewElement(strip,'button','ca-review-link','← Game review');
+      back.id = 'ca-review-back';
+      if (mark && !variationExplorer) {
+        const info = reviewElement(strip,'div','ca-review-name');
+        reviewBadge(info, mark);
+        reviewElement(info,'strong','',current.fullmove + (current.color === 'white' ? '. ' : '… ') + current.san + ' · ' + mark.label);
+        reviewElement(strip,'span','ca-review-help',mark.hint +
+          (current.bestSanBefore && current.bestMoveBefore !== current.uci ? ' Stockfish preferred ' + current.bestSanBefore + '.' : ''));
+      }
+      if (view === 'guided') {
+        const nav = reviewElement(strip,'div','ca-accuracy-row');
+        const prev = reviewElement(nav,'button','ca-review-link','← Previous');
+        prev.disabled = step === 0;
+        prev.dataset.anPly = String(reviewSteps[Math.max(0,step-1)]);
+        reviewElement(nav,'span','', (step+1) + ' of ' + reviewSteps.length);
+        const next = reviewElement(nav,'button','ca-review-primary',step+1 < reviewSteps.length ? 'Next →' : 'Finish');
+        if (step+1 < reviewSteps.length) next.dataset.anPly = String(reviewSteps[step+1]);
+        else next.id = 'ca-review-finish';
+        reviewElement(strip,'button','ca-review-link','Explore board & tools').id = 'ca-review-explore';
+      }
+    }
     const neuralSummary = (typeof anApi.computeNeuralGameSummary === 'function')
       ? anApi.computeNeuralGameSummary(
           startFen,
@@ -6434,12 +6610,14 @@
           else if (mv.classification.key === 'blunder') chip.classList.add('ca-q-blunder');
         }
         const rawMv = gameMoves[mv.ply - 1] || {};
-        const sym = mv.classification && mv.classification.symbol && mv.classification.key !== 'best'
+        const reviewMark = activeTimelineSummary === sfSummary && review?.byPly.get(mv.ply);
+        const sym = !reviewMark && mv.classification && mv.classification.symbol && mv.classification.key !== 'best'
           ? mv.classification.symbol
           : '';
         const sanSpan = document.createElement('span');
         sanSpan.textContent = `${mv.san}${sym}`;
         chip.appendChild(sanSpan);
+        if (reviewMark) reviewBadge(chip, reviewMark);
 
         const tags = [];
         if (rawMv.promo || mv.san.includes('=')) tags.push('Promo');
@@ -6447,7 +6625,7 @@
         else if (mv.san.includes('+')) tags.push('+');
         else if (rawMv.captured || mv.san.includes('x')) tags.push('×');
         if (rawMv.variations && rawMv.variations.length > 0) tags.push('Alt');
-        if (tags.length > 0) {
+        if (!reviewMark && tags.length > 0) {
           const tEl = document.createElement('span');
           tEl.className = 'ca-tl-move-tag';
           tEl.textContent = tags.join('');
@@ -6457,6 +6635,7 @@
         chip.title = mv.classification
           ? `${mv.san} [${timelineSrcLabel}]: ${mv.classification.label} (−${mv.classification.cpLoss} cp${mv.bestSanBefore ? `, best ${mv.bestSanBefore}` : ''})`
           : mv.san;
+        if (reviewMark) chip.title = mv.san + ' · ' + reviewMark.label + ' · ' + reviewMark.hint;
         return chip;
       };
 
@@ -6558,7 +6737,8 @@
         insBox.appendChild(p);
       }
 
-      if ((displayGraphMode === 'stockfish' || displayGraphMode === 'both') &&
+      if (!panel.querySelector('#ca-match-accuracy') &&
+          (displayGraphMode === 'stockfish' || displayGraphMode === 'both') &&
           sfSummary.evaluatedPlies > 0 &&
           (sfSummary.whiteAccuracy != null || sfSummary.blackAccuracy != null)) {
         const met = document.createElement('div');
@@ -6907,6 +7087,18 @@
       || (coachRes && coachRes.missingEngine ? 'Needs Engine' : 'Ready');
     titleWrap.appendChild(badgeEl);
     head.appendChild(titleWrap);
+
+    const optionsButton = reviewElement(head, 'button', 'ca-coach-btn ca-coach-options');
+    const showCoachOptions = () => {
+      const open = panel.classList.contains('ca-options-open');
+      optionsButton.textContent = open ? 'Less ▴' : 'Options ▾';
+      optionsButton.setAttribute('aria-expanded', String(open));
+    };
+    optionsButton.addEventListener('click', () => {
+      panel.classList.toggle('ca-options-open', !panel.classList.contains('ca-options-open'));
+      showCoachOptions();
+    });
+    showCoachOptions();
 
     const headCtrl = document.createElement('div');
     headCtrl.className = 'ca-coach-controls';
@@ -7510,8 +7702,13 @@
 
     const eloHelp = document.createElement('div');
     eloHelp.className = 'ca-human-elo-help';
-    eloHelp.textContent = 'Select any integer (400–2400). Governs simulated tactical strength and mistake rate on Lichess rating scale (not FIDE Elo).';
+    eloHelp.textContent = '400–2400 models Lichess play (not FIDE Elo). Protection favors safer analyzed moves and can raise playing strength above the setting.';
     eloBlock.appendChild(eloHelp);
+    const guard = document.createElement('button');
+    guard.type = 'button';
+    guard.className = 'ca-pill';
+    guard.id = 'ca-human-guard';
+    eloBlock.appendChild(guard);
 
     humanSec.appendChild(eloBlock);
 
@@ -8731,7 +8928,14 @@
       const valEl = shadowRoot.getElementById('ca-human-elo-validation');
       if (valEl) valEl.classList.add('ca-hidden');
     }
-    if (hrScope) hrScope.textContent = `Keeps Lichess ~${curHumanElo} Elo skill`;
+    if (hrScope) hrScope.textContent = `Base rating ~${curHumanElo}`;
+    const guard = shadowRoot.getElementById('ca-human-guard');
+    if (guard) {
+      const enabled = settings.humanBlunderGuard !== false;
+      guard.textContent = 'Blunder protection · ' + (enabled ? 'On' : 'Off');
+      guard.classList.toggle('ca-active', enabled);
+      guard.setAttribute('aria-pressed', String(enabled));
+    }
 
     let nearestTick = 1200;
     let minTickDist = Infinity;
@@ -9018,8 +9222,8 @@
       syncAndApply({ boardOrientation: nextOrient }, `Board view: ${nextOrient === 'white' ? 'White bottom' : 'Black bottom'}`, true);
       if (getSettings().puzzleMode && puzzleSession) {
         window.__chessAssistantUI.updateBoard(puzzleSession.currentFen, nextOrient);
-      } else if (lastFEN) {
-        window.__chessAssistantUI.updateBoard(lastFEN, nextOrient);
+      } else if (getActiveAnalysisFEN()) {
+        window.__chessAssistantUI.updateBoard(getActiveAnalysisFEN(), nextOrient);
         if (lastLines) {
           window.__chessAssistantUI.updateArrows(getArrowsLinesForView(), nextOrient);
         }
@@ -9311,6 +9515,12 @@
         syncAndApply({ humanElo: val }, `Human Rating: Lichess ~${val}`, true);
         if (normalizeEngineMode(getSettings().engineMode) === 'human') analyzeCurrentPosition(false);
       });
+    });
+
+    shadowRoot.getElementById('ca-human-guard')?.addEventListener('click', () => {
+      const enabled = getSettings().humanBlunderGuard === false;
+      syncAndApply({ humanBlunderGuard: enabled }, 'Blunder protection ' + (enabled ? 'on' : 'off'), true);
+      analyzeCurrentPosition(false);
     });
 
     shadowRoot.querySelectorAll('[data-setting-human-style]').forEach((btn) => {
@@ -9626,6 +9836,7 @@
     function setAdvancedAnalysis(nextVal, opts = {}) {
       historyViewActive = false;
       const targetVal = !!nextVal;
+      reviewView = typeof opts.jumpPly === 'number' || opts.openIo ? 'board' : 'summary';
       if (targetVal && lastFEN && gameSource === 'live') {
         syncLiveGameHistory(lastFEN, null);
       }
@@ -9637,9 +9848,17 @@
         varSelectedSq = null;
         analysisIoOpen = false;
         resetCoachTransientState();
+        gameCursor = -1;
         if (gameSource !== 'live') {
           gameSource = 'live';
-          gameCursor = -1;
+          // Imported moves must never be presented as the current game's Coach context.
+          gameMoves = [];
+          gameHeaders = {};
+          gameStartFen = chessApi()?.START_FEN;
+          lastLiveEnded = false;
+          multiGameImports = null;
+          legacySnapshotCache = null;
+          if (lastFEN) syncLiveGameHistory(lastFEN, null);
         }
       } else {
         if (opts.openIo) analysisIoOpen = true;
@@ -9786,12 +10005,32 @@
       anPanelEl.addEventListener('click', (e) => {
         const hitId = (id) => (e.target.closest ? e.target.closest(`#${id}`) : null);
 
+        const stepsBtn = e.target.closest?.('[data-review-steps]');
+        if (stepsBtn) {
+          reviewSteps = stepsBtn.dataset.reviewSteps.split(',').map(Number);
+          reviewView = 'guided';
+          shadowRoot.getElementById('ca-main-scroll').scrollTop = 0;
+          jumpToAnalysisPly(shadowRoot, reviewSteps[0]);
+          return;
+        }
+        if (hitId('ca-review-back') || hitId('ca-review-finish') || hitId('ca-review-explore')) {
+          reviewView = hitId('ca-review-explore') ? 'board' : 'summary';
+          analysisIoOpen = false;
+          shadowRoot.getElementById('ca-main-scroll').scrollTop = 0;
+          refreshAnalysisPanel(shadowRoot);
+          refreshBoardForCurrentContext(shadowRoot);
+          return;
+        }
         if (hitId('ca-an-deep-btn')) {
           triggerDeepAnalysis(shadowRoot);
           return;
         }
         if (hitId('ca-an-scan-btn')) {
           startOrStopGameScan(shadowRoot);
+          return;
+        }
+        if (hitId('ca-accuracy-scan')) {
+          startOrStopGameScan(shadowRoot, true);
           return;
         }
         if (hitId('ca-an-io-btn')) {
@@ -9925,6 +10164,7 @@
           const rawPly = (plyEl.dataset && plyEl.dataset.anPly) || (plyEl.getAttribute && plyEl.getAttribute('data-an-ply'));
           const ply = parseInt(rawPly, 10);
           if (!Number.isNaN(ply)) {
+            if (reviewView === 'summary') reviewView = 'board';
             jumpToAnalysisPly(shadowRoot, ply);
           }
         }
@@ -11070,6 +11310,7 @@
       const decision = hApi.selectHumanMove(currentFen, rawLines, {
         elo: targetHumanElo,
         style: settings.humanStyle,
+        blunderGuard: settings.humanBlunderGuard !== false,
       });
       if (decision && decision.selectedMove && (!currentFen || isMoveLegalForFEN(currentFen, decision.selectedMove))) {
         chosenMove = decision.selectedMove;

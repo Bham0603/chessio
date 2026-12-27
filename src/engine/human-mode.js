@@ -317,6 +317,7 @@
     const elo = resolveEloOption(options);
     const style = getStyleProfile(options.style);
     const res = expNs.humanV2.scorePosition(fen, engineLines, {
+      blunderGuard: options.blunderGuard,
       elo,
       style: style.id,
       clockSec: options.clockSec,
@@ -361,6 +362,7 @@
     let res = null;
     try {
       res = expNs.humanV2.selectHumanMoveV2(fen, engineLines, {
+        blunderGuard: options.blunderGuard,
         elo,
         style: style.id,
         clockSec: options.clockSec,
@@ -435,6 +437,7 @@
         style: style.id,
         styleLabel: style.label,
         cpLoss: Math.round(res.estCpLoss || 0),
+        blunderGuard: res.meta.blunderGuard,
         estCpLoss: Math.round(res.estCpLoss || 0),
         probability: res.probability,
         modelRank: res.meta ? res.meta.modelRank : null,
