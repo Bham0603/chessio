@@ -1098,6 +1098,10 @@ async function testShadowDomIntegration() {
     assert.strictEqual(humanReq.movetimeMs, 900);
     assert.strictEqual(humanReq.rescueDepth, 12);
     assert.strictEqual(sr.getElementById('ca-best-label').textContent, 'Human Move');
+    const guard = sr.getElementById('ca-human-guard');
+    assert.ok(guard.classList.contains('ca-active'));
+    guard.click();
+    assert.ok(!guard.classList.contains('ca-active'));
 
     // 4. Test numeric input arbitrary Elo = 1473, slider sync, and invalid clamping
     input.value = '1473';
@@ -1162,6 +1166,7 @@ async function testShadowDomIntegration() {
   try {
     for (let i = 0; i < 60 && !tab2.ctx.__chessAssistantUI; i++) await sleep(20);
     const sr2 = tab2.ctx.__chessAssistantUI.shadowRoot;
+    assert.ok(!sr2.getElementById('ca-human-guard').classList.contains('ca-active'));
     assert.strictEqual(sr2.getElementById('ca-human-elo-input').value, '2000', 'Reloaded tab must restore humanElo=2000');
     assert.strictEqual(sr2.getElementById('ca-human-rating-slider').value, '2000');
     assert.ok(sr2.querySelector('[data-setting-human-style="defensive"]').classList.contains('ca-active'));
@@ -1173,7 +1178,55 @@ async function testShadowDomIntegration() {
   console.log('  [PASS] 6. Shadow DOM UI (old tiers removed, slider/input/tick sync, cache guard & reload persistence)');
 }
 
+function testBlunderGuard() {
+  const ctx = loadHumanEngineStack();
+  const h = ctx.__chessio.human;
+  // Li game after 33...Bxb5. Bundled Stockfish Lite, MultiPV 5, depth 14.
+  const fen = '4R3/ppp2n2/7p/1b2pk2/P2P1p1P/2P1pP2/7N/7K w - - 0 34';
+  const lines = ['e8g8','e8e7','e8f8','a4b5','h2g4'].map((uci, i) => ({
+    rank: i + 1, depth: 14, pv: [uci],
+    score: {type: 'cp', value: [-246,-555,-562,-564,-594][i]},
+  }));
+  for (const elo of [400, 1200, 2000, 2400]) {
+    const original = h.scorePosition(fen, lines, {elo, blunderGuard: false});
+    const old = original.candidates.find(c => c.uci === 'a4b5').probability;
+    assert.ok(old > 0);
+    for (const style of ['balanced','aggressive','defensive','positional','tactical','risky']) {
+      const result = h.selectHumanMove(fen, lines, {elo, style, blunderGuard:true, rng: () => 0.999999});
+      assert.strictEqual(result.selectedMove, 'e8g8');
+      assert.strictEqual(result.probability, 1);
+      assert.strictEqual(result.meta.blunderGuard, true);
+    }
+    console.log('34.axb5 at', elo, old, '-> 0');
+  }
+  const start = ctx.__chessio.chess.START_FEN;
+  const quiet = ['e2e4','d2d4','g1f3','c2c4','a2a3'].map((uci,i) => ({
+    rank:i+1, depth:14, pv:[uci], score:{type:'cp',value:20-i*12},
+  }));
+  let lastLoss = Infinity;
+  for (const elo of [400, 800, 1200, 1600, 2000, 2400]) {
+    const sc = h.scorePosition(start, quiet, {elo, blunderGuard:true});
+    const loss = sc.candidates.reduce((s,c) => s+c.probability*c.estCpLoss, 0);
+    assert.ok(loss < lastLoss, 'Guarded move quality should improve across these rating anchors');
+    lastLoss = loss;
+  }
+  const black = h.selectHumanMove(start.replace(' w ', ' b '), [
+    {rank:1, depth:14, pv:['e7e5'], score:{type:'cp',value:-20}},
+    {rank:2, depth:14, pv:['f7f6'], score:{type:'mate',value:2}},
+  ], {elo:400, blunderGuard:true, rng: () => 0});
+  assert.strictEqual(black.selectedMove, 'e7e5');
+  for (const input of [quiet, [], quiet.slice(0, 2)]) {
+    const sc = h.scorePosition(start, input, {elo:2000, blunderGuard:true});
+    assert.ok(sc.candidates.filter(c => c.probability > 0).length > 1);
+    assert.ok(Math.abs(sc.candidates.reduce((s,c) => s+c.probability,0)-1) < 1e-9);
+  }
+  const mate = h.selectHumanMove('7k/8/5KQ1/8/8/8/8/8 w - - 0 1', [], {elo:400, blunderGuard:true});
+  assert.strictEqual(mate.selectedMove, 'g6g7');
+  console.log('  [PASS] Blunder protection, rating anchors, mate and fallback checks');
+}
+
 async function runAll() {
+  testBlunderGuard();
   console.log('=== Chessio 2.0 M4.1 Phase 3 — Human Mode Integration Suite ===\n');
   await testStorageMigration();
   testManifestBackgroundAndCleanliness();

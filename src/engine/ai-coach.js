@@ -1493,7 +1493,7 @@
       : (() => {
           const wAccStr = summary.whiteAccuracy != null ? `White ~${summary.whiteAccuracy}% (${summary.whiteACPL} ACPL)` : 'White —';
           const bAccStr = summary.blackAccuracy != null ? `Black ~${summary.blackAccuracy}% (${summary.blackACPL} ACPL)` : 'Black —';
-          return `Estimated accuracy (from ACPL, not an Elo rating): ${wAccStr} · ${bAccStr}`;
+          return `Chessio estimated accuracy: ${wAccStr} · ${bAccStr}`;
         })();
 
     return {

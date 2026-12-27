@@ -31,9 +31,28 @@
     return Math.random;
   }
 
-  /**
-   * Evaluate candidates & full probability distribution for `(fen, engineLines, options)` without sampling.
-   */
+  // Keep the human model's relative preferences, but only among defensible
+  // moves. These limits are coaching heuristics, not a rating calibration.
+  function protectDistribution(moves, elo) {
+    const mates = moves.filter(m => m.deliversMate);
+    const safe = moves.filter(m => !m.allowsMateIn1);
+    const pool = safe.length ? safe : moves;
+    const searched = pool.filter(m => m.inEngine);
+    const choices = mates.length ? mates : searched.length ? searched : pool;
+    const best = Math.min(...choices.map(m => m.estCpLoss));
+    const limit = 125 - 80 * (elo - 400) / 2000;
+    const allowed = new Set(choices.filter(m => m.estCpLoss - best <= limit));
+    let total = 0;
+    for (const m of moves) {
+      if (!allowed.has(m)) m.probability = 0;
+      total += m.probability;
+    }
+    for (const m of moves) {
+      m.probability = total > 0 ? m.probability / total : Number(allowed.has(m)) / allowed.size;
+    }
+  }
+
+  // Evaluate the full distribution before sampling.
   function scorePosition(fen, engineLines, options = {}) {
     const cg = exp.candidates;
     const eloMod = exp.elo;
@@ -72,6 +91,7 @@
       totalLogit: dist.totalLogits[idx],
       probability: dist.probs[idx],
     }));
+    if (options.blunderGuard) protectDistribution(scored, elo);
 
     return {
       fen,
@@ -100,13 +120,12 @@
 
     const r = rng();
     let acc = 0;
-    let picked = res.candidates[res.candidates.length - 1];
+    let picked;
     for (let i = 0; i < res.candidates.length; i++) {
+      if (res.candidates[i].probability <= 0) continue;
+      picked = res.candidates[i]; // last positive entry absorbs rounding error
       acc += res.candidates[i].probability;
-      if (r <= acc) {
-        picked = res.candidates[i];
-        break;
-      }
+      if (r < acc) break;
     }
 
     // Sort view copy by selection probability descending for diagnostic presentation
@@ -128,6 +147,7 @@
       candidates: byProb,
       posCtx: res.posCtx,
       meta: {
+        blunderGuard: Boolean(options.blunderGuard),
         elo: res.elo,
         style: res.style,
         depthCapRecommended: res.eloProfile.depthCap,

@@ -98,6 +98,7 @@
     neuralModelVersion: 'v2c',
     humanElo: DEFAULT_HUMAN_ELO,
     humanStyle: 'balanced',
+    humanBlunderGuard: true,
     suggestionMode: false,
     showExplanations: true,
     suggestionQuizMode: false,
@@ -309,6 +310,7 @@
     if (VALID_HUMAN_STYLES.includes(migrated.humanStyle)) {
       out.humanStyle = migrated.humanStyle;
     }
+    out.humanBlunderGuard = migrated.humanBlunderGuard !== false;
     out.suggestionMode = typeof migrated.suggestionMode === 'boolean' ? migrated.suggestionMode : DEFAULTS.suggestionMode;
     out.showExplanations = typeof migrated.showExplanations === 'boolean' ? migrated.showExplanations : DEFAULTS.showExplanations;
     out.suggestionQuizMode = typeof migrated.suggestionQuizMode === 'boolean' ? migrated.suggestionQuizMode : DEFAULTS.suggestionQuizMode;
